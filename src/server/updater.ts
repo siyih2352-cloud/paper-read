@@ -11,10 +11,25 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const GITHUB_REPO = 'siyih2352-cloud/paper-read';
+export const GITHUB_WEB_LATEST_RELEASE = `https://github.com/${GITHUB_REPO}/releases/latest`;
 export const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 export const BUNDLE_ASSET_NAME = 'paper-read-bundle.tar.gz';
 export const CHECKSUM_ASSET_NAME = 'SHA256SUMS.txt';
 export const AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+export function extractTagFromReleaseUrl(url: string): string | null {
+  const m = url.match(/\/releases\/tag\/([^/?#]+)/i);
+  return m ? decodeURIComponent(m[1]).trim() : null;
+}
+
+export function buildReleaseUrls(tag: string) {
+  const cleanTag = tag.startsWith('v') ? tag : `v${tag}`;
+  return {
+    releaseUrl: `https://github.com/${GITHUB_REPO}/releases/tag/${encodeURIComponent(cleanTag)}`,
+    bundleUrl: `https://github.com/${GITHUB_REPO}/releases/download/${encodeURIComponent(cleanTag)}/${BUNDLE_ASSET_NAME}`,
+    checksumUrl: `https://github.com/${GITHUB_REPO}/releases/download/${encodeURIComponent(cleanTag)}/${CHECKSUM_ASSET_NAME}`,
+  };
+}
 
 export function normalizeSemver(raw: string): string {
   return raw.trim().replace(/^v/i, '').split('-')[0].trim();
@@ -248,20 +263,68 @@ export class PluginUpdater {
     }
   }
 
-  private async runCheck(manual: boolean, autoInstall: boolean): Promise<UpdateStatus> {
-    const cfg = this.configStore.get().update;
-    const autoEnabled = cfg?.autoUpdate !== false;
-    if (!manual && !autoEnabled) {
-      return this.getStatus();
+  private async fetchLatestReleaseInfo(proxy: string): Promise<{
+    tagName: string;
+    releaseUrl: string;
+    bundleUrl: string;
+    checksumUrl?: string;
+    releaseNotes?: string;
+    publishedAt?: string;
+  } | null> {
+    const errors: string[] = [];
+
+    // Tier 1 (Primary): GitHub web /releases/latest (NO 60 req/hr API rate limit, works with optional githubProxy)
+    try {
+      const targetUrl = applyGithubProxy(GITHUB_WEB_LATEST_RELEASE, proxy);
+      const res = await fetchWithTimeout(
+        targetUrl,
+        {
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': `PaperRead-Updater/${this.currentVersion}`,
+          },
+          redirect: 'follow',
+        },
+        12_000
+      );
+      if (res.ok) {
+        let tagName = extractTagFromReleaseUrl(res.url || '');
+        const ct = res.headers.get('content-type') || '';
+        if (!tagName && ct.includes('json')) {
+          const j = (await res.json()) as { tag_name?: string; update_url?: string };
+          tagName =
+            (j.tag_name || '').trim() ||
+            extractTagFromReleaseUrl(j.update_url || '') ||
+            null;
+        } else if (!tagName) {
+          const text = await res.text();
+          try {
+            const j = JSON.parse(text) as { tag_name?: string; update_url?: string };
+            tagName =
+              (j.tag_name || '').trim() ||
+              extractTagFromReleaseUrl(j.update_url || '') ||
+              null;
+          } catch {
+            tagName = extractTagFromReleaseUrl(text);
+          }
+        }
+        if (tagName) {
+          const urls = buildReleaseUrls(tagName);
+          return {
+            tagName,
+            releaseUrl: urls.releaseUrl,
+            bundleUrl: urls.bundleUrl,
+            checksumUrl: urls.checksumUrl,
+          };
+        }
+      } else {
+        errors.push(`GitHub Web HTTP ${res.status}`);
+      }
+    } catch (err) {
+      errors.push(`GitHub Web: ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    this.status = {
-      ...this.getStatus(),
-      state: 'checking',
-      error: undefined,
-      message: '正在检查 GitHub 最新版本...',
-    };
-
+    // Tier 2 (Fallback): Official GitHub REST API (subject to 60 req/hr unauthenticated IP rate limit)
     try {
       const res = await fetchWithTimeout(
         GITHUB_LATEST_RELEASE_API,
@@ -277,10 +340,50 @@ export class PluginUpdater {
         throw new Error(`GitHub API HTTP ${res.status}`);
       }
       const data = (await res.json()) as GitHubReleasePayload;
+      if (data.draft || data.prerelease || !data.tag_name) {
+        return null;
+      }
+      const bundleAsset = data.assets?.find((a) => a.name === BUNDLE_ASSET_NAME);
+      const checksumAsset = data.assets?.find((a) => a.name === CHECKSUM_ASSET_NAME);
+      const urls = buildReleaseUrls(data.tag_name);
+      return {
+        tagName: data.tag_name,
+        releaseUrl: data.html_url || urls.releaseUrl,
+        bundleUrl: bundleAsset?.browser_download_url || urls.bundleUrl,
+        checksumUrl: checksumAsset?.browser_download_url || urls.checksumUrl,
+        releaseNotes: data.body || '',
+        publishedAt: data.published_at,
+      };
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+
+    throw new Error(
+      `无法连接 GitHub 检查更新（${errors.join('；')}）。如遇网络限制，可在下方填写 GitHub 下载代理前缀后重试。`
+    );
+  }
+
+  private async runCheck(manual: boolean, autoInstall: boolean): Promise<UpdateStatus> {
+    const cfg = this.configStore.get().update;
+    const autoEnabled = cfg?.autoUpdate !== false;
+    const proxy = cfg?.githubProxy || '';
+    if (!manual && !autoEnabled) {
+      return this.getStatus();
+    }
+
+    this.status = {
+      ...this.getStatus(),
+      state: 'checking',
+      error: undefined,
+      message: '正在检查 GitHub 最新版本...',
+    };
+
+    try {
+      const info = await this.fetchLatestReleaseInfo(proxy);
       const nowIso = new Date().toISOString();
       this.configStore.update({ update: { lastCheckedAt: nowIso } });
 
-      if (data.draft || data.prerelease || !data.tag_name) {
+      if (!info) {
         this.status = {
           ...this.getStatus(),
           state: 'up_to_date',
@@ -290,18 +393,16 @@ export class PluginUpdater {
         return this.getStatus();
       }
 
-      const latestVersion = normalizeSemver(data.tag_name);
-      const bundleAsset = data.assets?.find((a) => a.name === BUNDLE_ASSET_NAME);
-      const checksumAsset = data.assets?.find((a) => a.name === CHECKSUM_ASSET_NAME);
+      const latestVersion = normalizeSemver(info.tagName);
 
       if (compareSemver(latestVersion, this.currentVersion) <= 0) {
         this.status = {
           ...this.getStatus(),
           state: 'up_to_date',
           latestVersion,
-          releaseUrl: data.html_url,
-          releaseNotes: data.body || '',
-          publishedAt: data.published_at,
+          releaseUrl: info.releaseUrl,
+          releaseNotes: info.releaseNotes || '',
+          publishedAt: info.publishedAt,
           lastCheckedAt: nowIso,
           message: `当前已是最新版本（v${this.currentVersion}）`,
         };
@@ -312,18 +413,16 @@ export class PluginUpdater {
         ...this.getStatus(),
         state: 'available',
         latestVersion,
-        releaseUrl: data.html_url,
-        releaseNotes: data.body || '',
-        publishedAt: data.published_at,
-        bundleUrl: bundleAsset?.browser_download_url,
-        checksumUrl: checksumAsset?.browser_download_url,
+        releaseUrl: info.releaseUrl,
+        releaseNotes: info.releaseNotes || '',
+        publishedAt: info.publishedAt,
+        bundleUrl: info.bundleUrl,
+        checksumUrl: info.checksumUrl,
         lastCheckedAt: nowIso,
-        message: bundleAsset
-          ? `发现新版本 v${latestVersion}`
-          : `发现新版本 v${latestVersion}（暂未包含自动安装包，可前往 GitHub 查看）`,
+        message: `发现新版本 v${latestVersion}`,
       };
 
-      if (autoInstall && autoEnabled && this.canSelfUpdate && bundleAsset) {
+      if (autoInstall && autoEnabled && this.canSelfUpdate && info.bundleUrl) {
         return await this.performInstall();
       }
 

@@ -1,0 +1,41 @@
+{
+  "name": "paper-read",
+  "version": "1.6.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "PaperRead — Antigravity native MCP App plugin for local-first academic paper reading, Agentero Vault compatibility, and AI knowledge base collaboration.",
+  "homepage": "https://github.com/siyih2352-cloud/paper-read",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/siyih2352-cloud/paper-read.git"
+  },
+  "scripts": {
+    "build:ui": "vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build": "npm run build:ui && npm run build:server",
+    "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
+    "test": "node --test dist/test/*.test.js",
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "deploy": "npm run typecheck && npm run build && npm test && npm run install:plugin"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "pdfjs-dist": "^5.2.133",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "lucide-react": "^0.511.0",
+    "marked": "^15.0.12",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vite-plugin-singlefile": "^2.2.0"
+  }
+}

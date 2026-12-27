@@ -1,0 +1,2393 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  DuplicateGroup,
+  DuplicateResolutionMode,
+  HighlightColor,
+  ImportResult,
+  MarkKind,
+  MarkRect,
+  NoteDocument,
+  PaperLayout,
+  PaperMark,
+  PaperRecord,
+  PaperRegion,
+  ReadingState,
+  RegionKind,
+  SearchHit,
+  TrashItem,
+  VaultNoteSummary,
+  WikilinkTarget,
+} from '../shared/types.js';
+import {
+  buildNotesTemplate,
+  downloadPdfToFile,
+  fetchArxivMetadata,
+  fetchDoiMetadata,
+  inspectLocalPdfMeta,
+  normalizeArxivId,
+  normalizeDoi,
+  parseNotesFrontmatter,
+  sanitizeTopicPath,
+  searchMetadataByTitle,
+  slugifyPaperId,
+  titleSimilarity,
+  upsertNotesFrontmatter,
+} from './importer.js';
+import { extractPdfFromPath } from './pdf-extract.js';
+import { normalizePaperLayout } from './paddle-parser.js';
+
+interface PaperRow {
+  paper_id: string;
+  title: string;
+  authors_json: string;
+  year: number | null;
+  venue: string;
+  arxiv_id: string;
+  doi: string;
+  abstract: string;
+  topic: string;
+  pdf_filename: string;
+  pdf_size_bytes: number;
+  pdf_sha256: string;
+  has_pdf: number;
+  has_notes: number;
+  has_paper_md: number;
+  page_count: number;
+  state: string;
+  tags_json: string;
+  marks_count: number;
+  pdf_mtime_ms: number;
+  notes_mtime_ms: number;
+  paper_md_mtime_ms: number;
+  marks_mtime_ms: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface AgenteroCatalogEntry {
+  title?: string;
+  authors?: string[];
+  year?: number | null;
+  venue?: string;
+  arxivId?: string;
+  doi?: string;
+  abstract?: string;
+  state?: ReadingState;
+  tags?: string[];
+}
+
+function sha256Hex(content: string | Buffer): string {
+  return crypto.createHash('sha256').update(content).digest('hex');
+}
+
+function sha256Short(content: string | Buffer): string {
+  return sha256Hex(content).slice(0, 12);
+}
+
+function toPosix(p: string): string {
+  return p.split(path.sep).join('/');
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function isValidPdfBuffer(buf: Buffer): boolean {
+  return buf.byteLength >= 64 && buf.subarray(0, 1024).toString('latin1').includes('%PDF-');
+}
+
+export function parsePageSpec(spec: string, maxPages: number): number[] {
+  const result = new Set<number>();
+  const parts = spec
+    .split(/[,;\s]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  for (const part of parts) {
+    const range = part.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (range) {
+      const a = Math.max(1, Number.parseInt(range[1], 10));
+      const b = Math.min(maxPages, Number.parseInt(range[2], 10));
+      for (let p = Math.min(a, b); p <= Math.max(a, b); p++) {
+        if (p >= 1 && p <= maxPages) result.add(p);
+      }
+    } else if (/^\d+$/.test(part)) {
+      const p = Number.parseInt(part, 10);
+      if (p >= 1 && p <= maxPages) result.add(p);
+    }
+  }
+  return [...result].sort((a, b) => a - b);
+}
+
+function sanitizeFtsQuery(raw: string): string {
+  const tokens = raw
+    .replace(/["'()*:^~{}\[\]\\]/g, ' ')
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0 && !/^(AND|OR|NOT|NEAR)$/i.test(t));
+  if (tokens.length === 0) return '';
+  return tokens.map((t) => `"${t}"*`).join(' ');
+}
+
+function hasCjk(text: string): boolean {
+  return /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(text);
+}
+
+function buildSnippetAround(text: string, needle: string, radius = 110): string {
+  const lower = text.toLowerCase();
+  const terms = needle
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  let idx = -1;
+  for (const term of terms) {
+    const found = lower.indexOf(term);
+    if (found !== -1) {
+      idx = found;
+      break;
+    }
+  }
+  if (idx === -1) {
+    return text.slice(0, radius * 2).replace(/\s+/g, ' ').trim();
+  }
+  const start = Math.max(0, idx - radius);
+  const end = Math.min(text.length, idx + radius);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < text.length ? '…' : '';
+  return `${prefix}${text.slice(start, end).replace(/\s+/g, ' ').trim()}${suffix}`;
+}
+
+function stripFrontmatterAndEmptyTemplate(md: string): string {
+  const body = md
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+    .replace(/^#\s+.*$/m, '')
+    .replace(/##\s*(摘要|核心问题与贡献|方法要点|实验与结论|阅读批注)/g, '')
+    .replace(/^\s*-\s*$/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return body;
+}
+
+function stateRank(s: ReadingState): number {
+  if (s === 'done') return 2;
+  if (s === 'reading') return 1;
+  return 0;
+}
+
+export class VaultEngine {
+  private readonly dataDir: string;
+  private vaultPath: string;
+  private db!: DatabaseSync;
+  private agenteroCatalogDetected = false;
+
+  constructor(dataDir: string, vaultPath: string) {
+    this.dataDir = dataDir;
+    this.vaultPath = path.resolve(vaultPath);
+    this.ensureVaultSkeleton();
+    this.openDb();
+  }
+
+  getVaultPath(): string {
+    return this.vaultPath;
+  }
+
+  isAgenteroCatalogDetected(): boolean {
+    return this.agenteroCatalogDetected;
+  }
+
+  vaultExists(): boolean {
+    return fs.existsSync(this.vaultPath);
+  }
+
+  switchVault(newVaultPath: string): void {
+    const resolved = path.resolve(newVaultPath);
+    if (resolved === this.vaultPath) return;
+    try {
+      this.db?.close();
+    } catch {
+      // ignore close errors
+    }
+    this.vaultPath = resolved;
+    this.ensureVaultSkeleton();
+    this.openDb();
+  }
+
+  close(): void {
+    try {
+      this.db?.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  ensureVaultSkeleton(): void {
+    fs.mkdirSync(this.vaultPath, { recursive: true });
+    fs.mkdirSync(path.join(this.vaultPath, 'papers'), { recursive: true });
+    fs.mkdirSync(path.join(this.vaultPath, 'notes'), { recursive: true });
+    const agentsMdPath = path.join(this.vaultPath, 'AGENTS.md');
+    if (!fs.existsSync(agentsMdPath)) {
+      fs.writeFileSync(
+        agentsMdPath,
+        [
+          '# PaperRead Research Vault',
+          '',
+          'This directory follows the Agentero-compatible Vault layout:',
+          '- `papers/<topic>/<paper-id>/`: PDF, `NOTES.md`, optional `PAPER.md`, and `marks/*.json`.',
+          '- `notes/`: Cross-paper concept notes with `[[wikilink]]` references.',
+          '- `.agentero/.trash/`: Soft-deleted papers and notes.',
+          '',
+          'Use the PaperRead MCP tools (`search_vault`, `read_paper_pages`, `open_paper_reader`, `read_note`, `update_note`) to collaborate on papers and notes.',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+    }
+  }
+
+  private openDb(): void {
+    const hash = sha256Short(this.vaultPath);
+    const dbPath = path.join(this.dataDir, `vault-index-${hash}.sqlite`);
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+
+      CREATE TABLE IF NOT EXISTS papers (
+        paper_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        authors_json TEXT NOT NULL DEFAULT '[]',
+        year INTEGER,
+        venue TEXT NOT NULL DEFAULT '',
+        arxiv_id TEXT NOT NULL DEFAULT '',
+        doi TEXT NOT NULL DEFAULT '',
+        abstract TEXT NOT NULL DEFAULT '',
+        topic TEXT NOT NULL DEFAULT '',
+        pdf_filename TEXT NOT NULL DEFAULT '',
+        pdf_size_bytes INTEGER NOT NULL DEFAULT 0,
+        pdf_sha256 TEXT NOT NULL DEFAULT '',
+        has_pdf INTEGER NOT NULL DEFAULT 0,
+        has_notes INTEGER NOT NULL DEFAULT 0,
+        has_paper_md INTEGER NOT NULL DEFAULT 0,
+        page_count INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'unread',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        marks_count INTEGER NOT NULL DEFAULT 0,
+        pdf_mtime_ms REAL NOT NULL DEFAULT 0,
+        notes_mtime_ms REAL NOT NULL DEFAULT 0,
+        paper_md_mtime_ms REAL NOT NULL DEFAULT 0,
+        marks_mtime_ms REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS paper_pages (
+        paper_id TEXT NOT NULL,
+        page_num INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        PRIMARY KEY (paper_id, page_num)
+      );
+
+      CREATE TABLE IF NOT EXISTS vault_notes (
+        note_path TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        mtime_ms REAL NOT NULL DEFAULT 0,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
+        source_type,
+        source_id,
+        title,
+        page_num UNINDEXED,
+        mark_id UNINDEXED,
+        content,
+        tokenize = 'unicode61'
+      );
+    `);
+
+    // Safe online schema migration for existing v1.0 index DBs
+    const cols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(papers)').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+    );
+    if (!cols.has('pdf_size_bytes')) {
+      this.db.exec('ALTER TABLE papers ADD COLUMN pdf_size_bytes INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!cols.has('pdf_sha256')) {
+      this.db.exec("ALTER TABLE papers ADD COLUMN pdf_sha256 TEXT NOT NULL DEFAULT '';");
+    }
+  }
+
+  private safeResolve(vaultRelPath: string): string {
+    const cleaned = vaultRelPath.replace(/^\/+/, '');
+    const resolved = path.resolve(this.vaultPath, cleaned);
+    const base = path.resolve(this.vaultPath);
+    if (resolved !== base && !resolved.startsWith(base + path.sep)) {
+      throw new Error(`Path escapes vault boundary: ${vaultRelPath}`);
+    }
+    return resolved;
+  }
+
+  private getTrashRoot(): string {
+    const dir = path.join(this.vaultPath, '.agentero', '.trash');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  private readAgenteroCatalog(): Map<string, AgenteroCatalogEntry> {
+    const map = new Map<string, AgenteroCatalogEntry>();
+    const catalogPath = path.join(this.vaultPath, '.agentero', 'catalog.sqlite');
+    if (!fs.existsSync(catalogPath)) {
+      this.agenteroCatalogDetected = false;
+      return map;
+    }
+    this.agenteroCatalogDetected = true;
+
+    let catDb: DatabaseSync | null = null;
+    try {
+      catDb = new DatabaseSync(catalogPath, { readOnly: true });
+      const tables = catDb
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all() as Array<{ name: string }>;
+      const hasPapers = tables.some((t) => t.name === 'papers');
+      if (!hasPapers) return map;
+
+      const cols = (
+        catDb.prepare('PRAGMA table_info(papers)').all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      const colSet = new Set(cols);
+      const pathCol = ['path', 'rel_path', 'paper_id', 'folder', 'id'].find((c) =>
+        colSet.has(c)
+      );
+      if (!pathCol) return map;
+
+      const rows = catDb.prepare('SELECT * FROM papers').all() as Array<
+        Record<string, unknown>
+      >;
+      for (const row of rows) {
+        const rawKey = typeof row[pathCol] === 'string' ? (row[pathCol] as string) : '';
+        if (!rawKey) continue;
+        const normalizedKey = toPosix(rawKey).replace(/^\/+|\/+$/g, '');
+        const entry: AgenteroCatalogEntry = {};
+
+        if (typeof row.title === 'string' && row.title.trim()) entry.title = row.title.trim();
+        if (typeof row.venue === 'string' && row.venue.trim()) entry.venue = row.venue.trim();
+        if (typeof row.abstract === 'string' && row.abstract.trim()) {
+          entry.abstract = row.abstract.trim();
+        }
+        if (typeof row.year === 'number') entry.year = row.year;
+        else if (typeof row.year === 'string' && /^\d{4}$/.test(row.year)) {
+          entry.year = Number.parseInt(row.year, 10);
+        }
+        const arxivRaw = row.arxiv_id ?? row.arxiv;
+        if (typeof arxivRaw === 'string' && arxivRaw.trim()) {
+          entry.arxivId = normalizeArxivId(arxivRaw);
+        }
+        if (typeof row.doi === 'string' && row.doi.trim()) {
+          entry.doi = normalizeDoi(row.doi);
+        }
+        const stateRaw = row.state ?? row.reading_state ?? row.status;
+        if (
+          typeof stateRaw === 'string' &&
+          ['unread', 'reading', 'done'].includes(stateRaw.toLowerCase())
+        ) {
+          entry.state = stateRaw.toLowerCase() as ReadingState;
+        }
+        const authorsRaw = row.authors_json ?? row.authors;
+        if (typeof authorsRaw === 'string' && authorsRaw.trim()) {
+          const parsed = safeJsonParse<unknown>(authorsRaw, null);
+          if (Array.isArray(parsed)) {
+            entry.authors = parsed.map(String).filter(Boolean);
+          } else {
+            entry.authors = authorsRaw
+              .split(/[;,]/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+          }
+        }
+        const tagsRaw = row.tags_json ?? row.tags;
+        if (typeof tagsRaw === 'string' && tagsRaw.trim()) {
+          const parsed = safeJsonParse<unknown>(tagsRaw, null);
+          if (Array.isArray(parsed)) {
+            entry.tags = parsed.map(String).filter(Boolean);
+          } else {
+            entry.tags = tagsRaw
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+          }
+        }
+        map.set(normalizedKey, entry);
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      try {
+        catDb?.close();
+      } catch {
+        // ignore
+      }
+    }
+    return map;
+  }
+
+  private discoverPaperDirs(): string[] {
+    const papersRoot = path.join(this.vaultPath, 'papers');
+    if (!fs.existsSync(papersRoot)) return [];
+    const results: string[] = [];
+
+    const walk = (absDir: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+
+      const names = new Set(entries.map((e) => e.name));
+      const hasPaperMarker =
+        names.has('NOTES.md') ||
+        names.has('PAPER.md') ||
+        names.has('marks') ||
+        names.has('source') ||
+        names.has('metadata.json') ||
+        entries.some((e) => e.isFile() && e.name.toLowerCase().endsWith('.pdf'));
+
+      if (absDir !== papersRoot && hasPaperMarker) {
+        const rel = toPosix(path.relative(this.vaultPath, absDir));
+        results.push(rel);
+        return;
+      }
+
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        if (e.name.startsWith('.') || e.name === 'assets' || e.name === 'attachments') continue;
+        walk(path.join(absDir, e.name));
+      }
+    };
+
+    walk(papersRoot);
+    return results.sort();
+  }
+
+  private discoverVaultNotes(): string[] {
+    const notesRoot = path.join(this.vaultPath, 'notes');
+    if (!fs.existsSync(notesRoot)) return [];
+    const results: string[] = [];
+
+    const walk = (absDir: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        if (e.name.startsWith('.')) continue;
+        const full = path.join(absDir, e.name);
+        if (e.isDirectory()) {
+          if (e.name === 'assets') continue;
+          walk(full);
+        } else if (e.isFile() && e.name.toLowerCase().endsWith('.md')) {
+          results.push(toPosix(path.relative(this.vaultPath, full)));
+        }
+      }
+    };
+    walk(notesRoot);
+    return results.sort();
+  }
+
+  private findMainPdf(paperAbsDir: string, leafName: string): string {
+    try {
+      const files = fs
+        .readdirSync(paperAbsDir, { withFileTypes: true })
+        .filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.pdf'))
+        .map((e) => e.name);
+      if (files.length === 0) return '';
+      const exact = files.find(
+        (f) => f.toLowerCase() === `${leafName.toLowerCase()}.pdf`
+      );
+      return exact || files.sort()[0];
+    } catch {
+      return '';
+    }
+  }
+
+  private getMarksDirStats(paperAbsDir: string): { count: number; maxMtimeMs: number } {
+    const marksDir = path.join(paperAbsDir, 'marks');
+    if (!fs.existsSync(marksDir)) return { count: 0, maxMtimeMs: 0 };
+    try {
+      const files = fs
+        .readdirSync(marksDir)
+        .filter((f) => f.toLowerCase().endsWith('.json'));
+      let maxMtime = 0;
+      for (const f of files) {
+        const st = fs.statSync(path.join(marksDir, f));
+        if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+      }
+      return { count: files.length, maxMtimeMs: maxMtime };
+    } catch {
+      return { count: 0, maxMtimeMs: 0 };
+    }
+  }
+
+  async rescan(): Promise<{
+    papersIndexed: number;
+    papersTotal: number;
+    notesTotal: number;
+    agenteroCatalogDetected: boolean;
+  }> {
+    this.ensureVaultSkeleton();
+    const agenteroMap = this.readAgenteroCatalog();
+    const discoveredPaperIds = this.discoverPaperDirs();
+    const discoveredSet = new Set(discoveredPaperIds);
+
+    const existingRows = this.db
+      .prepare('SELECT paper_id FROM papers')
+      .all() as Array<{ paper_id: string }>;
+    for (const row of existingRows) {
+      if (!discoveredSet.has(row.paper_id)) {
+        this.removePaperFromIndex(row.paper_id);
+      }
+    }
+
+    let papersIndexed = 0;
+    for (const paperId of discoveredPaperIds) {
+      const changed = await this.indexSinglePaper(paperId, agenteroMap.get(paperId));
+      if (changed) papersIndexed++;
+    }
+
+    const discoveredNotes = this.discoverVaultNotes();
+    const notesSet = new Set(discoveredNotes);
+    const existingNotes = this.db
+      .prepare('SELECT note_path FROM vault_notes')
+      .all() as Array<{ note_path: string }>;
+    for (const row of existingNotes) {
+      if (!notesSet.has(row.note_path)) {
+        this.removeNoteFromIndex(row.note_path);
+      }
+    }
+
+    for (const notePath of discoveredNotes) {
+      this.indexSingleVaultNote(notePath);
+    }
+
+    return {
+      papersIndexed,
+      papersTotal: discoveredPaperIds.length,
+      notesTotal: discoveredNotes.length,
+      agenteroCatalogDetected: this.agenteroCatalogDetected,
+    };
+  }
+
+  private removePaperFromIndex(paperId: string): void {
+    this.db.prepare('DELETE FROM papers WHERE paper_id = ?').run(paperId);
+    this.db.prepare('DELETE FROM paper_pages WHERE paper_id = ?').run(paperId);
+    this.db.prepare('DELETE FROM fts_chunks WHERE source_id = ?').run(paperId);
+  }
+
+  private removeNoteFromIndex(notePath: string): void {
+    this.db.prepare('DELETE FROM vault_notes WHERE note_path = ?').run(notePath);
+    this.db
+      .prepare("DELETE FROM fts_chunks WHERE source_type = 'note' AND source_id = ?")
+      .run(notePath);
+  }
+
+  async indexSinglePaper(
+    paperId: string,
+    agenteroMeta?: AgenteroCatalogEntry
+  ): Promise<boolean> {
+    const absDir = this.safeResolve(paperId);
+    if (!fs.existsSync(absDir)) return false;
+
+    const leafName = path.basename(paperId);
+    const relFromPapers = paperId.replace(/^papers\/?/, '');
+    const parentTopic = path.posix.dirname(relFromPapers);
+    const topic = parentTopic === '.' ? '' : parentTopic;
+
+    const pdfFilename = this.findMainPdf(absDir, leafName);
+    const pdfAbs = pdfFilename ? path.join(absDir, pdfFilename) : '';
+    const notesAbs = path.join(absDir, 'NOTES.md');
+    const paperMdAbs = path.join(absDir, 'PAPER.md');
+    const legacyMetaAbs = path.join(absDir, 'metadata.json');
+
+    const pdfStat = pdfAbs && fs.existsSync(pdfAbs) ? fs.statSync(pdfAbs) : null;
+    const pdfMtime = pdfStat ? pdfStat.mtimeMs : 0;
+    const pdfSizeBytes = pdfStat ? pdfStat.size : 0;
+    const notesMtime = fs.existsSync(notesAbs) ? fs.statSync(notesAbs).mtimeMs : 0;
+    const paperMdMtime = fs.existsSync(paperMdAbs) ? fs.statSync(paperMdAbs).mtimeMs : 0;
+    const marksStats = this.getMarksDirStats(absDir);
+
+    const existing = this.db
+      .prepare('SELECT * FROM papers WHERE paper_id = ?')
+      .get(paperId) as PaperRow | undefined;
+
+    const pdfChanged =
+      !existing ||
+      existing.pdf_mtime_ms !== pdfMtime ||
+      existing.pdf_filename !== pdfFilename ||
+      existing.pdf_size_bytes !== pdfSizeBytes;
+    const notesChanged = !existing || existing.notes_mtime_ms !== notesMtime;
+    const paperMdChanged = !existing || existing.paper_md_mtime_ms !== paperMdMtime;
+    const marksChanged =
+      !existing ||
+      existing.marks_mtime_ms !== marksStats.maxMtimeMs ||
+      existing.marks_count !== marksStats.count;
+
+    if (!pdfChanged && !notesChanged && !paperMdChanged && !marksChanged) {
+      return false;
+    }
+
+    const nowIso = new Date().toISOString();
+    let title = existing?.title || leafName;
+    let authors = existing ? safeJsonParse<string[]>(existing.authors_json, []) : [];
+    let year: number | null = existing?.year ?? null;
+    let venue = existing?.venue || '';
+    let arxivId = existing?.arxiv_id || '';
+    let doi = existing?.doi || '';
+    let abstract = existing?.abstract || '';
+    let state: ReadingState = (existing?.state as ReadingState) || 'unread';
+    let tags = existing ? safeJsonParse<string[]>(existing.tags_json, []) : [];
+    let pageCount = existing?.page_count || 0;
+    let pdfSha256 = existing?.pdf_sha256 || '';
+    let validPdf = existing ? existing.has_pdf === 1 : false;
+
+    // 1. Optional legacy metadata.json
+    if (fs.existsSync(legacyMetaAbs)) {
+      const m = safeJsonParse<Record<string, unknown>>(
+        fs.readFileSync(legacyMetaAbs, 'utf8'),
+        {}
+      );
+      if (typeof m.title === 'string' && m.title.trim()) title = m.title.trim();
+      if (Array.isArray(m.authors)) authors = m.authors.map(String).filter(Boolean);
+      if (typeof m.year === 'number') year = m.year;
+      if (typeof m.venue === 'string') venue = m.venue;
+      if (typeof m.arxivId === 'string') arxivId = m.arxivId;
+      if (typeof m.doi === 'string') doi = m.doi;
+      if (typeof m.abstract === 'string') abstract = m.abstract;
+    }
+
+    // 2. Agentero catalog read-only hydration
+    if (agenteroMeta) {
+      if (agenteroMeta.title && (!existing || title === leafName)) title = agenteroMeta.title;
+      if (agenteroMeta.authors?.length && authors.length === 0) authors = agenteroMeta.authors;
+      if (agenteroMeta.year && !year) year = agenteroMeta.year;
+      if (agenteroMeta.venue && !venue) venue = agenteroMeta.venue;
+      if (agenteroMeta.arxivId && !arxivId) arxivId = agenteroMeta.arxivId;
+      if (agenteroMeta.doi && !doi) doi = agenteroMeta.doi;
+      if (agenteroMeta.abstract && !abstract) abstract = agenteroMeta.abstract;
+      if (agenteroMeta.state && !existing) state = agenteroMeta.state;
+      if (agenteroMeta.tags?.length && tags.length === 0) tags = agenteroMeta.tags;
+    }
+
+    // 3. Extract PDF pages & SHA-256 if changed
+    if (pdfChanged) {
+      this.db.prepare('DELETE FROM paper_pages WHERE paper_id = ?').run(paperId);
+      this.db
+        .prepare("DELETE FROM fts_chunks WHERE source_type = 'pdf_page' AND source_id = ?")
+        .run(paperId);
+
+      if (pdfAbs && pdfSizeBytes >= 64) {
+        const rawBuf = fs.readFileSync(pdfAbs);
+        if (isValidPdfBuffer(rawBuf)) {
+          validPdf = true;
+          pdfSha256 = sha256Hex(rawBuf);
+          try {
+            const extracted = await extractPdfFromPath(pdfAbs);
+            pageCount = extracted.pageCount;
+            if (title === leafName && extracted.metaTitle) {
+              title = extracted.metaTitle;
+            }
+            if (authors.length === 0 && extracted.metaAuthors.length > 0) {
+              authors = extracted.metaAuthors;
+            }
+            if (!arxivId && extracted.detectedArxivId) arxivId = extracted.detectedArxivId;
+            if (!doi && extracted.detectedDoi) doi = extracted.detectedDoi;
+
+            const insertPage = this.db.prepare(
+              'INSERT OR REPLACE INTO paper_pages (paper_id, page_num, text) VALUES (?, ?, ?)'
+            );
+            const insertFts = this.db.prepare(
+              'INSERT INTO fts_chunks (source_type, source_id, title, page_num, mark_id, content) VALUES (?, ?, ?, ?, ?, ?)'
+            );
+            for (const p of extracted.pages) {
+              insertPage.run(paperId, p.pageNum, p.text);
+              if (p.text.trim()) {
+                insertFts.run('pdf_page', paperId, title, p.pageNum, '', p.text);
+              }
+            }
+          } catch {
+            pageCount = 0;
+          }
+        } else {
+          validPdf = false;
+          pdfSha256 = '';
+          pageCount = 0;
+        }
+      } else {
+        validPdf = false;
+        pdfSha256 = '';
+        pageCount = 0;
+      }
+    }
+
+    // 4. Parse & index NOTES.md
+    if (notesChanged) {
+      this.db
+        .prepare("DELETE FROM fts_chunks WHERE source_type = 'note' AND source_id = ?")
+        .run(paperId);
+      if (fs.existsSync(notesAbs)) {
+        const md = fs.readFileSync(notesAbs, 'utf8');
+        const fm = parseNotesFrontmatter(md);
+        if (fm.title) title = fm.title;
+        if (fm.authors && fm.authors.length > 0) authors = fm.authors;
+        if (fm.year !== undefined) year = fm.year;
+        if (fm.venue !== undefined) venue = fm.venue;
+        if (fm.arxivId !== undefined) arxivId = fm.arxivId;
+        if (fm.doi !== undefined) doi = fm.doi;
+        if (fm.state) state = fm.state;
+        if (fm.tags) tags = fm.tags;
+        if (md.trim()) {
+          this.db
+            .prepare(
+              'INSERT INTO fts_chunks (source_type, source_id, title, page_num, mark_id, content) VALUES (?, ?, ?, ?, ?, ?)'
+            )
+            .run('note', paperId, title, 0, '', md);
+        }
+      }
+    }
+
+    // 5. Index optional PAPER.md
+    if (paperMdChanged) {
+      this.db
+        .prepare("DELETE FROM fts_chunks WHERE source_type = 'paper_md' AND source_id = ?")
+        .run(paperId);
+      if (fs.existsSync(paperMdAbs)) {
+        const md = fs.readFileSync(paperMdAbs, 'utf8');
+        if (md.trim()) {
+          this.db
+            .prepare(
+              'INSERT INTO fts_chunks (source_type, source_id, title, page_num, mark_id, content) VALUES (?, ?, ?, ?, ?, ?)'
+            )
+            .run('paper_md', paperId, title, 0, '', md);
+        }
+      }
+    }
+
+    // 6. Index marks/*.json
+    const marks = this.listMarks(paperId);
+    if (marksChanged) {
+      this.db
+        .prepare("DELETE FROM fts_chunks WHERE source_type = 'mark' AND source_id = ?")
+        .run(paperId);
+      const insertFts = this.db.prepare(
+        'INSERT INTO fts_chunks (source_type, source_id, title, page_num, mark_id, content) VALUES (?, ?, ?, ?, ?, ?)'
+      );
+      for (const mk of marks) {
+        const combined = [mk.text, mk.note, mk.translation].filter(Boolean).join('\n');
+        if (combined.trim()) {
+          insertFts.run('mark', paperId, title, mk.page, mk.id, combined);
+        }
+      }
+    }
+
+    if (existing && existing.title !== title) {
+      this.db
+        .prepare('UPDATE fts_chunks SET title = ? WHERE source_id = ?')
+        .run(title, paperId);
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO papers (
+          paper_id, title, authors_json, year, venue, arxiv_id, doi, abstract,
+          topic, pdf_filename, pdf_size_bytes, pdf_sha256, has_pdf, has_notes,
+          has_paper_md, page_count, state, tags_json, marks_count, pdf_mtime_ms,
+          notes_mtime_ms, paper_md_mtime_ms, marks_mtime_ms, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(paper_id) DO UPDATE SET
+          title = excluded.title,
+          authors_json = excluded.authors_json,
+          year = excluded.year,
+          venue = excluded.venue,
+          arxiv_id = excluded.arxiv_id,
+          doi = excluded.doi,
+          abstract = excluded.abstract,
+          topic = excluded.topic,
+          pdf_filename = excluded.pdf_filename,
+          pdf_size_bytes = excluded.pdf_size_bytes,
+          pdf_sha256 = excluded.pdf_sha256,
+          has_pdf = excluded.has_pdf,
+          has_notes = excluded.has_notes,
+          has_paper_md = excluded.has_paper_md,
+          page_count = excluded.page_count,
+          state = excluded.state,
+          tags_json = excluded.tags_json,
+          marks_count = excluded.marks_count,
+          pdf_mtime_ms = excluded.pdf_mtime_ms,
+          notes_mtime_ms = excluded.notes_mtime_ms,
+          paper_md_mtime_ms = excluded.paper_md_mtime_ms,
+          marks_mtime_ms = excluded.marks_mtime_ms,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        paperId,
+        title,
+        JSON.stringify(authors),
+        year,
+        venue,
+        arxivId,
+        doi,
+        abstract,
+        topic,
+        pdfFilename,
+        pdfSizeBytes,
+        pdfSha256,
+        validPdf ? 1 : 0,
+        notesMtime > 0 ? 1 : 0,
+        paperMdMtime > 0 ? 1 : 0,
+        pageCount,
+        state,
+        JSON.stringify(tags),
+        marks.length,
+        pdfMtime,
+        notesMtime,
+        paperMdMtime,
+        marksStats.maxMtimeMs,
+        existing?.created_at || nowIso,
+        nowIso
+      );
+
+    return true;
+  }
+
+  private indexSingleVaultNote(notePath: string): void {
+    const abs = this.safeResolve(notePath);
+    if (!fs.existsSync(abs)) return;
+    const st = fs.statSync(abs);
+    const existing = this.db
+      .prepare('SELECT mtime_ms FROM vault_notes WHERE note_path = ?')
+      .get(notePath) as { mtime_ms: number } | undefined;
+    if (existing && existing.mtime_ms === st.mtimeMs) return;
+
+    const content = fs.readFileSync(abs, 'utf8');
+    const headingMatch = content.match(/^#\s+(.+)$/m);
+    const fm = parseNotesFrontmatter(content);
+    const title =
+      fm.title ||
+      headingMatch?.[1]?.trim() ||
+      path.basename(notePath, path.extname(notePath));
+
+    this.db
+      .prepare(
+        `INSERT INTO vault_notes (note_path, title, mtime_ms, size_bytes, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(note_path) DO UPDATE SET
+           title = excluded.title,
+           mtime_ms = excluded.mtime_ms,
+           size_bytes = excluded.size_bytes,
+           updated_at = excluded.updated_at`
+      )
+      .run(notePath, title, st.mtimeMs, st.size, new Date(st.mtimeMs).toISOString());
+
+    this.db
+      .prepare("DELETE FROM fts_chunks WHERE source_type = 'note' AND source_id = ?")
+      .run(notePath);
+    if (content.trim()) {
+      this.db
+        .prepare(
+          'INSERT INTO fts_chunks (source_type, source_id, title, page_num, mark_id, content) VALUES (?, ?, ?, ?, ?, ?)'
+        )
+        .run('note', notePath, title, 0, '', content);
+    }
+  }
+
+  private rowToPaperRecord(row: PaperRow): PaperRecord {
+    const absDir = this.safeResolve(row.paper_id);
+    return {
+      paperId: row.paper_id,
+      title: row.title,
+      authors: safeJsonParse<string[]>(row.authors_json, []),
+      year: row.year,
+      venue: row.venue,
+      arxivId: row.arxiv_id,
+      doi: row.doi,
+      abstract: row.abstract,
+      topic: row.topic,
+      pdfFilename: row.pdf_filename,
+      pdfAbsPath: row.pdf_filename ? path.join(absDir, row.pdf_filename) : '',
+      pdfSizeBytes: row.pdf_size_bytes || 0,
+      pdfSha256: row.pdf_sha256 || '',
+      notesAbsPath: path.join(absDir, 'NOTES.md'),
+      hasPdf: row.has_pdf === 1,
+      hasNotes: row.has_notes === 1,
+      hasPaperMd: row.has_paper_md === 1,
+      hasLayout: fs.existsSync(path.join(absDir, 'source', 'layout.json')),
+      pageCount: row.page_count,
+      state: (row.state as ReadingState) || 'unread',
+      tags: safeJsonParse<string[]>(row.tags_json, []),
+      marksCount: row.marks_count,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listPapers(filter?: {
+    topic?: string;
+    state?: ReadingState;
+    tag?: string;
+    query?: string;
+  }): PaperRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM papers ORDER BY updated_at DESC, title ASC')
+      .all() as unknown as PaperRow[];
+
+    let records = rows.map((r) => this.rowToPaperRecord(r));
+
+    if (filter?.topic !== undefined && filter.topic !== '') {
+      const target = sanitizeTopicPath(filter.topic);
+      records = records.filter(
+        (p) => p.topic === target || p.topic.startsWith(`${target}/`)
+      );
+    }
+    if (filter?.state) {
+      records = records.filter((p) => p.state === filter.state);
+    }
+    if (filter?.tag) {
+      const tagLower = filter.tag.toLowerCase();
+      records = records.filter((p) =>
+        p.tags.some((t) => t.toLowerCase() === tagLower)
+      );
+    }
+    if (filter?.query && filter.query.trim()) {
+      const q = filter.query.trim().toLowerCase();
+      records = records.filter(
+        (p) =>
+          p.title.toLowerCase().includes(q) ||
+          p.authors.some((a) => a.toLowerCase().includes(q)) ||
+          p.arxivId.toLowerCase().includes(q) ||
+          p.doi.toLowerCase().includes(q) ||
+          p.tags.some((t) => t.toLowerCase().includes(q)) ||
+          p.topic.toLowerCase().includes(q)
+      );
+    }
+    return records;
+  }
+
+  getPaper(paperId: string): PaperRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM papers WHERE paper_id = ?')
+      .get(paperId) as PaperRow | undefined;
+    return row ? this.rowToPaperRecord(row) : null;
+  }
+
+  listTopics(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT topic FROM papers WHERE topic != '' ORDER BY topic ASC")
+      .all() as Array<{ topic: string }>;
+    return rows.map((r) => r.topic);
+  }
+
+  listAllTags(): string[] {
+    const rows = this.db
+      .prepare('SELECT tags_json FROM papers')
+      .all() as Array<{ tags_json: string }>;
+    const set = new Set<string>();
+    for (const r of rows) {
+      for (const t of safeJsonParse<string[]>(r.tags_json, [])) {
+        if (t.trim()) set.add(t.trim());
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }
+
+  listVaultNotes(): VaultNoteSummary[] {
+    const rows = this.db
+      .prepare(
+        'SELECT note_path, title, size_bytes, updated_at FROM vault_notes ORDER BY updated_at DESC'
+      )
+      .all() as Array<{
+      note_path: string;
+      title: string;
+      size_bytes: number;
+      updated_at: string;
+    }>;
+    return rows.map((r) => ({
+      notePath: r.note_path,
+      title: r.title,
+      absPath: this.safeResolve(r.note_path),
+      sizeBytes: r.size_bytes,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  search(params: {
+    query: string;
+    scope?: 'all' | 'papers' | 'notes' | 'marks';
+    paperId?: string;
+    topic?: string;
+    limit?: number;
+  }): SearchHit[] {
+    const rawQuery = params.query.trim();
+    if (!rawQuery) return [];
+    const limit = Math.min(Math.max(params.limit ?? 15, 1), 50);
+    const scope = params.scope || 'all';
+
+    const whereClauses: string[] = [];
+    const bindArgs: Array<string | number> = [];
+
+    if (scope === 'papers') {
+      whereClauses.push("source_type IN ('pdf_page', 'paper_md')");
+    } else if (scope === 'notes') {
+      whereClauses.push("source_type = 'note'");
+    } else if (scope === 'marks') {
+      whereClauses.push("source_type = 'mark'");
+    }
+
+    if (params.paperId) {
+      whereClauses.push('source_id = ?');
+      bindArgs.push(params.paperId);
+    } else if (params.topic) {
+      const cleanTopic = sanitizeTopicPath(params.topic);
+      whereClauses.push('source_id LIKE ?');
+      bindArgs.push(`papers/${cleanTopic}/%`);
+    }
+
+    const hits: SearchHit[] = [];
+    const seen = new Set<string>();
+
+    const ftsQuery = sanitizeFtsQuery(rawQuery);
+    if (ftsQuery) {
+      try {
+        const extraWhere = whereClauses.length ? `AND ${whereClauses.join(' AND ')}` : '';
+        const sql = `
+          SELECT source_type, source_id, title, page_num, mark_id,
+                 snippet(fts_chunks, 5, '【', '】', '…', 28) AS snip,
+                 bm25(fts_chunks) AS score
+          FROM fts_chunks
+          WHERE fts_chunks MATCH ? ${extraWhere}
+          ORDER BY score ASC
+          LIMIT ?
+        `;
+        const rows = this.db
+          .prepare(sql)
+          .all(ftsQuery, ...bindArgs, limit) as Array<{
+          source_type: SearchHit['sourceType'];
+          source_id: string;
+          title: string;
+          page_num: number;
+          mark_id: string;
+          snip: string;
+          score: number;
+        }>;
+        for (const r of rows) {
+          const pageNum = r.page_num > 0 ? r.page_num : null;
+          const cite = pageNum ? `${r.source_id}#p${pageNum}` : r.source_id;
+          const key = `${r.source_type}:${cite}:${r.mark_id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          hits.push({
+            sourceType: r.source_type,
+            sourceId: r.source_id,
+            title: r.title,
+            pageNum,
+            markId: r.mark_id || undefined,
+            cite,
+            snippet: r.snip,
+            rank: r.score,
+          });
+        }
+      } catch {
+        // Fall through to LIKE fallback
+      }
+    }
+
+    if (hits.length < limit && (hits.length === 0 || hasCjk(rawQuery))) {
+      const extraWhere = whereClauses.length ? `AND ${whereClauses.join(' AND ')}` : '';
+      const likePattern = `%${rawQuery}%`;
+      const sql = `
+        SELECT source_type, source_id, title, page_num, mark_id, content
+        FROM fts_chunks
+        WHERE (content LIKE ? OR title LIKE ?) ${extraWhere}
+        LIMIT ?
+      `;
+      const rows = this.db
+        .prepare(sql)
+        .all(likePattern, likePattern, ...bindArgs, limit) as Array<{
+        source_type: SearchHit['sourceType'];
+        source_id: string;
+        title: string;
+        page_num: number;
+        mark_id: string;
+        content: string;
+      }>;
+      for (const r of rows) {
+        if (hits.length >= limit) break;
+        const pageNum = r.page_num > 0 ? r.page_num : null;
+        const cite = pageNum ? `${r.source_id}#p${pageNum}` : r.source_id;
+        const key = `${r.source_type}:${cite}:${r.mark_id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        hits.push({
+          sourceType: r.source_type,
+          sourceId: r.source_id,
+          title: r.title,
+          pageNum,
+          markId: r.mark_id || undefined,
+          cite,
+          snippet: buildSnippetAround(r.content, rawQuery),
+          rank: 0,
+        });
+      }
+    }
+
+    return hits;
+  }
+
+  readPaperPages(
+    paperId: string,
+    pageSpec?: string
+  ): {
+    paper: PaperRecord;
+    pages: Array<{ pageNum: number; cite: string; text: string }>;
+  } {
+    const paper = this.getPaper(paperId);
+    if (!paper) {
+      throw new Error(`Paper not found: ${paperId}`);
+    }
+    const maxPages = Math.max(paper.pageCount, 1);
+    const wanted = pageSpec
+      ? parsePageSpec(pageSpec, maxPages)
+      : [1, 2, 3].filter((p) => p <= maxPages);
+    if (wanted.length === 0) {
+      throw new Error(
+        `Invalid page range "${pageSpec}" (paper has ${paper.pageCount} pages).`
+      );
+    }
+
+    const placeholders = wanted.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT page_num, text FROM paper_pages WHERE paper_id = ? AND page_num IN (${placeholders}) ORDER BY page_num ASC`
+      )
+      .all(paperId, ...wanted) as Array<{ page_num: number; text: string }>;
+
+    return {
+      paper,
+      pages: rows.map((r) => ({
+        pageNum: r.page_num,
+        cite: `${paperId}#p${r.page_num}`,
+        text: r.text,
+      })),
+    };
+  }
+
+  // ---- Trash / Soft-Delete (.agentero/.trash/) ----
+
+  trashPaper(paperId: string, reason?: string): TrashItem {
+    const paper = this.getPaper(paperId);
+    const absDir = this.safeResolve(paperId);
+    if (!fs.existsSync(absDir)) {
+      this.removePaperFromIndex(paperId);
+      throw new Error(`Paper directory not found: ${paperId}`);
+    }
+
+    const trashRoot = this.getTrashRoot();
+    const trashId = `paper-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const entryDir = path.join(trashRoot, trashId);
+    fs.mkdirSync(entryDir, { recursive: true });
+
+    const payloadDir = path.join(entryDir, 'payload');
+    fs.renameSync(absDir, payloadDir);
+
+    const item: TrashItem = {
+      trashId,
+      kind: 'paper',
+      originalId: paperId,
+      title: paper?.title || path.basename(paperId),
+      deletedAt: new Date().toISOString(),
+      reason,
+    };
+    fs.writeFileSync(
+      path.join(entryDir, 'trash.meta.json'),
+      JSON.stringify(item, null, 2),
+      'utf8'
+    );
+
+    this.removePaperFromIndex(paperId);
+    return item;
+  }
+
+  trashNote(notePath: string, reason?: string): TrashItem {
+    const normalized = notePath.startsWith('notes/') ? notePath : `notes/${notePath}`;
+    const absFile = this.safeResolve(normalized);
+    if (!fs.existsSync(absFile)) {
+      this.removeNoteFromIndex(normalized);
+      throw new Error(`Note not found: ${normalized}`);
+    }
+
+    const existing = this.listVaultNotes().find((n) => n.notePath === normalized);
+    const trashRoot = this.getTrashRoot();
+    const trashId = `note-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const entryDir = path.join(trashRoot, trashId);
+    const payloadDir = path.join(entryDir, 'payload');
+    fs.mkdirSync(payloadDir, { recursive: true });
+
+    fs.renameSync(absFile, path.join(payloadDir, 'note.md'));
+
+    const item: TrashItem = {
+      trashId,
+      kind: 'note',
+      originalId: normalized,
+      title: existing?.title || path.basename(normalized, '.md'),
+      deletedAt: new Date().toISOString(),
+      reason,
+    };
+    fs.writeFileSync(
+      path.join(entryDir, 'trash.meta.json'),
+      JSON.stringify(item, null, 2),
+      'utf8'
+    );
+
+    this.removeNoteFromIndex(normalized);
+    return item;
+  }
+
+  listTrash(): TrashItem[] {
+    const trashRoot = path.join(this.vaultPath, '.agentero', '.trash');
+    if (!fs.existsSync(trashRoot)) return [];
+    const items: TrashItem[] = [];
+    for (const dirName of fs.readdirSync(trashRoot)) {
+      const metaPath = path.join(trashRoot, dirName, 'trash.meta.json');
+      if (!fs.existsSync(metaPath)) continue;
+      const meta = safeJsonParse<TrashItem | null>(fs.readFileSync(metaPath, 'utf8'), null);
+      if (meta && meta.trashId && meta.originalId) {
+        items.push(meta);
+      }
+    }
+    return items.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
+  }
+
+  async restoreTrashItem(
+    trashId: string
+  ): Promise<{ kind: 'paper' | 'note'; restoredId: string; title: string }> {
+    const safeId = trashId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const entryDir = path.join(this.getTrashRoot(), safeId);
+    const metaPath = path.join(entryDir, 'trash.meta.json');
+    if (!fs.existsSync(metaPath)) {
+      throw new Error(`Trash item not found: ${trashId}`);
+    }
+    const meta = safeJsonParse<TrashItem | null>(fs.readFileSync(metaPath, 'utf8'), null);
+    if (!meta) throw new Error(`Corrupted trash metadata: ${trashId}`);
+
+    if (meta.kind === 'paper') {
+      let targetId = meta.originalId;
+      let targetAbs = this.safeResolve(targetId);
+      let suffix = 2;
+      while (fs.existsSync(targetAbs)) {
+        targetId = `${meta.originalId}-restored-${suffix++}`;
+        targetAbs = this.safeResolve(targetId);
+      }
+      fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
+      fs.renameSync(path.join(entryDir, 'payload'), targetAbs);
+      fs.rmSync(entryDir, { recursive: true, force: true });
+      await this.indexSinglePaper(targetId);
+      return { kind: 'paper', restoredId: targetId, title: meta.title };
+    } else {
+      let targetId = meta.originalId;
+      let targetAbs = this.safeResolve(targetId);
+      let suffix = 2;
+      while (fs.existsSync(targetAbs)) {
+        targetId = meta.originalId.replace(/\.md$/i, `-restored-${suffix++}.md`);
+        targetAbs = this.safeResolve(targetId);
+      }
+      fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
+      fs.renameSync(path.join(entryDir, 'payload', 'note.md'), targetAbs);
+      fs.rmSync(entryDir, { recursive: true, force: true });
+      this.indexSingleVaultNote(targetId);
+      return { kind: 'note', restoredId: targetId, title: meta.title };
+    }
+  }
+
+  purgeTrash(trashId?: string): { purgedCount: number } {
+    const trashRoot = path.join(this.vaultPath, '.agentero', '.trash');
+    if (!fs.existsSync(trashRoot)) return { purgedCount: 0 };
+
+    if (trashId) {
+      const safeId = trashId.replace(/[^a-zA-Z0-9_-]/g, '');
+      const entryDir = path.join(trashRoot, safeId);
+      if (!fs.existsSync(entryDir)) return { purgedCount: 0 };
+      fs.rmSync(entryDir, { recursive: true, force: true });
+      return { purgedCount: 1 };
+    }
+
+    const entries = fs.readdirSync(trashRoot);
+    let count = 0;
+    for (const name of entries) {
+      fs.rmSync(path.join(trashRoot, name), { recursive: true, force: true });
+      count++;
+    }
+    return { purgedCount: count };
+  }
+
+  // ---- Duplicate Detection & Merging ----
+
+  findDuplicateMatch(candidate: {
+    doi?: string;
+    arxivId?: string;
+    pdfSha256?: string;
+    title?: string;
+  }): { existingPaper: PaperRecord; matchReason: 'doi' | 'arxiv' | 'pdf_hash' | 'title' } | null {
+    const all = this.listPapers();
+    const normDoi = candidate.doi ? normalizeDoi(candidate.doi).toLowerCase() : '';
+    const normArxiv = candidate.arxivId
+      ? normalizeArxivId(candidate.arxivId).replace(/v\d+$/i, '').toLowerCase()
+      : '';
+    const hash = candidate.pdfSha256 || '';
+    const candTitle = candidate.title?.trim() || '';
+
+    if (normDoi) {
+      const hit = all.find((p) => p.doi && normalizeDoi(p.doi).toLowerCase() === normDoi);
+      if (hit) return { existingPaper: hit, matchReason: 'doi' };
+    }
+    if (normArxiv) {
+      const hit = all.find(
+        (p) =>
+          p.arxivId &&
+          normalizeArxivId(p.arxivId).replace(/v\d+$/i, '').toLowerCase() === normArxiv
+      );
+      if (hit) return { existingPaper: hit, matchReason: 'arxiv' };
+    }
+    if (hash) {
+      const hit = all.find((p) => p.pdfSha256 && p.pdfSha256 === hash);
+      if (hit) return { existingPaper: hit, matchReason: 'pdf_hash' };
+    }
+    if (candTitle.length >= 16) {
+      const hit = all.find(
+        (p) => p.title.length >= 16 && titleSimilarity(p.title, candTitle) >= 0.85
+      );
+      if (hit) return { existingPaper: hit, matchReason: 'title' };
+    }
+    return null;
+  }
+
+  findDuplicates(): DuplicateGroup[] {
+    const papers = this.listPapers();
+    if (papers.length < 2) return [];
+
+    // Union-Find over paper indices
+    const parent = papers.map((_, i) => i);
+    const find = (i: number): number => {
+      while (parent[i] !== i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+      }
+      return i;
+    };
+    const groupReason = new Map<number, { reason: DuplicateGroup['reason']; key: string }>();
+    const union = (
+      i: number,
+      j: number,
+      reason: DuplicateGroup['reason'],
+      key: string
+    ) => {
+      const ri = find(i);
+      const rj = find(j);
+      if (ri !== rj) {
+        parent[rj] = ri;
+      }
+      if (!groupReason.has(ri)) {
+        groupReason.set(ri, { reason, key });
+      }
+    };
+
+    const byDoi = new Map<string, number>();
+    const byArxiv = new Map<string, number>();
+    const byHash = new Map<string, number>();
+
+    for (let i = 0; i < papers.length; i++) {
+      const p = papers[i];
+      if (p.doi) {
+        const k = normalizeDoi(p.doi).toLowerCase();
+        if (byDoi.has(k)) union(byDoi.get(k)!, i, 'doi', p.doi);
+        else byDoi.set(k, i);
+      }
+      if (p.arxivId) {
+        const k = normalizeArxivId(p.arxivId).replace(/v\d+$/i, '').toLowerCase();
+        if (byArxiv.has(k)) union(byArxiv.get(k)!, i, 'arxiv', p.arxivId);
+        else byArxiv.set(k, i);
+      }
+      if (p.pdfSha256) {
+        if (byHash.has(p.pdfSha256)) {
+          union(byHash.get(p.pdfSha256)!, i, 'pdf_hash', p.pdfSha256.slice(0, 10));
+        } else {
+          byHash.set(p.pdfSha256, i);
+        }
+      }
+    }
+
+    // High-confidence title similarity check
+    for (let i = 0; i < papers.length; i++) {
+      if (papers[i].title.length < 16) continue;
+      for (let j = i + 1; j < papers.length; j++) {
+        if (find(i) === find(j)) continue;
+        if (papers[j].title.length < 16) continue;
+        if (titleSimilarity(papers[i].title, papers[j].title) >= 0.85) {
+          union(i, j, 'title', papers[i].title.slice(0, 50));
+        }
+      }
+    }
+
+    const clusters = new Map<number, PaperRecord[]>();
+    for (let i = 0; i < papers.length; i++) {
+      const r = find(i);
+      const list = clusters.get(r) || [];
+      list.push(papers[i]);
+      clusters.set(r, list);
+    }
+
+    const groups: DuplicateGroup[] = [];
+    for (const [rootIdx, list] of clusters.entries()) {
+      if (list.length < 2) continue;
+      // Sort best candidate first (has valid PDF + richer metadata + more marks)
+      const sorted = [...list].sort((a, b) => {
+        const score = (x: PaperRecord) =>
+          (x.hasPdf ? 10 : 0) +
+          (x.authors.length > 0 ? 4 : 0) +
+          (x.year ? 2 : 0) +
+          (x.abstract ? 2 : 0) +
+          x.marksCount;
+        return score(b) - score(a);
+      });
+      const meta = groupReason.get(rootIdx) || { reason: 'title' as const, key: sorted[0].title };
+      groups.push({
+        groupId: `dup-${sha256Short(sorted.map((p) => p.paperId).join('|'))}`,
+        reason: meta.reason,
+        matchKey: meta.key,
+        papers: sorted,
+      });
+    }
+
+    return groups;
+  }
+
+  async mergePapers(
+    keepPaperId: string,
+    duplicatePaperIds: string[]
+  ): Promise<{ mergedPaper: PaperRecord; trashedItems: TrashItem[] }> {
+    const keep = this.getPaper(keepPaperId);
+    if (!keep) throw new Error(`Primary paper not found: ${keepPaperId}`);
+
+    const uniqueDupIds = Array.from(new Set(duplicatePaperIds)).filter(
+      (id) => id !== keepPaperId
+    );
+    if (uniqueDupIds.length === 0) {
+      throw new Error('Provide at least one duplicate paper_id different from keep_paper_id.');
+    }
+
+    const keepAbsDir = this.safeResolve(keepPaperId);
+    const keepLeaf = path.posix.basename(keepPaperId);
+
+    let title = keep.title;
+    let authors = [...keep.authors];
+    let year = keep.year;
+    let venue = keep.venue;
+    let arxivId = keep.arxivId;
+    let doi = keep.doi;
+    let state: ReadingState = keep.state;
+    const tagSet = new Set(keep.tags);
+    let keepHasValidPdf = keep.hasPdf && keep.pdfSizeBytes >= 64;
+
+    const existingMarks = this.listMarks(keepPaperId);
+    const markFingerprints = new Set(
+      existingMarks.map((m) => `${m.page}:${m.text.trim().toLowerCase()}`)
+    );
+
+    const extraNoteSections: string[] = [];
+    const trashedItems: TrashItem[] = [];
+
+    for (const dupId of uniqueDupIds) {
+      const dup = this.getPaper(dupId);
+      if (!dup) continue;
+
+      // 1. Copy valid PDF if keep lacks one
+      if (!keepHasValidPdf && dup.hasPdf && dup.pdfAbsPath && fs.existsSync(dup.pdfAbsPath)) {
+        const pdfBuf = fs.readFileSync(dup.pdfAbsPath);
+        if (isValidPdfBuffer(pdfBuf)) {
+          fs.writeFileSync(path.join(keepAbsDir, `${keepLeaf}.pdf`), pdfBuf);
+          keepHasValidPdf = true;
+        }
+      }
+
+      // 2. Merge metadata (prefer richer values)
+      if ((title === keepLeaf || title.length < 10) && dup.title && dup.title !== path.posix.basename(dupId)) {
+        title = dup.title;
+      }
+      if (authors.length === 0 && dup.authors.length > 0) authors = [...dup.authors];
+      if (!year && dup.year) year = dup.year;
+      if (!venue && dup.venue) venue = dup.venue;
+      if (!arxivId && dup.arxivId) arxivId = dup.arxivId;
+      if (!doi && dup.doi) doi = dup.doi;
+      if (stateRank(dup.state) > stateRank(state)) state = dup.state;
+      for (const t of dup.tags) tagSet.add(t);
+
+      // 3. Merge marks/*.json
+      const dupMarks = this.listMarks(dupId);
+      for (const mk of dupMarks) {
+        const fp = `${mk.page}:${mk.text.trim().toLowerCase()}`;
+        if (markFingerprints.has(fp)) continue;
+        markFingerprints.add(fp);
+        await this.saveMark({
+          paperId: keepPaperId,
+          kind: mk.kind,
+          page: mk.page,
+          rects: mk.rects,
+          text: mk.text,
+          color: mk.color,
+          note: mk.note,
+          translation: mk.translation,
+        });
+      }
+
+      // 4. Preserve any custom user content from dup NOTES.md
+      const dupNotesPath = path.join(this.safeResolve(dupId), 'NOTES.md');
+      if (fs.existsSync(dupNotesPath)) {
+        const dupMd = fs.readFileSync(dupNotesPath, 'utf8');
+        const meaningful = stripFrontmatterAndEmptyTemplate(dupMd);
+        if (meaningful.length > 20) {
+          const cleanBody = dupMd.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
+          extraNoteSections.push(`## 合并自 ${dupId}\n\n${cleanBody}`);
+        }
+      }
+
+      // 5. Soft-delete duplicate into .agentero/.trash/
+      const trashed = this.trashPaper(dupId, `merged into ${keepPaperId}`);
+      trashedItems.push(trashed);
+    }
+
+    // Write merged metadata & appended notes to keep/NOTES.md
+    const keepNotesPath = path.join(keepAbsDir, 'NOTES.md');
+    let keepMd = fs.existsSync(keepNotesPath)
+      ? fs.readFileSync(keepNotesPath, 'utf8')
+      : `# ${title}\n\n`;
+    keepMd = upsertNotesFrontmatter(keepMd, {
+      title,
+      authors,
+      year,
+      venue,
+      arxivId,
+      doi,
+      tags: [...tagSet],
+      state,
+    });
+    if (extraNoteSections.length > 0) {
+      keepMd = `${keepMd.trimEnd()}\n\n---\n\n${extraNoteSections.join('\n\n---\n\n')}\n`;
+    }
+    fs.writeFileSync(keepNotesPath, keepMd, 'utf8');
+
+    await this.indexSinglePaper(keepPaperId);
+    const mergedPaper = this.getPaper(keepPaperId);
+    if (!mergedPaper) throw new Error(`Failed to reload merged paper: ${keepPaperId}`);
+
+    return { mergedPaper, trashedItems };
+  }
+
+  // ---- Marks (marks/*.json) ----
+
+  listMarks(paperId: string): PaperMark[] {
+    const absDir = this.safeResolve(paperId);
+    const marksDir = path.join(absDir, 'marks');
+    if (!fs.existsSync(marksDir)) return [];
+
+    const out: PaperMark[] = [];
+    const files = fs
+      .readdirSync(marksDir)
+      .filter((f) => f.toLowerCase().endsWith('.json'))
+      .sort();
+
+    for (const file of files) {
+      const raw = safeJsonParse<unknown>(
+        fs.readFileSync(path.join(marksDir, file), 'utf8'),
+        null
+      );
+      if (!raw) continue;
+      const items = Array.isArray(raw) ? raw : [raw];
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const m = item as Record<string, unknown>;
+        const id =
+          typeof m.id === 'string' && m.id
+            ? m.id
+            : path.basename(file, '.json');
+        const page =
+          typeof m.page === 'number'
+            ? m.page
+            : typeof m.pageNum === 'number'
+              ? m.pageNum
+              : 1;
+        const rects: MarkRect[] = Array.isArray(m.rects)
+          ? (m.rects as MarkRect[]).filter(
+              (r) =>
+                r &&
+                typeof r.x === 'number' &&
+                typeof r.y === 'number' &&
+                typeof r.w === 'number' &&
+                typeof r.h === 'number'
+            )
+          : [];
+        const colorRaw = typeof m.color === 'string' ? m.color : 'yellow';
+        const color: HighlightColor = ['yellow', 'green', 'blue', 'pink'].includes(colorRaw)
+          ? (colorRaw as HighlightColor)
+          : 'yellow';
+        const kindRaw = typeof m.kind === 'string' ? m.kind : 'highlight';
+        const kind: MarkKind = ['highlight', 'translation', 'note'].includes(kindRaw)
+          ? (kindRaw as MarkKind)
+          : 'highlight';
+
+        out.push({
+          id,
+          paperId,
+          kind,
+          page,
+          rects,
+          text:
+            typeof m.text === 'string'
+              ? m.text
+              : typeof m.quote === 'string'
+                ? m.quote
+                : '',
+          color,
+          note: typeof m.note === 'string' ? m.note : undefined,
+          translation: typeof m.translation === 'string' ? m.translation : undefined,
+          createdAt:
+            typeof m.createdAt === 'string' ? m.createdAt : new Date().toISOString(),
+          updatedAt:
+            typeof m.updatedAt === 'string' ? m.updatedAt : new Date().toISOString(),
+        });
+      }
+    }
+
+    return out.sort((a, b) => a.page - b.page || a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async saveMark(input: {
+    paperId: string;
+    id?: string;
+    kind?: MarkKind;
+    page: number;
+    rects?: MarkRect[];
+    text: string;
+    color?: HighlightColor;
+    note?: string;
+    translation?: string;
+  }): Promise<PaperMark> {
+    const absDir = this.safeResolve(input.paperId);
+    if (!fs.existsSync(absDir)) {
+      throw new Error(`Paper not found: ${input.paperId}`);
+    }
+    const marksDir = path.join(absDir, 'marks');
+    fs.mkdirSync(marksDir, { recursive: true });
+
+    const now = new Date().toISOString();
+    const id =
+      input.id || `mk-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const safeFileId = id.replace(/[^a-zA-Z0-9_-]/g, '');
+    const filePath = path.join(marksDir, `${safeFileId}.json`);
+
+    let existing: Partial<PaperMark> = {};
+    if (fs.existsSync(filePath)) {
+      existing = safeJsonParse<Partial<PaperMark>>(fs.readFileSync(filePath, 'utf8'), {});
+    }
+
+    const mark: PaperMark = {
+      id: safeFileId,
+      paperId: input.paperId,
+      kind:
+        input.kind ?? existing.kind ?? (input.translation ? 'translation' : 'highlight'),
+      page: Math.max(1, Math.floor(input.page)),
+      rects: input.rects ?? existing.rects ?? [],
+      text: input.text ?? existing.text ?? '',
+      color: input.color ?? existing.color ?? 'yellow',
+      note: input.note !== undefined ? input.note : existing.note,
+      translation:
+        input.translation !== undefined ? input.translation : existing.translation,
+      createdAt: existing.createdAt || now,
+      updatedAt: now,
+    };
+
+    fs.writeFileSync(filePath, JSON.stringify(mark, null, 2), 'utf8');
+    await this.indexSinglePaper(input.paperId);
+    return mark;
+  }
+
+  async deleteMark(paperId: string, markId: string): Promise<boolean> {
+    const absDir = this.safeResolve(paperId);
+    const safeFileId = markId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const filePath = path.join(absDir, 'marks', `${safeFileId}.json`);
+    if (!fs.existsSync(filePath)) return false;
+    fs.unlinkSync(filePath);
+    await this.indexSinglePaper(paperId);
+    return true;
+  }
+
+  // ---- Notes & Wikilinks ----
+
+  resolveWikilink(rawTarget: string): WikilinkTarget {
+    const [rawPathPart, aliasPart] = rawTarget.split('|');
+    const target = rawPathPart.trim().split('#')[0].trim();
+    const alias = aliasPart?.trim();
+    if (!target) {
+      return { raw: rawTarget, alias, resolvedType: 'missing' };
+    }
+
+    const targetLower = target.toLowerCase();
+    const targetNoExt = targetLower.replace(/\.md$/i, '');
+
+    const papers = this.listPapers();
+    const notes = this.listVaultNotes();
+
+    const matches: Array<{ type: 'paper' | 'note'; id: string; title: string }> = [];
+
+    for (const p of papers) {
+      const leaf = path.posix.basename(p.paperId).toLowerCase();
+      if (
+        p.paperId.toLowerCase() === targetLower ||
+        leaf === targetNoExt ||
+        (p.arxivId && p.arxivId.toLowerCase() === targetNoExt) ||
+        p.title.toLowerCase() === targetLower
+      ) {
+        matches.push({ type: 'paper', id: p.paperId, title: p.title });
+      }
+    }
+
+    for (const n of notes) {
+      const stem = path.posix.basename(n.notePath, '.md').toLowerCase();
+      const relNoExt = n.notePath.replace(/\.md$/i, '').toLowerCase();
+      if (
+        n.notePath.toLowerCase() === targetLower ||
+        relNoExt === targetNoExt ||
+        stem === targetNoExt ||
+        n.title.toLowerCase() === targetLower
+      ) {
+        matches.push({ type: 'note', id: n.notePath, title: n.title });
+      }
+    }
+
+    if (matches.length === 1) {
+      return {
+        raw: rawTarget,
+        alias,
+        resolvedType: matches[0].type,
+        targetId: matches[0].id,
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        raw: rawTarget,
+        alias,
+        resolvedType: 'ambiguous',
+        candidates: matches,
+      };
+    }
+    return { raw: rawTarget, alias, resolvedType: 'missing' };
+  }
+
+  extractWikilinks(markdown: string): WikilinkTarget[] {
+    const found = new Map<string, WikilinkTarget>();
+    const regex = /\[\[([^\[\]\n]+)\]\]/g;
+    let m: RegExpExecArray | null;
+    while ((m = regex.exec(markdown)) !== null) {
+      const raw = m[1].trim();
+      if (!raw || found.has(raw)) continue;
+      found.set(raw, this.resolveWikilink(raw));
+    }
+    return [...found.values()];
+  }
+
+  readNote(params: { paperId?: string; notePath?: string }): NoteDocument {
+    if (params.paperId) {
+      const paper = this.getPaper(params.paperId);
+      if (!paper) throw new Error(`Paper not found: ${params.paperId}`);
+      const notesAbs = path.join(this.safeResolve(params.paperId), 'NOTES.md');
+      const content = fs.existsSync(notesAbs) ? fs.readFileSync(notesAbs, 'utf8') : '';
+      return {
+        kind: 'paper_note',
+        targetId: params.paperId,
+        title: paper.title,
+        content,
+        revision: `rev-${sha256Short(content)}`,
+        absPath: notesAbs,
+        links: this.extractWikilinks(content),
+      };
+    }
+
+    if (params.notePath) {
+      const normalized = params.notePath.startsWith('notes/')
+        ? params.notePath
+        : `notes/${params.notePath}`;
+      const withExt = normalized.endsWith('.md') ? normalized : `${normalized}.md`;
+      const abs = this.safeResolve(withExt);
+      const content = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
+      const heading = content.match(/^#\s+(.+)$/m)?.[1]?.trim();
+      return {
+        kind: 'vault_note',
+        targetId: withExt,
+        title: heading || path.basename(withExt, '.md'),
+        content,
+        revision: `rev-${sha256Short(content)}`,
+        absPath: abs,
+        links: this.extractWikilinks(content),
+      };
+    }
+
+    throw new Error('Specify either paper_id or note_path.');
+  }
+
+  async updateNote(params: {
+    paperId?: string;
+    notePath?: string;
+    mode: 'append' | 'replace';
+    content: string;
+    expectedRevision?: string;
+  }): Promise<NoteDocument> {
+    const doc = this.readNote({ paperId: params.paperId, notePath: params.notePath });
+
+    let nextContent: string;
+    if (params.mode === 'append') {
+      const sep =
+        doc.content.length === 0
+          ? ''
+          : doc.content.endsWith('\n\n')
+            ? ''
+            : doc.content.endsWith('\n')
+              ? '\n'
+              : '\n\n';
+      nextContent = `${doc.content}${sep}${params.content.trimEnd()}\n`;
+    } else {
+      if (params.expectedRevision && params.expectedRevision !== doc.revision) {
+        throw new Error(
+          `Revision conflict: expected ${params.expectedRevision}, current is ${doc.revision}. Please re-read the note before replacing.`
+        );
+      }
+      nextContent = params.content;
+    }
+
+    fs.mkdirSync(path.dirname(doc.absPath), { recursive: true });
+    fs.writeFileSync(doc.absPath, nextContent, 'utf8');
+
+    if (doc.kind === 'paper_note') {
+      await this.indexSinglePaper(doc.targetId);
+    } else {
+      this.indexSingleVaultNote(doc.targetId);
+    }
+
+    return this.readNote({ paperId: params.paperId, notePath: params.notePath });
+  }
+
+  // ---- Import, Attach PDF & Metadata Refresh ----
+
+  async attachPdfToPaper(
+    paperId: string,
+    pdfBuf: Buffer,
+    options?: {
+      enrichMetadata?: {
+        title?: string;
+        authors?: string[];
+        year?: number | null;
+        venue?: string;
+        arxivId?: string;
+        doi?: string;
+        tags?: string[];
+      };
+    }
+  ): Promise<PaperRecord> {
+    const existing = this.getPaper(paperId);
+    if (!existing) throw new Error(`Paper not found: ${paperId}`);
+    if (!isValidPdfBuffer(pdfBuf)) {
+      throw new Error('上传的文件不是有效的 PDF（文件为空或缺少 %PDF 头）。');
+    }
+
+    const absDir = this.safeResolve(paperId);
+    const leaf = path.posix.basename(paperId);
+    const targetName = existing.pdfFilename || `${leaf}.pdf`;
+    const pdfTarget = path.join(absDir, targetName);
+    fs.writeFileSync(pdfTarget, pdfBuf);
+
+    if (options?.enrichMetadata) {
+      const em = options.enrichMetadata;
+      const mergedTags = Array.from(new Set([...existing.tags, ...(em.tags || [])]));
+      const notesAbs = path.join(absDir, 'NOTES.md');
+      const existingMd = fs.existsSync(notesAbs)
+        ? fs.readFileSync(notesAbs, 'utf8')
+        : `# ${em.title || existing.title}\n\n`;
+      const updatedMd = upsertNotesFrontmatter(existingMd, {
+        title: existing.title === leaf && em.title ? em.title : existing.title,
+        authors: existing.authors.length > 0 ? existing.authors : em.authors || [],
+        year: existing.year ?? em.year ?? null,
+        venue: existing.venue || em.venue || '',
+        arxivId: existing.arxivId || em.arxivId || '',
+        doi: existing.doi || em.doi || '',
+        tags: mergedTags,
+        state: existing.state,
+      });
+      fs.writeFileSync(notesAbs, updatedMd, 'utf8');
+    }
+
+    await this.indexSinglePaper(paperId);
+    const updated = this.getPaper(paperId);
+    if (!updated) throw new Error(`Failed to re-index paper: ${paperId}`);
+    return updated;
+  }
+
+  async refreshPaperMetadata(
+    paperId: string,
+    override?: { arxivId?: string; doi?: string; title?: string }
+  ): Promise<PaperRecord> {
+    const existing = this.getPaper(paperId);
+    if (!existing) throw new Error(`Paper not found: ${paperId}`);
+
+    const arxivId = override?.arxivId?.trim() || existing.arxivId;
+    const doi = override?.doi?.trim() || existing.doi;
+    const titleQuery = override?.title?.trim() || existing.title;
+
+    let fetched = null;
+    if (arxivId) {
+      fetched = await fetchArxivMetadata(arxivId);
+    } else if (doi) {
+      fetched = await fetchDoiMetadata(doi);
+    } else if (titleQuery) {
+      fetched = await searchMetadataByTitle(titleQuery);
+    }
+
+    if (!fetched) {
+      throw new Error(
+        '未能联网匹配到该论文的元数据，请填写准确的 DOI 或 arXiv ID 后重试。'
+      );
+    }
+
+    const absDir = this.safeResolve(paperId);
+    const notesAbs = path.join(absDir, 'NOTES.md');
+    const existingMd = fs.existsSync(notesAbs)
+      ? fs.readFileSync(notesAbs, 'utf8')
+      : `# ${fetched.title}\n\n`;
+
+    const updatedMd = upsertNotesFrontmatter(existingMd, {
+      title: fetched.title || existing.title,
+      authors: fetched.authors.length > 0 ? fetched.authors : existing.authors,
+      year: fetched.year ?? existing.year,
+      venue: fetched.venue || existing.venue,
+      arxivId: fetched.arxivId || existing.arxivId,
+      doi: fetched.doi || existing.doi,
+      tags: existing.tags,
+      state: existing.state,
+    });
+    fs.writeFileSync(notesAbs, updatedMd, 'utf8');
+    await this.indexSinglePaper(paperId);
+
+    const updated = this.getPaper(paperId);
+    if (!updated) throw new Error(`Failed to reload paper after refresh: ${paperId}`);
+    return updated;
+  }
+
+  async importPaper(params: {
+    arxivId?: string;
+    doi?: string;
+    localPdfPath?: string;
+    uploadedPdfBuffer?: Buffer;
+    uploadedPdfBase64?: string;
+    uploadedFilename?: string;
+    topic?: string;
+    tags?: string[];
+    onDuplicate?: DuplicateResolutionMode;
+  }): Promise<ImportResult> {
+    const topic = sanitizeTopicPath(params.topic);
+    const tags = (params.tags || []).map((t) => t.trim()).filter(Boolean);
+    const onDuplicate: DuplicateResolutionMode = params.onDuplicate || 'auto';
+
+    let meta;
+    let localBuf: Buffer | null = null;
+    let pdfDownloaded = false;
+
+    if (params.arxivId) {
+      meta = await fetchArxivMetadata(params.arxivId);
+    } else if (params.doi) {
+      meta = await fetchDoiMetadata(params.doi);
+    } else if (params.localPdfPath) {
+      const resolvedSrc = path.resolve(params.localPdfPath);
+      if (!fs.existsSync(resolvedSrc)) {
+        throw new Error(`Local PDF not found: ${resolvedSrc}`);
+      }
+      localBuf = fs.readFileSync(resolvedSrc);
+      if (!isValidPdfBuffer(localBuf)) {
+        throw new Error(`Invalid or empty PDF file: ${resolvedSrc}`);
+      }
+      meta = await inspectLocalPdfMeta(localBuf, path.basename(resolvedSrc));
+    } else if (params.uploadedPdfBuffer || params.uploadedPdfBase64) {
+      localBuf = params.uploadedPdfBuffer
+        ? Buffer.from(params.uploadedPdfBuffer)
+        : Buffer.from(params.uploadedPdfBase64!, 'base64');
+      if (!isValidPdfBuffer(localBuf)) {
+        throw new Error('上传的文件不是有效的 PDF（文件为空或缺少 %PDF 头）。');
+      }
+      meta = await inspectLocalPdfMeta(localBuf, params.uploadedFilename || 'paper.pdf');
+    } else {
+      throw new Error('Provide one of: arxiv_id, doi, local_pdf_path, or uploaded PDF.');
+    }
+
+    const localSha = localBuf ? sha256Hex(localBuf) : '';
+
+    // Duplicate detection before creating a new directory
+    if (onDuplicate !== 'force_new') {
+      const dup = this.findDuplicateMatch({
+        doi: meta.doi,
+        arxivId: meta.arxivId,
+        pdfSha256: localSha,
+        title: meta.title,
+      });
+
+      if (dup) {
+        const existing = dup.existingPaper;
+        const existingMissingPdf = !existing.hasPdf || existing.pdfSizeBytes < 64;
+
+        // Auto-attach PDF if existing entry had no PDF and we have a local PDF or downloadable URL
+        if (onDuplicate === 'auto' && existingMissingPdf && (localBuf || meta.pdfUrl)) {
+          let bufToWrite = localBuf;
+          if (!bufToWrite && meta.pdfUrl) {
+            const tmpTarget = path.join(
+              this.safeResolve(existing.paperId),
+              `${path.posix.basename(existing.paperId)}.pdf`
+            );
+            const ok = await downloadPdfToFile(meta.pdfUrl, tmpTarget);
+            if (ok) bufToWrite = fs.readFileSync(tmpTarget);
+          }
+          if (bufToWrite && isValidPdfBuffer(bufToWrite)) {
+            const updated = await this.attachPdfToPaper(existing.paperId, bufToWrite, {
+              enrichMetadata: {
+                title: meta.title,
+                authors: meta.authors,
+                year: meta.year,
+                venue: meta.venue,
+                arxivId: meta.arxivId,
+                doi: meta.doi,
+                tags,
+              },
+            });
+            return {
+              status: 'attached_pdf',
+              paper: updated,
+              existingPaper: existing,
+              matchReason: dup.matchReason,
+              pdfDownloaded: true,
+              message: `检测到库中已有相同论文「${updated.title}」（此前缺少 PDF），已自动补挂 PDF 并建索引（共 ${updated.pageCount} 页），未产生重复条目。`,
+            };
+          }
+        }
+
+        if (onDuplicate === 'replace') {
+          let updated = existing;
+          if (localBuf) {
+            updated = await this.attachPdfToPaper(existing.paperId, localBuf, {
+              enrichMetadata: {
+                title: meta.title,
+                authors: meta.authors,
+                year: meta.year,
+                venue: meta.venue,
+                arxivId: meta.arxivId,
+                doi: meta.doi,
+                tags,
+              },
+            });
+            pdfDownloaded = true;
+          } else if (meta.pdfUrl) {
+            const pdfTarget = path.join(
+              this.safeResolve(existing.paperId),
+              existing.pdfFilename || `${path.posix.basename(existing.paperId)}.pdf`
+            );
+            pdfDownloaded = await downloadPdfToFile(meta.pdfUrl, pdfTarget);
+            updated = await this.updatePaperMetadata({
+              paperId: existing.paperId,
+              title: meta.title || existing.title,
+              authors: meta.authors.length ? meta.authors : existing.authors,
+              year: meta.year ?? existing.year,
+              venue: meta.venue || existing.venue,
+              tags: Array.from(new Set([...existing.tags, ...tags])),
+            });
+          } else {
+            updated = await this.updatePaperMetadata({
+              paperId: existing.paperId,
+              title: meta.title || existing.title,
+              authors: meta.authors.length ? meta.authors : existing.authors,
+              year: meta.year ?? existing.year,
+              venue: meta.venue || existing.venue,
+              tags: Array.from(new Set([...existing.tags, ...tags])),
+            });
+          }
+          return {
+            status: 'replaced_pdf',
+            paper: updated,
+            existingPaper: existing,
+            matchReason: dup.matchReason,
+            pdfDownloaded,
+            message: `已更新并合并到已有条目「${updated.title}」（${updated.paperId}）。`,
+          };
+        }
+
+        // Duplicate conflict: let user choose replace / open existing / force new
+        return {
+          status: 'duplicate_conflict',
+          existingPaper: existing,
+          matchReason: dup.matchReason,
+          pdfDownloaded: false,
+          message: `检测到重复论文（按 ${dup.matchReason} 命中已有条目「${existing.title}」）。`,
+        };
+      }
+    }
+
+    // Allocate unique directory slug
+    let slug = meta.slug;
+    let relDir = topic ? `papers/${topic}/${slug}` : `papers/${slug}`;
+    let absDir = this.safeResolve(relDir);
+    let suffix = 2;
+    while (fs.existsSync(absDir)) {
+      slug = `${meta.slug}-${suffix++}`;
+      relDir = topic ? `papers/${topic}/${slug}` : `papers/${slug}`;
+      absDir = this.safeResolve(relDir);
+    }
+
+    fs.mkdirSync(absDir, { recursive: true });
+
+    const pdfTarget = path.join(absDir, `${slug}.pdf`);
+    if (localBuf) {
+      fs.writeFileSync(pdfTarget, localBuf);
+      pdfDownloaded = true;
+    } else if (meta.pdfUrl) {
+      pdfDownloaded = await downloadPdfToFile(meta.pdfUrl, pdfTarget);
+    }
+
+    const notesPath = path.join(absDir, 'NOTES.md');
+    if (!fs.existsSync(notesPath)) {
+      const md = buildNotesTemplate({
+        title: meta.title,
+        authors: meta.authors,
+        year: meta.year,
+        venue: meta.venue,
+        arxivId: meta.arxivId,
+        doi: meta.doi,
+        abstract: meta.abstract,
+        tags,
+        state: 'unread',
+      });
+      fs.writeFileSync(notesPath, md, 'utf8');
+    }
+
+    await this.indexSinglePaper(relDir);
+    const paper = this.getPaper(relDir);
+    if (!paper) {
+      throw new Error(`Failed to index imported paper at ${relDir}`);
+    }
+
+    const message = pdfDownloaded
+      ? `已导入论文「${paper.title}」到 ${relDir}（共 ${paper.pageCount} 页）。`
+      : `已创建论文条目「${paper.title}」（${relDir}），但未能自动下载全文 PDF（可能受限于出版商权限），可直接在阅读器中拖拽补挂本地 PDF。`;
+
+    return { status: 'imported', paper, pdfDownloaded, message };
+  }
+
+  async updatePaperMetadata(params: {
+    paperId: string;
+    title?: string;
+    authors?: string[];
+    year?: number | null;
+    venue?: string;
+    arxivId?: string;
+    doi?: string;
+    tags?: string[];
+    state?: ReadingState;
+    topic?: string;
+  }): Promise<PaperRecord> {
+    const existing = this.getPaper(params.paperId);
+    if (!existing) throw new Error(`Paper not found: ${params.paperId}`);
+
+    let currentPaperId = params.paperId;
+
+    if (params.topic !== undefined) {
+      const nextTopic = sanitizeTopicPath(params.topic);
+      if (nextTopic !== existing.topic) {
+        const leaf = path.posix.basename(currentPaperId);
+        const nextPaperId = nextTopic ? `papers/${nextTopic}/${leaf}` : `papers/${leaf}`;
+        const srcAbs = this.safeResolve(currentPaperId);
+        const dstAbs = this.safeResolve(nextPaperId);
+        if (fs.existsSync(dstAbs)) {
+          throw new Error(`Target folder already exists: ${nextPaperId}`);
+        }
+        fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+        fs.renameSync(srcAbs, dstAbs);
+        this.removePaperFromIndex(currentPaperId);
+        currentPaperId = nextPaperId;
+      }
+    }
+
+    const absDir = this.safeResolve(currentPaperId);
+    const notesAbs = path.join(absDir, 'NOTES.md');
+    const existingMd = fs.existsSync(notesAbs)
+      ? fs.readFileSync(notesAbs, 'utf8')
+      : `# ${params.title || existing.title}\n\n`;
+
+    const updatedMd = upsertNotesFrontmatter(existingMd, {
+      title: params.title ?? existing.title,
+      authors: params.authors ?? existing.authors,
+      year: params.year !== undefined ? params.year : existing.year,
+      venue: params.venue ?? existing.venue,
+      arxivId: params.arxivId !== undefined ? normalizeArxivId(params.arxivId) : existing.arxivId,
+      doi: params.doi !== undefined ? normalizeDoi(params.doi) : existing.doi,
+      tags: params.tags ?? existing.tags,
+      state: params.state ?? existing.state,
+    });
+    fs.writeFileSync(notesAbs, updatedMd, 'utf8');
+
+    await this.indexSinglePaper(currentPaperId);
+    const updated = this.getPaper(currentPaperId);
+    if (!updated) throw new Error(`Failed to reload updated paper: ${currentPaperId}`);
+    return updated;
+  }
+
+  getPaperAbsDir(paperId: string): string {
+    return this.safeResolve(paperId);
+  }
+
+  getPaperLayout(paperId: string): PaperLayout | null {
+    const absDir = this.safeResolve(paperId);
+    const layoutPath = path.join(absDir, 'source', 'layout.json');
+    if (!fs.existsSync(layoutPath)) return null;
+    const loaded = safeJsonParse<PaperLayout | null>(
+      fs.readFileSync(layoutPath, 'utf8'),
+      null
+    );
+    if (!loaded) return null;
+    if ((loaded.version || 1) < 2) {
+      const upgraded = normalizePaperLayout(loaded);
+      try {
+        fs.writeFileSync(layoutPath, JSON.stringify(upgraded, null, 2), 'utf8');
+      } catch {
+        // Non-fatal if read-only
+      }
+      return upgraded;
+    }
+    return loaded;
+  }
+
+  listPaperRegions(
+    paperId: string,
+    filter?: { kind?: RegionKind; page?: number }
+  ): PaperRegion[] {
+    const layout = this.getPaperLayout(paperId);
+    if (!layout) return [];
+    let regions = layout.regions || [];
+    if (filter?.kind) {
+      regions = regions.filter((r) => r.kind === filter.kind);
+    }
+    if (filter?.page) {
+      regions = regions.filter((r) => r.page === filter.page);
+    }
+    return regions;
+  }
+
+  getPaperRegion(paperId: string, regionId: string): PaperRegion | null {
+    const layout = this.getPaperLayout(paperId);
+    if (!layout) return null;
+    return layout.regions.find((r) => r.id === regionId) || null;
+  }
+
+  // ---- PDF Binary Chunk Streaming & Assets ----
+
+  getPdfInfo(
+    paperId: string,
+    chunkSize = 400_000
+  ): {
+    paperId: string;
+    filename: string;
+    totalBytes: number;
+    chunkSize: number;
+    totalChunks: number;
+    pageCount: number;
+  } {
+    const paper = this.getPaper(paperId);
+    if (!paper || !paper.pdfAbsPath || !fs.existsSync(paper.pdfAbsPath)) {
+      throw new Error(`PDF not found for paper: ${paperId}`);
+    }
+    const stat = fs.statSync(paper.pdfAbsPath);
+    if (stat.size < 64) {
+      throw new Error(`PDF file is empty or corrupted (${stat.size} bytes): ${paper.pdfFilename}`);
+    }
+    return {
+      paperId,
+      filename: paper.pdfFilename,
+      totalBytes: stat.size,
+      chunkSize,
+      totalChunks: Math.max(1, Math.ceil(stat.size / chunkSize)),
+      pageCount: paper.pageCount,
+    };
+  }
+
+  readPdfChunk(
+    paperId: string,
+    chunkIndex: number,
+    chunkSize = 400_000
+  ): { chunkIndex: number; totalChunks: number; dataBase64: string } {
+    const info = this.getPdfInfo(paperId, chunkSize);
+    if (chunkIndex < 0 || chunkIndex >= info.totalChunks) {
+      throw new Error(`Chunk index out of range: ${chunkIndex}`);
+    }
+    const paper = this.getPaper(paperId)!;
+    const offset = chunkIndex * chunkSize;
+    const length = Math.min(chunkSize, info.totalBytes - offset);
+    const buf = Buffer.alloc(length);
+    const fd = fs.openSync(paper.pdfAbsPath, 'r');
+    try {
+      fs.readSync(fd, buf, 0, length, offset);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return {
+      chunkIndex,
+      totalChunks: info.totalChunks,
+      dataBase64: buf.toString('base64'),
+    };
+  }
+
+  readAssetDataUri(
+    baseVaultRelDir: string,
+    relAssetPath: string
+  ): {
+    mimeType: string;
+    dataUri: string;
+  } {
+    const combined = path.posix.normalize(path.posix.join(baseVaultRelDir, relAssetPath));
+    const abs = this.safeResolve(combined);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      throw new Error(`Asset not found: ${combined}`);
+    }
+    const ext = path.extname(abs).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.svg': 'image/svg+xml',
+    };
+    const mimeType = mimeMap[ext] || 'application/octet-stream';
+    const b64 = fs.readFileSync(abs).toString('base64');
+    return { mimeType, dataUri: `data:${mimeType};base64,${b64}` };
+  }
+}

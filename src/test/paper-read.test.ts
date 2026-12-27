@@ -1,0 +1,693 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { VaultEngine } from '../server/vault.js';
+import { APP_MIME_TYPE, APP_URI } from '../server/index.js';
+import { detectIdFromFilename, extractPdfFromBuffer } from '../server/pdf-extract.js';
+import {
+  buildAndSaveLayoutFromPaddleJsonl,
+  extractTextReferences,
+  normalizePaperLayout,
+  parseCanonicalRefLabel,
+} from '../server/paddle-parser.js';
+
+function createSampleTwoPagePdf(
+  page1Content: string,
+  page2Content: string,
+  options?: { padBytes?: number; customStream1?: string }
+): Buffer {
+  const esc = (s: string) =>
+    s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+  const pad = options?.padBytes ? `\n%${'X'.repeat(options.padBytes)}\n` : '';
+  const stream1 =
+    options?.customStream1 ||
+    `BT /F1 18 Tf 72 720 Td (${esc(page1Content)}) Tj ET${pad}`;
+  const stream2 = `BT /F1 12 Tf 72 720 Td (${esc(page2Content)}) Tj ET`;
+
+  const objects: string[] = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>\nendobj\n',
+    '4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>\nendobj\n',
+    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    `6 0 obj\n<< /Length ${Buffer.byteLength(stream1, 'utf8')} >>\nstream\n${stream1}\nendstream\nendobj\n`,
+    `7 0 obj\n<< /Length ${Buffer.byteLength(stream2, 'utf8')} >>\nstream\n${stream2}\nendstream\nendobj\n`,
+  ];
+
+  let body = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(body, 'utf8'));
+    body += obj;
+  }
+  const xrefPos = Buffer.byteLength(body, 'utf8');
+  body += `xref\n0 ${objects.length + 1}\n`;
+  body += '0000000000 65535 f \n';
+  for (let i = 1; i < offsets.length; i++) {
+    body += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  return Buffer.from(body, 'utf8');
+}
+
+function makeTempWorkspace() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-read-test-'));
+  const vaultPath = path.join(root, 'vault');
+  const dataDir = path.join(root, 'data');
+  return { root, vaultPath, dataDir };
+}
+
+test('PDF extraction: never detaches caller Buffer (0-byte regression), skips journal header by font size, detects filename DOI', async () => {
+  // 1. Filename DOI & arXiv detection
+  assert.deepEqual(detectIdFromFilename('10_1172_JCI186889.pdf'), {
+    arxivId: '',
+    doi: '10.1172/JCI186889',
+  });
+  assert.deepEqual(detectIdFromFilename('1706.03762v5.pdf'), {
+    arxivId: '1706.03762',
+    doi: '',
+  });
+
+  // 2. Large (>16KB, non-slab) PDF with small journal header + large title
+  const customStream1 = [
+    'BT /F1 9 Tf 72 760 Td (The Journal of Clinical Investigation) Tj ET',
+    'BT /F1 8 Tf 72 745 Td (C L I N I C A L  R E S E A R C H) Tj ET',
+    'BT /F1 18 Tf 72 690 Td (Cellular and molecular features of asthma mucus plugs) Tj ET',
+    'BT /F1 10 Tf 72 640 Td (DOI: 10.9999/jci.mock.2025) Tj ET',
+    `%${'P'.repeat(24_000)}`,
+  ].join('\n');
+
+  const largePdf = createSampleTwoPagePdf('', 'Page two methods discussion', {
+    customStream1,
+  });
+  // Ensure dedicated ArrayBuffer (not pooled slab) so detach bug would trigger if unfixed!
+  const dedicatedBuf = Buffer.from(new Uint8Array(largePdf));
+  const origSize = dedicatedBuf.byteLength;
+  const origHash = crypto.createHash('sha256').update(dedicatedBuf).digest('hex');
+
+  const extracted = await extractPdfFromBuffer(dedicatedBuf);
+
+  // Caller Buffer MUST remain completely intact (not 0 bytes!)
+  assert.equal(dedicatedBuf.byteLength, origSize);
+  assert.equal(
+    crypto.createHash('sha256').update(dedicatedBuf).digest('hex'),
+    origHash
+  );
+
+  // Font-size weighted title skips journal header
+  assert.equal(
+    extracted.metaTitle,
+    'Cellular and molecular features of asthma mucus plugs'
+  );
+  assert.equal(extracted.detectedDoi, '10.9999/jci.mock.2025');
+  assert.equal(extracted.pageCount, 2);
+});
+
+test('VaultEngine: Agentero compatibility, dedup auto-attach, merge, trash/restore, marks, notes & wikilinks', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  try {
+    // Seed an existing Agentero catalog.sqlite + paper folder BEFORE VaultEngine opens
+    const existingPaperDir = path.join(vaultPath, 'papers', 'legacy', '1706.03762');
+    fs.mkdirSync(existingPaperDir, { recursive: true });
+    fs.mkdirSync(path.join(vaultPath, '.agentero'), { recursive: true });
+
+    const samplePdf = createSampleTwoPagePdf(
+      'Attention Is All You Need. Scaled Dot-Product Attention computes query key dot products.',
+      'Multi-Head Attention allows the model to jointly attend to information from different subspaces.',
+      { padBytes: 20_000 }
+    );
+    fs.writeFileSync(path.join(existingPaperDir, '1706.03762.pdf'), samplePdf);
+
+    const agenteroCatalogPath = path.join(vaultPath, '.agentero', 'catalog.sqlite');
+    const catDb = new DatabaseSync(agenteroCatalogPath);
+    catDb.exec(`
+      CREATE TABLE papers (
+        path TEXT PRIMARY KEY,
+        title TEXT,
+        authors_json TEXT,
+        year INTEGER,
+        venue TEXT,
+        arxiv_id TEXT,
+        state TEXT,
+        tags_json TEXT
+      );
+    `);
+    catDb
+      .prepare(`INSERT INTO papers VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        'papers/legacy/1706.03762',
+        'Attention Is All You Need',
+        JSON.stringify(['Ashish Vaswani', 'Noam Shazeer']),
+        2017,
+        'NeurIPS',
+        '1706.03762',
+        'reading',
+        JSON.stringify(['transformer', 'attention'])
+      );
+    catDb.close();
+    const catalogMtimeBefore = fs.statSync(agenteroCatalogPath).mtimeMs;
+
+    const engine = new VaultEngine(dataDir, vaultPath);
+    const scanRes = await engine.rescan();
+    assert.equal(scanRes.papersTotal, 1);
+    assert.equal(scanRes.agenteroCatalogDetected, true);
+    assert.equal(fs.statSync(agenteroCatalogPath).mtimeMs, catalogMtimeBefore);
+
+    const paper = engine.getPaper('papers/legacy/1706.03762');
+    assert.ok(paper);
+    assert.equal(paper.title, 'Attention Is All You Need');
+    assert.equal(paper.hasPdf, true);
+    assert.equal(paper.pdfSizeBytes, samplePdf.byteLength);
+    assert.equal(paper.pageCount, 2);
+
+    // Search + marks + notes + wikilinks
+    const enHits = engine.search({ query: 'Multi-Head Attention', scope: 'papers' });
+    assert.ok(enHits.length >= 1);
+    assert.equal(enHits[0].cite, 'papers/legacy/1706.03762#p2');
+
+    const mark = await engine.saveMark({
+      paperId: paper.paperId,
+      kind: 'translation',
+      page: 1,
+      rects: [{ x: 0.1, y: 0.2, w: 0.5, h: 0.04 }],
+      text: 'Scaled Dot-Product Attention',
+      color: 'blue',
+      translation: '缩放点积注意力机制',
+      note: '核心公式见 p.1',
+    });
+    assert.equal(engine.search({ query: '缩放点积注意力', scope: 'marks' }).length, 1);
+
+    const noteBefore = engine.readNote({ paperId: paper.paperId });
+    const appended = await engine.updateNote({
+      paperId: paper.paperId,
+      mode: 'append',
+      content: '## 核心记录\n\n参考 [[transformer-survey]] 与 [[1706.03762]]。',
+    });
+    await assert.rejects(
+      () =>
+        engine.updateNote({
+          paperId: paper.paperId,
+          mode: 'replace',
+          content: 'overwrite',
+          expectedRevision: noteBefore.revision,
+        }),
+      /Revision conflict/
+    );
+    assert.notEqual(appended.revision, noteBefore.revision);
+
+    await engine.updateNote({
+      notePath: 'notes/transformer-survey.md',
+      mode: 'replace',
+      content: '# Transformer 综述\n\n核心基石论文：[[1706.03762]]。\n',
+    });
+    assert.equal(engine.resolveWikilink('1706.03762').targetId, 'papers/legacy/1706.03762');
+
+    // Dedup auto-attach test: seed a DOI entry WITHOUT PDF, then import local PDF matching same DOI
+    const noPdfDir = path.join(vaultPath, 'papers', 'bio-no-pdf');
+    fs.mkdirSync(noPdfDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(noPdfDir, 'NOTES.md'),
+      '---\ntitle: "Asthma Mucus Plugs Study"\nauthors: ["Maude Liegeois"]\nyear: 2025\ndoi: "10.9999/mock.jci.1"\nstate: unread\ntags: ["asthma"]\n---\n\n# Asthma Mucus Plugs Study\n',
+      'utf8'
+    );
+    await engine.indexSinglePaper('papers/bio-no-pdf');
+    const beforeAttach = engine.getPaper('papers/bio-no-pdf')!;
+    assert.equal(beforeAttach.hasPdf, false);
+
+    const bioPdf = createSampleTwoPagePdf(
+      'Asthma Mucus Plugs Study DOI: 10.9999/mock.jci.1',
+      'Eosinophil peroxidase findings',
+      { padBytes: 24_000 }
+    );
+    const attachedRes = await engine.importPaper({
+      uploadedPdfBuffer: bioPdf,
+      uploadedFilename: '10_9999_mock_jci_1.pdf',
+      onDuplicate: 'auto',
+    });
+    assert.equal(attachedRes.status, 'attached_pdf');
+    assert.equal(attachedRes.paper?.paperId, 'papers/bio-no-pdf');
+    assert.equal(attachedRes.paper?.hasPdf, true);
+    assert.equal(attachedRes.paper?.pdfSizeBytes, bioPdf.byteLength);
+    assert.equal(attachedRes.paper?.pageCount, 2);
+
+    // Re-importing same PDF now triggers duplicate_conflict
+    const conflictRes = await engine.importPaper({
+      uploadedPdfBuffer: bioPdf,
+      uploadedFilename: 'duplicate.pdf',
+      onDuplicate: 'auto',
+    });
+    assert.equal(conflictRes.status, 'duplicate_conflict');
+    assert.equal(conflictRes.existingPaper?.paperId, 'papers/bio-no-pdf');
+
+    // Force-new creates a duplicate -> findDuplicates detects it -> mergePapers merges & trashes duplicate
+    const forced = await engine.importPaper({
+      uploadedPdfBuffer: bioPdf,
+      uploadedFilename: 'duplicate.pdf',
+      tags: ['pulmonary'],
+      onDuplicate: 'force_new',
+    });
+    assert.equal(forced.status, 'imported');
+    assert.ok(forced.paper);
+    await engine.saveMark({
+      paperId: forced.paper.paperId,
+      page: 2,
+      text: 'Eosinophil peroxidase findings',
+      color: 'green',
+    });
+    await engine.updateNote({
+      paperId: forced.paper.paperId,
+      mode: 'append',
+      content: '这是一段来自重复条目的重要自定义笔记内容，合并后不应丢失。',
+    });
+
+    const dupGroups = engine.findDuplicates();
+    assert.equal(dupGroups.length, 1);
+    assert.equal(dupGroups[0].papers.length, 2);
+
+    const merged = await engine.mergePapers('papers/bio-no-pdf', [forced.paper.paperId]);
+    assert.equal(merged.trashedItems.length, 1);
+    assert.ok(merged.mergedPaper.tags.includes('asthma'));
+    assert.ok(merged.mergedPaper.tags.includes('pulmonary'));
+    assert.equal(engine.listMarks('papers/bio-no-pdf').length, 1);
+    assert.match(
+      engine.readNote({ paperId: 'papers/bio-no-pdf' }).content,
+      /来自重复条目的重要自定义笔记内容/
+    );
+    assert.equal(engine.findDuplicates().length, 0);
+
+    // Trash & Restore & Purge lifecycle
+    const trashed = engine.trashPaper('papers/legacy/1706.03762', 'test cleanup');
+    assert.equal(engine.getPaper('papers/legacy/1706.03762'), null);
+    assert.ok(engine.listTrash().some((t) => t.trashId === trashed.trashId));
+
+    const restored = await engine.restoreTrashItem(trashed.trashId);
+    assert.equal(restored.restoredId, 'papers/legacy/1706.03762');
+    assert.ok(engine.getPaper('papers/legacy/1706.03762'));
+    assert.equal(engine.listMarks('papers/legacy/1706.03762').length, 1);
+
+    // Purge remaining merged duplicate in trash
+    const purged = engine.purgeTrash();
+    assert.equal(purged.purgedCount, 1);
+    assert.equal(engine.listTrash().length, 0);
+
+    assert.equal(await engine.deleteMark(paper.paperId, mark.id), true);
+    engine.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Live MCP Server over stdio: chunked PDF upload, dedup conflict, trash/restore, and UI resource', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  const projectRoot = path.resolve(
+    path.dirname(new URL(import.meta.url).pathname),
+    '../..'
+  );
+  const serverEntry = path.join(projectRoot, 'dist', 'server', 'index.js');
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverEntry, `--data-dir=${dataDir}`, `--vault=${vaultPath}`],
+  });
+  const client = new Client({ name: 'paper-read-test-client', version: '1.1.0' });
+
+  try {
+    await client.connect(transport);
+
+    const resources = await client.listResources();
+    const uiRes = resources.resources.find((r) => r.uri === APP_URI);
+    assert.ok(uiRes);
+    assert.equal(uiRes.mimeType, APP_MIME_TYPE);
+
+    const readRes = await client.readResource({ uri: APP_URI });
+    const htmlContent = readRes.contents[0];
+    assert.ok('text' in htmlContent && typeof htmlContent.text === 'string');
+    assert.ok(Buffer.byteLength(htmlContent.text, 'utf8') < 10 * 1024 * 1024);
+
+    // Verify new tools registered & app_purge_trash is app-only
+    const toolsRes = await client.listTools();
+    const byName = new Map(toolsRes.tools.map((t) => [t.name, t]));
+    assert.ok(byName.has('trash_paper'));
+    assert.ok(byName.has('restore_trash_item'));
+    assert.ok(byName.has('find_duplicates'));
+    assert.ok(byName.has('merge_papers'));
+    assert.ok(byName.has('refresh_paper_metadata'));
+    assert.deepEqual(
+      (byName.get('app_purge_trash')?._meta as Record<string, Record<string, unknown>>)?.ui
+        ?.visibility,
+      ['app']
+    );
+
+    // Chunked PDF upload over MCP stdio (2 chunks of a >20KB PDF)
+    const samplePdf = createSampleTwoPagePdf(
+      'Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks',
+      'Dense Passage Retrieval indexes Wikipedia chunks cleanly.',
+      { padBytes: 22_000 }
+    );
+    const mid = Math.ceil(samplePdf.byteLength / 2);
+    const startRes = await client.callTool({
+      name: 'app_upload_pdf_start',
+      arguments: {
+        filename: 'rag-paper.pdf',
+        total_bytes: samplePdf.byteLength,
+        total_chunks: 2,
+      },
+    });
+    const uploadId = (startRes.structuredContent as { upload_id: string }).upload_id;
+
+    await client.callTool({
+      name: 'app_upload_pdf_chunk',
+      arguments: {
+        upload_id: uploadId,
+        chunk_index: 0,
+        data_base64: samplePdf.subarray(0, mid).toString('base64'),
+      },
+    });
+    await client.callTool({
+      name: 'app_upload_pdf_chunk',
+      arguments: {
+        upload_id: uploadId,
+        chunk_index: 1,
+        data_base64: samplePdf.subarray(mid).toString('base64'),
+      },
+    });
+
+    const finishRes = await client.callTool({
+      name: 'app_upload_pdf_finish',
+      arguments: {
+        upload_id: uploadId,
+        topic: 'rag',
+        tags: ['rag', 'nlp'],
+      },
+    });
+    const uploaded = finishRes.structuredContent as {
+      status: string;
+      paper: { paperId: string; pageCount: number; pdfSizeBytes: number; hasPdf: boolean };
+    };
+    assert.equal(uploaded.status, 'imported');
+    assert.equal(uploaded.paper.hasPdf, true);
+    assert.equal(uploaded.paper.pdfSizeBytes, samplePdf.byteLength);
+    assert.equal(uploaded.paper.pageCount, 2);
+
+    // Verify chunked download reproduces exact PDF bytes
+    const infoRes = await client.callTool({
+      name: 'app_read_pdf_info',
+      arguments: { paper_id: uploaded.paper.paperId },
+    });
+    const pdfInfo = infoRes.structuredContent as {
+      totalBytes: number;
+      totalChunks: number;
+      chunkSize: number;
+    };
+    assert.equal(pdfInfo.totalBytes, samplePdf.byteLength);
+
+    // Trash & restore via MCP tools
+    const trashRes = await client.callTool({
+      name: 'trash_paper',
+      arguments: { paper_id: uploaded.paper.paperId, reason: 'cleanup' },
+    });
+    const trashItem = (trashRes.structuredContent as { item: { trashId: string } }).item;
+    const restoreRes = await client.callTool({
+      name: 'restore_trash_item',
+      arguments: { trash_id: trashItem.trashId },
+    });
+    assert.equal(
+      (restoreRes.structuredContent as { restoredId: string }).restoredId,
+      uploaded.paper.paperId
+    );
+
+    // Verify PaddleOCR layout JSONL parsing -> source/layout.json + PAPER.md + assets/regions + MCP region tools
+    assert.deepEqual(parseCanonicalRefLabel('Figure 2. Architecture overview'), {
+      refKey: 'fig:2',
+      label: 'Figure 2',
+    });
+    assert.deepEqual(parseCanonicalRefLabel('Extended Data Fig. 3 | Proteomics'), {
+      refKey: 'ext-fig:3',
+      label: 'Extended Data Fig. 3',
+    });
+    assert.equal(extractTextReferences('As shown in Fig. 2A and Table 1.').length, 2);
+
+    const fakePngBase64 = Buffer.alloc(96, 137).toString('base64');
+    const mockJsonl = [
+      JSON.stringify({
+        result: {
+          layoutParsingResults: [
+            {
+              prunedResult: {
+                page_index: 0,
+                width: 1000,
+                height: 1400,
+                parsing_res_list: [
+                  {
+                    block_id: 0,
+                    block_order: 1,
+                    block_label: 'paragraph_title',
+                    block_bbox: [100, 80, 700, 130],
+                    block_content: '1. Introduction',
+                  },
+                  {
+                    block_id: 1,
+                    block_order: 2,
+                    block_label: 'text',
+                    block_bbox: [100, 160, 900, 320],
+                    block_content:
+                      'As illustrated in Figure 2 and summarized in Table 1, our method outperforms baselines.',
+                  },
+                  {
+                    block_id: 2,
+                    block_order: 3,
+                    block_label: 'display_formula',
+                    block_bbox: [200, 360, 800, 440],
+                    block_content: '$$\\text{Attention}(Q,K,V)=\\text{softmax}(QK^T/\\sqrt{d_k})V$$',
+                  },
+                ],
+              },
+              markdown: {
+                text: '## 1. Introduction\n\nAs illustrated in Figure 2 and summarized in Table 1, our method outperforms baselines.',
+                images: {},
+              },
+            },
+            {
+              prunedResult: {
+                page_index: 1,
+                width: 1000,
+                height: 1400,
+                parsing_res_list: [
+                  {
+                    block_id: 0,
+                    block_order: 1,
+                    block_label: 'image',
+                    block_bbox: [120, 100, 880, 520],
+                    block_content: '![](imgs/fig2.png)',
+                  },
+                  {
+                    block_id: 1,
+                    block_order: 2,
+                    block_label: 'figure_title',
+                    block_bbox: [120, 535, 880, 590],
+                    block_content: 'Figure 2. Overview of our neural retrieval pipeline.',
+                  },
+                  {
+                    block_id: 2,
+                    block_order: 3,
+                    block_label: 'table_title',
+                    block_bbox: [120, 680, 880, 725],
+                    block_content: 'Table 1: Main benchmark comparison on NQ.',
+                  },
+                  {
+                    block_id: 3,
+                    block_order: 4,
+                    block_label: 'table',
+                    block_bbox: [120, 735, 880, 980],
+                    block_content: '| Model | EM |\n|---|---|\n| RAG | 44.5 |',
+                  },
+                ],
+              },
+              markdown: {
+                text: '![](imgs/fig2.png)\n\nFigure 2. Overview of our neural retrieval pipeline.\n\n| Model | EM |\n|---|---|\n| RAG | 44.5 |',
+                images: { 'imgs/fig2.png': fakePngBase64 },
+              },
+            },
+          ],
+        },
+      }),
+    ].join('\n');
+
+    const paperAbsDir = path.join(vaultPath, uploaded.paper.paperId);
+    const { layout } = await buildAndSaveLayoutFromPaddleJsonl({
+      paperId: uploaded.paper.paperId,
+      paperAbsDir,
+      model: 'PaddleOCR-VL-1.5',
+      jsonlText: mockJsonl,
+    });
+    assert.equal(layout.summary.figures, 1);
+    assert.equal(layout.summary.tables, 1);
+    assert.equal(layout.summary.formulas, 1);
+    assert.equal(layout.summary.headings, 1);
+
+    const figRegion = layout.regions.find((r) => r.kind === 'figure')!;
+    assert.equal(figRegion.label, 'Figure 2');
+    assert.equal(figRegion.refKey, 'fig:2');
+    assert.match(figRegion.caption || '', /Overview of our neural retrieval pipeline/);
+    assert.ok(figRegion.imageRelPath && fs.existsSync(path.join(paperAbsDir, figRegion.imageRelPath)));
+
+    const introPara = layout.regions.find((r) => r.kind === 'paragraph')!;
+    assert.equal(introPara.refs?.length, 2);
+    assert.equal(introPara.refs?.[0].targetPage, 2);
+    assert.equal(introPara.refs?.[0].targetRegionId, figRegion.id);
+
+    // Query parsed regions through live MCP tools
+    await client.callTool({ name: 'rescan_vault', arguments: {} });
+    const regionsRes = await client.callTool({
+      name: 'list_paper_regions',
+      arguments: { paper_id: uploaded.paper.paperId, kind: 'table' },
+    });
+    const tableRegions = (regionsRes.structuredContent as { regions: Array<{ id: string; label: string }> }).regions;
+    assert.equal(tableRegions.length, 1);
+    assert.equal(tableRegions[0].label, 'Table 1');
+
+    const regionDetail = await client.callTool({
+      name: 'get_paper_region',
+      arguments: { paper_id: uploaded.paper.paperId, region_id: tableRegions[0].id },
+    });
+    assert.match((regionDetail.content as Array<{ text: string }>)[0].text, /44\.5/);
+
+    const jumpRes = await client.callTool({
+      name: 'open_paper_reader',
+      arguments: { paper_id: uploaded.paper.paperId, region_id: figRegion.id },
+    });
+    const jumpData = jumpRes.structuredContent as {
+      activeCommand: { page: number; regionId: string };
+    };
+    assert.equal(jumpData.activeCommand.page, 2);
+    assert.equal(jumpData.activeCommand.regionId, figRegion.id);
+
+    // Verify v2 normalizer: multi-panel figure grouping + cross-page caption pairing + cross-page continuation skipping figure plate
+    const multiPanelLayout = normalizePaperLayout({
+      version: 1,
+      paperId: 'papers/mock',
+      provider: 'baidu-aistudio-paddleocr',
+      model: 'PaddleOCR-VL-1.5',
+      parsedAt: new Date().toISOString(),
+      pageCount: 3,
+      summary: { figures: 3, tables: 0, formulas: 0, headings: 0, paragraphs: 2 },
+      regions: [
+        {
+          id: 'p1-para-1',
+          page: 1,
+          order: 1,
+          kind: 'paragraph',
+          rawLabel: 'text',
+          bbox: { x: 0.08, y: 0.7, w: 0.4, h: 0.2 },
+          content: 'In considering the cellular mechanisms of asthma mucus plugs,',
+        },
+        {
+          id: 'p2-fig-a',
+          page: 2,
+          order: 1,
+          kind: 'figure',
+          rawLabel: 'image',
+          bbox: { x: 0.08, y: 0.08, w: 0.35, h: 0.35 },
+          content: '',
+        },
+        {
+          id: 'p2-fig-b',
+          page: 2,
+          order: 2,
+          kind: 'figure',
+          rawLabel: 'chart',
+          bbox: { x: 0.48, y: 0.08, w: 0.4, h: 0.35 },
+          content: '',
+        },
+        {
+          id: 'p2-fig-c',
+          page: 2,
+          order: 3,
+          kind: 'figure',
+          rawLabel: 'chart',
+          bbox: { x: 0.08, y: 0.48, w: 0.8, h: 0.38 },
+          content: '',
+        },
+        {
+          id: 'p3-cap-2',
+          page: 3,
+          order: 1,
+          kind: 'paragraph',
+          rawLabel: 'text',
+          bbox: { x: 0.08, y: 0.07, w: 0.84, h: 0.12 },
+          content: 'Figure 2. Multi-panel spatial proteomics of airway mucus plugs.',
+        },
+        {
+          id: 'p3-para-2',
+          page: 3,
+          order: 2,
+          kind: 'paragraph',
+          rawLabel: 'text',
+          bbox: { x: 0.08, y: 0.25, w: 0.4, h: 0.2 },
+          content: 'we observed strong MUC5AC enrichment across fatal asthma donors.',
+        },
+      ],
+    });
+    assert.equal(multiPanelLayout.version, 2);
+    assert.equal(multiPanelLayout.summary.figures, 1);
+    const unifiedFig = multiPanelLayout.regions.find((r) => r.kind === 'figure')!;
+    assert.equal(unifiedFig.label, 'Figure 2');
+    assert.equal(unifiedFig.page, 2);
+    assert.equal(unifiedFig.captionPage, 3);
+    assert.equal(unifiedFig.subPanelCount, 3);
+
+    const p1Para = multiPanelLayout.regions.find((r) => r.id === 'p1-para-1')!;
+    const p3Para = multiPanelLayout.regions.find((r) => r.id === 'p3-para-2')!;
+    assert.equal(p1Para.continuedTo, 'p3-para-2');
+    assert.equal(p3Para.continuedFrom, 'p1-para-1');
+    assert.equal(p1Para.logicalGroupId, p3Para.logicalGroupId);
+
+    // Verify v1.4/v1.5 Bilibili Index-Translate & translationFontSize settings roundtrip
+    const initialSettingsRes = await client.callTool({
+      name: 'app_get_settings',
+      arguments: {},
+    });
+    const initialSettings = (
+      initialSettingsRes.structuredContent as {
+        settings: {
+          translationFontSize: number;
+          translation: { provider: string; bilibiliModel: string };
+        };
+      }
+    ).settings;
+    assert.equal(initialSettings.translation.provider, 'auto');
+    assert.equal(initialSettings.translation.bilibiliModel, 'Index-Translate-35B-A3B');
+    assert.equal(initialSettings.translationFontSize, 14);
+
+    const updatedSettingsRes = await client.callTool({
+      name: 'app_update_settings',
+      arguments: {
+        translationFontSize: 17,
+        translation: {
+          provider: 'bilibili',
+          bilibiliModel: 'Index-Translate-2B',
+        },
+      },
+    });
+    const updatedSettings = (
+      updatedSettingsRes.structuredContent as {
+        settings: {
+          translationFontSize: number;
+          translation: { provider: string; bilibiliModel: string };
+        };
+      }
+    ).settings;
+    assert.equal(updatedSettings.translation.provider, 'bilibili');
+    assert.equal(updatedSettings.translation.bilibiliModel, 'Index-Translate-2B');
+    assert.equal(updatedSettings.translationFontSize, 17);
+  } finally {
+    await client.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

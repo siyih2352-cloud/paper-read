@@ -1,0 +1,2358 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as pdfjsLib from 'pdfjs-dist';
+import * as pdfjsWorker from 'pdfjs-dist/build/pdf.worker.mjs';
+import {
+  ArrowUpRight,
+  BookmarkPlus,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  ExternalLink,
+  FilePlus2,
+  Highlighter,
+  Languages,
+  ListTree,
+  Loader2,
+  Maximize2,
+  MessageSquare,
+  Paperclip,
+  ScanText,
+  Search,
+  Sparkles,
+  Undo2,
+  Upload,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import type {
+  BilibiliTranslateModel,
+  HighlightColor,
+  MarkRect,
+  PaperLayout,
+  PaperMark,
+  PaperRecord,
+  PaperRegion,
+  ParseJobStatus,
+  SearchHit,
+  TranslateResult,
+} from '../../shared/types';
+import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
+import { uploadPdfChunked } from '../lib/upload';
+import {
+  buildStitchedParagraphText,
+  collectLogicalParagraphChain,
+  extractClickedParagraphBlock,
+  extractClickedSentenceGroup,
+  type SentenceNavigationGroup,
+} from '../lib/sentence';
+import { extractPaperToc, type TocItem } from '../lib/toc';
+import { clearPdfCropCache } from '../lib/pdfCrop';
+
+// Register bundled worker on globalThis so pdf.js runs in-thread without `new Worker()`
+// (strictly required under Antigravity MCP App CSP `default-src 'none'`).
+(globalThis as unknown as { pdfjsWorker?: unknown }).pdfjsWorker = pdfjsWorker;
+
+const MIN_SCALE = 0.5;
+const MAX_SCALE = 3.0;
+
+type ClickSelectMode = 'sentence' | 'paragraph' | 'off';
+
+const KIND_LABEL: Record<PaperRegion['kind'], string> = {
+  paragraph: '段落',
+  heading: '标题',
+  figure: '图',
+  table: '表',
+  formula: '公式',
+  caption: '题注',
+  other: '区块',
+};
+
+interface PdfReaderProps {
+  paper: PaperRecord;
+  marks: PaperMark[];
+  layout: PaperLayout | null;
+  parseJob: ParseJobStatus | null;
+  bilibiliModel: BilibiliTranslateModel;
+  translationFontSize?: number;
+  hidden?: boolean;
+  bridge: PaperReadHostBridge;
+  caps: HostCapabilitiesSummary;
+  jumpRequest?: {
+    page: number;
+    highlightId?: string;
+    regionId?: string;
+    nonce: string;
+  };
+  onPdfDocChange?: (doc: pdfjsLib.PDFDocumentProxy | null) => void;
+  onBilibiliModelChange?: (model: BilibiliTranslateModel) => void;
+  onTranslationFontSizeChange?: (size: number) => void;
+  onPageChange?: (page: number) => void;
+  onMarksChanged: () => void;
+  onPaperAttached?: (paper: PaperRecord, msg: string) => void;
+  onStartParse: (force?: boolean) => void;
+  onInsertToNotes: (markdownSnippet: string) => Promise<void>;
+  onSelectMark?: (mark: PaperMark) => void;
+  onToast: (msg: string) => void;
+}
+
+interface PendingSelection {
+  text: string;
+  page: number;
+  rects: MarkRect[];
+  x: number;
+  y: number;
+  region?: PaperRegion;
+  stitchedLabel?: string;
+}
+
+interface DockedReadingState {
+  text: string;
+  page: number;
+  rects: MarkRect[];
+  region?: PaperRegion;
+  isSentence: boolean;
+  stitchedLabel?: string;
+  sentenceGroup?: SentenceNavigationGroup;
+  sentenceIndex?: number;
+  translating: boolean;
+  result?: TranslateResult;
+  error?: string;
+}
+
+interface PdfPageCardProps {
+  pdfDoc: pdfjsLib.PDFDocumentProxy;
+  pageNum: number;
+  scale: number;
+  marks: PaperMark[];
+  regions: PaperRegion[];
+  regionsById: Map<string, PaperRegion>;
+  clickMode: ClickSelectMode;
+  selectedRegionId?: string;
+  activeSentenceRects?: MarkRect[];
+  pulsingMarkId?: string;
+  pulsingRegionId?: string;
+  onSelectMark?: (mark: PaperMark) => void;
+  onClickPagePoint: (params: {
+    pageEl: HTMLElement;
+    pageNum: number;
+    clientX: number;
+    clientY: number;
+    region: PaperRegion | null;
+  }) => void;
+}
+
+function hitTestRegion(
+  regions: PaperRegion[],
+  nx: number,
+  ny: number
+): PaperRegion | null {
+  let best: PaperRegion | null = null;
+  let bestArea = Infinity;
+  for (const r of regions) {
+    if (r.kind === 'other') continue;
+    const { x, y, w, h } = r.bbox;
+    if (w <= 0 || h <= 0) continue;
+    const pad = 0.005;
+    if (nx >= x - pad && nx <= x + w + pad && ny >= y - pad && ny <= y + h + pad) {
+      const area = w * h;
+      if (area < bestArea) {
+        bestArea = area;
+        best = r;
+      }
+    }
+  }
+  return best;
+}
+
+const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
+  ({
+    pdfDoc,
+    pageNum,
+    scale,
+    marks,
+    regions,
+    regionsById,
+    clickMode,
+    selectedRegionId,
+    activeSentenceRects,
+    pulsingMarkId,
+    pulsingRegionId,
+    onSelectMark,
+    onClickPagePoint,
+  }) => {
+    const containerRef = useRef<HTMLDivElement>(null);
+    const canvasRef = useRef<HTMLCanvasElement>(null);
+    const textLayerRef = useRef<HTMLDivElement>(null);
+    const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
+    const hoverRafRef = useRef<number | null>(null);
+    const hoverCoordsRef = useRef<{ x: number; y: number } | null>(null);
+
+    const [inRange, setInRange] = useState(pageNum <= 3);
+    const [hoveredRegionId, setHoveredRegionId] = useState<string | null>(null);
+    const [hoverPreviewRects, setHoverPreviewRects] = useState<MarkRect[]>([]);
+    const hoverPreviewRectsRef = useRef<MarkRect[]>([]);
+    hoverPreviewRectsRef.current = hoverPreviewRects;
+    const [dims, setDims] = useState<{ w: number; h: number }>({
+      w: Math.round(595 * scale),
+      h: Math.round(842 * scale),
+    });
+
+    const showRegionOverlays = clickMode !== 'off';
+
+    useEffect(() => {
+      if (clickMode === 'off') {
+        setHoveredRegionId(null);
+        setHoverPreviewRects([]);
+      } else {
+        setHoverPreviewRects([]);
+      }
+    }, [clickMode]);
+
+    useEffect(() => {
+      return () => {
+        if (hoverRafRef.current !== null) {
+          cancelAnimationFrame(hoverRafRef.current);
+        }
+      };
+    }, []);
+
+    useEffect(() => {
+      const el = containerRef.current;
+      if (!el) return;
+      const io = new IntersectionObserver(
+        (entries) => {
+          const visible = entries.some((e) => e.isIntersecting);
+          setInRange(visible);
+        },
+        { rootMargin: '950px 0px' }
+      );
+      io.observe(el);
+      return () => io.disconnect();
+    }, []);
+
+    useEffect(() => {
+      let cancelled = false;
+      let renderTask: pdfjsLib.RenderTask | null = null;
+      let textLayerInstance: { cancel?: () => void } | null = null;
+
+      async function render() {
+        const page = await pdfDoc.getPage(pageNum);
+        if (cancelled) return;
+        const viewport = page.getViewport({ scale });
+        setDims({ w: Math.round(viewport.width), h: Math.round(viewport.height) });
+
+        const canvas = canvasRef.current;
+        const textLayerDiv = textLayerRef.current;
+        if (!canvas || !textLayerDiv) return;
+
+        if (!inRange) {
+          if (canvas.width !== 0) {
+            canvas.width = 0;
+            canvas.height = 0;
+            textLayerDiv.innerHTML = '';
+          }
+          return;
+        }
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.floor(viewport.width * dpr);
+        canvas.height = Math.floor(viewport.height * dpr);
+        canvas.style.width = `${viewport.width}px`;
+        canvas.style.height = `${viewport.height}px`;
+
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        renderTask = page.render({ canvas, canvasContext: ctx, viewport });
+        try {
+          await renderTask.promise;
+        } catch {
+          return;
+        }
+        if (cancelled) return;
+
+        textLayerDiv.innerHTML = '';
+        textLayerDiv.style.setProperty('--total-scale-factor', String(viewport.scale));
+        textLayerDiv.style.setProperty('--scale-factor', String(viewport.scale));
+        const textContent = await page.getTextContent();
+        if (cancelled) return;
+
+        const TextLayerCtor = (
+          pdfjsLib as unknown as {
+            TextLayer?: new (opts: {
+              textContentSource: unknown;
+              container: HTMLElement;
+              viewport: unknown;
+            }) => { render: () => Promise<void>; cancel?: () => void };
+          }
+        ).TextLayer;
+
+        if (TextLayerCtor) {
+          const tl = new TextLayerCtor({
+            textContentSource: textContent,
+            container: textLayerDiv,
+            viewport,
+          });
+          textLayerInstance = tl;
+          try {
+            await tl.render();
+          } catch {
+            // ignore cancellation
+          }
+        }
+      }
+
+      render();
+      return () => {
+        cancelled = true;
+        try {
+          renderTask?.cancel();
+        } catch {
+          // ignore
+        }
+        try {
+          textLayerInstance?.cancel?.();
+        } catch {
+          // ignore
+        }
+      };
+    }, [pdfDoc, pageNum, scale, inRange]);
+
+    const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (clickMode === 'off') {
+        if (hoveredRegionId) setHoveredRegionId(null);
+        if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
+        return;
+      }
+      // Pause hover preview while user is dragging to select text
+      if (e.buttons !== 0) return;
+
+      hoverCoordsRef.current = { x: e.clientX, y: e.clientY };
+      if (hoverRafRef.current !== null) return;
+
+      hoverRafRef.current = requestAnimationFrame(() => {
+        hoverRafRef.current = null;
+        const coords = hoverCoordsRef.current;
+        const pageEl = containerRef.current;
+        if (!coords || !pageEl) return;
+
+        const rect = pageEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const nx = (coords.x - rect.left) / rect.width;
+        const ny = (coords.y - rect.top) / rect.height;
+
+        const hit = regions.length > 0 ? hitTestRegion(regions, nx, ny) : null;
+        const isVisualHit =
+          hit &&
+          (hit.kind === 'figure' || hit.kind === 'table' || hit.kind === 'formula');
+
+        if (isVisualHit) {
+          setHoveredRegionId(hit.id);
+          if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
+          return;
+        }
+
+        if (clickMode === 'paragraph') {
+          if (hit) {
+            setHoveredRegionId(hit.id);
+            if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
+            return;
+          }
+          setHoveredRegionId(null);
+          // Fast hit short-circuit if cursor is still inside current unparsed paragraph bbox
+          const curRects = hoverPreviewRectsRef.current;
+          if (
+            curRects.length > 0 &&
+            curRects.some(
+              (r) =>
+                nx >= r.x &&
+                nx <= r.x + r.w &&
+                ny >= r.y &&
+                ny <= r.y + r.h
+            )
+          ) {
+            return;
+          }
+          const block = extractClickedParagraphBlock({
+            pageEl,
+            clientX: coords.x,
+            clientY: coords.y,
+          });
+          setHoverPreviewRects(block ? [block.bbox] : []);
+          return;
+        }
+
+        // clickMode === 'sentence'
+        setHoveredRegionId(null);
+        const curRects = hoverPreviewRectsRef.current;
+        if (
+          curRects.length > 0 &&
+          curRects.some(
+            (r) =>
+              nx >= r.x - 0.003 &&
+              nx <= r.x + r.w + 0.003 &&
+              ny >= r.y - 0.003 &&
+              ny <= r.y + r.h + 0.003
+          )
+        ) {
+          return;
+        }
+        const res = extractClickedSentenceGroup({
+          pageEl,
+          pageNum,
+          clientX: coords.x,
+          clientY: coords.y,
+          region: hit || undefined,
+          regionsById,
+        });
+        if (res) {
+          setHoverPreviewRects(res.group.items[res.activeIndex]?.rects || []);
+        } else if (hoverPreviewRectsRef.current.length > 0) {
+          setHoverPreviewRects([]);
+        }
+      });
+    };
+
+    const handleMouseLeave = () => {
+      hoverCoordsRef.current = null;
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+        hoverRafRef.current = null;
+      }
+      setHoveredRegionId(null);
+      if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
+    };
+
+    const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+      pointerDownRef.current = { x: e.clientX, y: e.clientY };
+    };
+
+    const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (clickMode === 'off') return;
+      const down = pointerDownRef.current;
+      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+
+      const pageEl = containerRef.current;
+      if (!pageEl) return;
+      const rect = pageEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const nx = (e.clientX - rect.left) / rect.width;
+      const ny = (e.clientY - rect.top) / rect.height;
+      const hit = regions.length > 0 ? hitTestRegion(regions, nx, ny) : null;
+
+      onClickPagePoint({
+        pageEl,
+        pageNum,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        region: hit,
+      });
+    };
+
+    const hasHoverTarget =
+      clickMode !== 'off' && (hoverPreviewRects.length > 0 || hoveredRegionId !== null);
+
+    return (
+      <div
+        ref={containerRef}
+        className={`pdf-page-wrapper${hasHoverTarget ? ' hover-clickable' : ''}`}
+        data-page-num={pageNum}
+        style={{ width: dims.w, height: dims.h }}
+        onMouseMove={handleMouseMove}
+        onMouseLeave={handleMouseLeave}
+        onMouseDown={handleMouseDown}
+        onClick={handleClick}
+      >
+        <div className="pdf-page-number-badge">p.{pageNum}</div>
+        <canvas ref={canvasRef} />
+
+        {/* Highlight Marks Layer */}
+        <div className="marks-layer">
+          {marks.map((mk) =>
+            mk.rects.map((r, idx) => (
+              <div
+                key={`${mk.id}-${idx}`}
+                className={`mark-rect color-${mk.color}${
+                  pulsingMarkId === mk.id ? ' pulsing' : ''
+                }`}
+                style={{
+                  left: `${r.x * 100}%`,
+                  top: `${r.y * 100}%`,
+                  width: `${r.w * 100}%`,
+                  height: `${r.h * 100}%`,
+                }}
+                title={mk.translation || mk.note || mk.text}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectMark?.(mk);
+                }}
+              />
+            ))
+          )}
+        </div>
+
+        {/* Soft gray hover preview layer (sentence or unparsed paragraph under cursor) */}
+        {hoverPreviewRects.length > 0 && (
+          <div className="hover-preview-layer">
+            {hoverPreviewRects.map((r, idx) => (
+              <div
+                key={`hover-${idx}`}
+                className={`hover-preview-rect${
+                  clickMode === 'paragraph' ? ' is-paragraph' : ''
+                }`}
+                style={{
+                  left: `${r.x * 100}%`,
+                  top: `${r.y * 100}%`,
+                  width: `${r.w * 100}%`,
+                  height: `${r.h * 100}%`,
+                }}
+              />
+            ))}
+          </div>
+        )}
+
+        {/* Calm, letter-exact active sentence highlight */}
+        {activeSentenceRects && activeSentenceRects.length > 0 && (
+          <div className="active-sentence-layer">
+            {activeSentenceRects.map((r, idx) => (
+              <div
+                key={`sent-${idx}`}
+                className="active-sentence-rect"
+                style={{
+                  left: `${r.x * 100}%`,
+                  top: `${r.y * 100}%`,
+                  width: `${r.w * 100}%`,
+                  height: `${r.h * 100}%`,
+                }}
+              />
+            ))}
+          </div>
+        )}
+
+        {/* Parsed Layout Regions Layer */}
+        {(showRegionOverlays || pulsingRegionId) && regions.length > 0 && (
+          <div className="regions-layer">
+            {regions.map((rg) => {
+              if (rg.kind === 'other' && rg.id !== pulsingRegionId) return null;
+              const isVisual =
+                rg.kind === 'figure' || rg.kind === 'table' || rg.kind === 'formula';
+              const isHovered =
+                showRegionOverlays &&
+                hoveredRegionId === rg.id &&
+                (clickMode === 'paragraph' || isVisual);
+              const isSelected = selectedRegionId === rg.id;
+              const isPulsing = pulsingRegionId === rg.id;
+              if (!isVisual && !isHovered && !isSelected && !isPulsing) return null;
+              if (!showRegionOverlays && !isPulsing && !isSelected) return null;
+              return (
+                <div
+                  key={rg.id}
+                  className={`region-box kind-${rg.kind}${isHovered ? ' hovered' : ''}${
+                    isSelected ? ' selected' : ''
+                  }${isPulsing ? ' pulsing' : ''}`}
+                  style={{
+                    left: `${rg.bbox.x * 100}%`,
+                    top: `${rg.bbox.y * 100}%`,
+                    width: `${rg.bbox.w * 100}%`,
+                    height: `${rg.bbox.h * 100}%`,
+                  }}
+                >
+                  {(isPulsing || (isVisual && (isHovered || isSelected))) && (
+                    <span className="region-badge">
+                      {rg.label || KIND_LABEL[rg.kind]}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Selectable PDF.js TextLayer */}
+        <div ref={textLayerRef} className="textLayer" />
+      </div>
+    );
+  }
+);
+
+function base64ToUint8Array(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export const PdfReader: React.FC<PdfReaderProps> = ({
+  paper,
+  marks,
+  layout,
+  parseJob,
+  bilibiliModel,
+  translationFontSize = 14,
+  hidden = false,
+  bridge,
+  caps,
+  jumpRequest,
+  onPdfDocChange,
+  onBilibiliModelChange,
+  onTranslationFontSizeChange,
+  onPageChange,
+  onMarksChanged,
+  onPaperAttached,
+  onStartParse,
+  onInsertToNotes,
+  onSelectMark,
+  onToast,
+}) => {
+  const paneRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stackRef = useRef<HTMLDivElement>(null);
+  const attachFileRef = useRef<HTMLInputElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+
+  const [readerWidth, setReaderWidth] = useState(640);
+  const [showToc, setShowToc] = useState(false);
+  const [tocItems, setTocItems] = useState<TocItem[]>([]);
+  const [tocLoading, setTocLoading] = useState(false);
+  const [activeTocId, setActiveTocId] = useState<string | null>(null);
+
+  const [dockHeight, setDockHeight] = useState<number | null>(null);
+  const [resizingDock, setResizingDock] = useState(false);
+
+  const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadProgress, setLoadProgress] = useState(0);
+  const [attachingPct, setAttachingPct] = useState<number | null>(null);
+  const [attachDragover, setAttachDragover] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [scale, setScale] = useState(1.15);
+  const [displayScalePct, setDisplayScalePct] = useState(115);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageInput, setPageInput] = useState('1');
+  const [pulsingMarkId, setPulsingMarkId] = useState<string | undefined>();
+  const [pulsingRegionId, setPulsingRegionId] = useState<string | undefined>();
+  const [selectedRegionId, setSelectedRegionId] = useState<string | undefined>();
+  const [activeSentence, setActiveSentence] = useState<{
+    page: number;
+    rects: MarkRect[];
+  } | null>(null);
+
+  const [clickMode, setClickMode] = useState<ClickSelectMode>('sentence');
+  const [returnPage, setReturnPage] = useState<number | null>(null);
+
+  // Floating toolbar ONLY for manual drag selection & visual blocks (never jumps during sentence-by-sentence reading!)
+  const [selection, setSelection] = useState<PendingSelection | null>(null);
+
+  // Calm fixed bottom reading & translation dock
+  const [dockState, setDockState] = useState<DockedReadingState | null>(null);
+  const translateSeqRef = useRef(0);
+  const translateCacheRef = useRef<Map<string, TranslateResult>>(new Map());
+
+  const [showFind, setShowFind] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findHits, setFindHits] = useState<SearchHit[]>([]);
+  const [findLoading, setFindLoading] = useState(false);
+
+  const committedScaleRef = useRef(scale);
+  committedScaleRef.current = scale;
+  const pendingScaleRef = useRef(scale);
+  const zoomCommitTimerRef = useRef<number | null>(null);
+  const zoomAnchorRef = useRef<{
+    clientX: number;
+    clientY: number;
+    contentX: number;
+    contentY: number;
+  } | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    pendingScaleRef.current = scale;
+    setDisplayScalePct(Math.round(scale * 100));
+  }, [scale]);
+
+  // Track reader pane width so left TOC sidebar splits on wide viewports and overlays on narrow side-panes
+  useEffect(() => {
+    const el = paneRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width;
+      if (typeof w === 'number' && w > 0) setReaderWidth(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Extract multi-level Table of Contents (H1 / H2 / H3) from PDF outline, font hierarchy, and layout headings
+  useEffect(() => {
+    if (!pdfDoc && !layout) {
+      setTocItems([]);
+      setActiveTocId(null);
+      return;
+    }
+    let cancelled = false;
+    setTocLoading(true);
+    extractPaperToc(pdfDoc, layout)
+      .then((items) => {
+        if (!cancelled) {
+          setTocItems(items);
+          setActiveTocId(items[0]?.id || null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTocItems([]);
+      })
+      .finally(() => {
+        if (!cancelled) setTocLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc, layout]);
+
+  const marksByPage = useMemo(() => {
+    const map = new Map<number, PaperMark[]>();
+    for (const m of marks) {
+      const list = map.get(m.page) || [];
+      list.push(m);
+      map.set(m.page, list);
+    }
+    return map;
+  }, [marks]);
+
+  const regionsByPage = useMemo(() => {
+    const map = new Map<number, PaperRegion[]>();
+    for (const r of layout?.regions || []) {
+      const list = map.get(r.page) || [];
+      list.push(r);
+      map.set(r.page, list);
+    }
+    return map;
+  }, [layout]);
+
+  const regionsById = useMemo(() => {
+    const map = new Map<string, PaperRegion>();
+    for (const r of layout?.regions || []) {
+      map.set(r.id, r);
+    }
+    return map;
+  }, [layout]);
+
+  const refTargetsByKey = useMemo(() => {
+    const map = new Map<string, { label: string; targetPage: number; targetRegionId: string }>();
+    for (const r of layout?.regions || []) {
+      if (r.refKey && !map.has(r.refKey)) {
+        map.set(r.refKey, {
+          label: r.label || r.refKey,
+          targetPage: r.page,
+          targetRegionId: r.id,
+        });
+      }
+    }
+    return map;
+  }, [layout]);
+
+  const dockRefs = useMemo(() => {
+    if (!dockState || refTargetsByKey.size === 0) return [];
+    const found: Array<{
+      refKey: string;
+      label: string;
+      targetPage: number;
+      targetRegionId: string;
+    }> = [];
+    const seen = new Set<string>();
+    const addKey = (key: string) => {
+      if (seen.has(key)) return;
+      const target = refTargetsByKey.get(key);
+      if (target) {
+        seen.add(key);
+        found.push({ refKey: key, ...target });
+      }
+    };
+
+    // Match explicit figure/table mentions inside the currently clicked sentence or paragraph
+    const text = dockState.text || '';
+    const patterns: Array<[RegExp, (m: RegExpExecArray) => string]> = [
+      [/\b(?:Extended\s+Data\s+Fig(?:ure)?\.?)\s*(\d+)/gi, (m) => `ext-fig:${m[1]}`],
+      [/\b(?:Supplement(?:al|ary)\s+Fig(?:ure)?\.?)\s*(\d+)/gi, (m) => `supp-fig:${m[1]}`],
+      [/\b(?:Supplement(?:al|ary)\s+Tab(?:le)?\.?)\s*(\d+)/gi, (m) => `supp-table:${m[1]}`],
+      [/\b(?:Fig(?:ures?|s)?\.?)\s*(\d+)/gi, (m) => `fig:${m[1]}`],
+      [/\b(?:Tables?|Tabs?\.?)\s*(\d+)/gi, (m) => `table:${m[1]}`],
+    ];
+    for (const [re, keyFn] of patterns) {
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        addKey(keyFn(m));
+      }
+    }
+
+    // Fallback to region.refs when reading a full paragraph
+    if (!dockState.isSentence && found.length === 0 && dockState.region?.refs) {
+      for (const r of dockState.region.refs) {
+        if (r.targetPage && r.targetRegionId && !seen.has(r.refKey)) {
+          seen.add(r.refKey);
+          found.push({
+            refKey: r.refKey,
+            label: r.label,
+            targetPage: r.targetPage,
+            targetRegionId: r.targetRegionId,
+          });
+        }
+      }
+    }
+    return found.slice(0, 4);
+  }, [dockState, refTargetsByKey]);
+
+  // Translate text cleanly into the fixed bottom dock (with in-memory cache + stale-request protection)
+  const triggerDockTranslation = useCallback(
+    async (
+      nextDock: Omit<DockedReadingState, 'translating' | 'result' | 'error'>,
+      modelOverride?: BilibiliTranslateModel
+    ) => {
+      const effectiveModel = modelOverride || bilibiliModel;
+      const cacheKey = `${effectiveModel}::${nextDock.text}`;
+      const cached = translateCacheRef.current.get(cacheKey);
+      if (cached) {
+        setDockState({
+          ...nextDock,
+          translating: false,
+          result: cached,
+          error: undefined,
+        });
+        return;
+      }
+
+      const seq = ++translateSeqRef.current;
+      setDockState({
+        ...nextDock,
+        translating: true,
+        result: undefined,
+        error: undefined,
+      });
+
+      try {
+        const result = await bridge.callTool<TranslateResult>('app_translate', {
+          text: nextDock.text.slice(0, 3000),
+          ...(modelOverride ? { bilibili_model: modelOverride } : {}),
+        });
+        translateCacheRef.current.set(cacheKey, result);
+        if (translateSeqRef.current === seq) {
+          setDockState((prev) =>
+            prev ? { ...prev, translating: false, result, error: undefined } : prev
+          );
+        }
+      } catch (err) {
+        if (translateSeqRef.current === seq) {
+          setDockState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  translating: false,
+                  error: err instanceof Error ? err.message : String(err),
+                }
+              : prev
+          );
+        }
+      }
+    },
+    [bridge, bilibiliModel]
+  );
+
+  // Smooth two-phase GPU trackpad pinch-to-zoom
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container) return;
+
+    const applyLiveZoom = (nextScale: number, clientX: number, clientY: number) => {
+      const clamped = Math.max(MIN_SCALE, Math.min(MAX_SCALE, nextScale));
+      const baseScale = committedScaleRef.current;
+      const stack = stackRef.current;
+      if (!stack) return;
+
+      if (!zoomAnchorRef.current) {
+        const cRect = container.getBoundingClientRect();
+        const sRect = stack.getBoundingClientRect();
+        zoomAnchorRef.current = {
+          clientX: clientX - cRect.left,
+          clientY: clientY - cRect.top,
+          contentX: clientX - sRect.left,
+          contentY: clientY - sRect.top,
+        };
+      }
+
+      pendingScaleRef.current = clamped;
+      const ratio = clamped / baseScale;
+      stack.style.transform = `scale(${ratio})`;
+      setDisplayScalePct(Math.round(clamped * 100));
+
+      const anchor = zoomAnchorRef.current;
+      if (anchor) {
+        container.scrollLeft = Math.max(0, anchor.contentX * ratio - anchor.clientX + 12);
+        container.scrollTop = Math.max(0, anchor.contentY * ratio - anchor.clientY + 16);
+      }
+
+      if (zoomCommitTimerRef.current) {
+        window.clearTimeout(zoomCommitTimerRef.current);
+      }
+      zoomCommitTimerRef.current = window.setTimeout(() => {
+        const finalScale = Number(pendingScaleRef.current.toFixed(3));
+        const finalRatio = finalScale / committedScaleRef.current;
+        const savedAnchor = zoomAnchorRef.current;
+        if (stackRef.current) {
+          stackRef.current.style.transform = '';
+        }
+        zoomAnchorRef.current = null;
+        if (Math.abs(finalScale - committedScaleRef.current) > 0.004) {
+          setScale(finalScale);
+          if (savedAnchor) {
+            requestAnimationFrame(() => {
+              if (!scrollRef.current) return;
+              scrollRef.current.scrollLeft = Math.max(
+                0,
+                savedAnchor.contentX * finalRatio - savedAnchor.clientX + 12
+              );
+              scrollRef.current.scrollTop = Math.max(
+                0,
+                savedAnchor.contentY * finalRatio - savedAnchor.clientY + 16
+              );
+            });
+          }
+        }
+      }, 150);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * 0.0085);
+      applyLiveZoom(pendingScaleRef.current * factor, e.clientX, e.clientY);
+    };
+
+    let gestureBaseScale = committedScaleRef.current;
+    const onGestureStart = (e: Event) => {
+      e.preventDefault();
+      gestureBaseScale = pendingScaleRef.current;
+    };
+    const onGestureChange = (e: Event) => {
+      e.preventDefault();
+      const ge = e as unknown as { scale?: number; clientX?: number; clientY?: number };
+      if (typeof ge.scale === 'number') {
+        const cRect = container.getBoundingClientRect();
+        applyLiveZoom(
+          gestureBaseScale * ge.scale,
+          ge.clientX ?? cRect.left + cRect.width / 2,
+          ge.clientY ?? cRect.top + cRect.height / 2
+        );
+      }
+    };
+    const onGestureEnd = (e: Event) => {
+      e.preventDefault();
+    };
+
+    container.addEventListener('wheel', onWheel, { passive: false });
+    container.addEventListener('gesturestart', onGestureStart, { passive: false });
+    container.addEventListener('gesturechange', onGestureChange, { passive: false });
+    container.addEventListener('gestureend', onGestureEnd, { passive: false });
+
+    return () => {
+      container.removeEventListener('wheel', onWheel);
+      container.removeEventListener('gesturestart', onGestureStart);
+      container.removeEventListener('gesturechange', onGestureChange);
+      container.removeEventListener('gestureend', onGestureEnd);
+      if (zoomCommitTimerRef.current) {
+        window.clearTimeout(zoomCommitTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Step cleanly to previous/next sentence in the current paragraph
+  const stepSentence = useCallback(
+    (delta: -1 | 1) => {
+      if (
+        !dockState?.sentenceGroup ||
+        dockState.sentenceIndex === undefined
+      ) {
+        return;
+      }
+      const nextIdx = dockState.sentenceIndex + delta;
+      const items = dockState.sentenceGroup.items;
+      if (nextIdx < 0 || nextIdx >= items.length) return;
+      const nextItem = items[nextIdx];
+      setActiveSentence({ page: dockState.sentenceGroup.page, rects: nextItem.rects });
+      triggerDockTranslation({
+        text: nextItem.text,
+        page: dockState.sentenceGroup.page,
+        rects: nextItem.rects,
+        region: dockState.sentenceGroup.region,
+        isSentence: true,
+        stitchedLabel: nextItem.stitchedLabel,
+        sentenceGroup: dockState.sentenceGroup,
+        sentenceIndex: nextIdx,
+      });
+    },
+    [dockState, triggerDockTranslation]
+  );
+
+  // Keyboard shortcuts: Cmd+/-/0 zoom, Cmd+F find, ArrowUp/Down for sentence stepping
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (hidden) return;
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      const inInput = tag === 'input' || tag === 'textarea' || tag === 'select';
+
+      if (e.metaKey || e.ctrlKey) {
+        if (e.key === '=' || e.key === '+') {
+          e.preventDefault();
+          setScale((s) => Math.min(MAX_SCALE, Number((s + 0.15).toFixed(2))));
+        } else if (e.key === '-') {
+          e.preventDefault();
+          setScale((s) => Math.max(MIN_SCALE, Number((s - 0.15).toFixed(2))));
+        } else if (e.key === '0') {
+          e.preventDefault();
+          setScale(1.15);
+        } else if (e.key.toLowerCase() === 'f') {
+          e.preventDefault();
+          setShowFind(true);
+        }
+        return;
+      }
+
+      if (!inInput && dockState?.sentenceGroup && dockState.isSentence) {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          stepSentence(1);
+        } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          stepSentence(-1);
+        } else if (e.key === 'Escape') {
+          setDockState(null);
+          setActiveSentence(null);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [hidden, dockState, stepSentence]);
+
+  // Load PDF in chunks over app-only MCP tools
+  useEffect(() => {
+    let cancelled = false;
+    let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
+
+    async function loadPdf() {
+      setPdfDoc(null);
+      onPdfDocChange?.(null);
+      clearPdfCropCache();
+      setError(null);
+      setSelection(null);
+      setDockState(null);
+      setSelectedRegionId(undefined);
+      setActiveSentence(null);
+      setReturnPage(null);
+
+      if (!paper.hasPdf) {
+        setError('该论文目录尚未包含有效 PDF 文件，可直接将本地 PDF 拖拽到下方补挂。');
+        return;
+      }
+
+      setLoading(true);
+      setLoadProgress(5);
+
+      try {
+        const info = await bridge.callTool<{
+          totalBytes: number;
+          chunkSize: number;
+          totalChunks: number;
+          filename: string;
+        }>('app_read_pdf_info', { paper_id: paper.paperId });
+
+        if (cancelled) return;
+
+        const chunks: Uint8Array[] = new Array(info.totalChunks);
+        const concurrency = 6;
+        let completed = 0;
+
+        for (let start = 0; start < info.totalChunks; start += concurrency) {
+          const batch: Promise<void>[] = [];
+          for (
+            let idx = start;
+            idx < Math.min(start + concurrency, info.totalChunks);
+            idx++
+          ) {
+            batch.push(
+              bridge
+                .callTool<{ dataBase64: string }>('app_read_pdf_chunk', {
+                  paper_id: paper.paperId,
+                  chunk_index: idx,
+                  chunk_size: info.chunkSize,
+                })
+                .then((res) => {
+                  chunks[idx] = base64ToUint8Array(res.dataBase64);
+                  completed++;
+                  if (!cancelled) {
+                    setLoadProgress(
+                      Math.round(10 + (completed / info.totalChunks) * 80)
+                    );
+                  }
+                })
+            );
+          }
+          await Promise.all(batch);
+          if (cancelled) return;
+        }
+
+        const merged = new Uint8Array(info.totalBytes);
+        let offset = 0;
+        for (const c of chunks) {
+          if (!c) continue;
+          merged.set(c, offset);
+          offset += c.length;
+        }
+
+        const task = pdfjsLib.getDocument({
+          data: merged,
+          useSystemFonts: true,
+        });
+        loadedDoc = await task.promise;
+        if (cancelled) {
+          await loadedDoc.destroy();
+          return;
+        }
+
+        const firstPage = await loadedDoc.getPage(1);
+        const vp = firstPage.getViewport({ scale: 1 });
+        const containerW = scrollRef.current?.clientWidth || 640;
+        const ideal = Math.max(0.7, Math.min(1.6, (containerW - 36) / vp.width));
+        setScale(Number(ideal.toFixed(2)));
+        setPdfDoc(loadedDoc);
+        onPdfDocChange?.(loadedDoc);
+        setCurrentPage(1);
+        setPageInput('1');
+        setLoadProgress(100);
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    loadPdf();
+    return () => {
+      cancelled = true;
+      onPdfDocChange?.(null);
+      if (loadedDoc) {
+        loadedDoc.destroy().catch(() => {});
+      }
+    };
+  }, [paper.paperId, paper.hasPdf, paper.pdfSizeBytes, paper.pdfSha256, bridge, onPdfDocChange]);
+
+  const handleAttachLocalPdf = async (file: File) => {
+    setAttachingPct(1);
+    setError(null);
+    try {
+      const res = await uploadPdfChunked(
+        bridge,
+        file,
+        { targetPaperId: paper.paperId },
+        (pct) => setAttachingPct(pct)
+      );
+      if (res.paper) {
+        onPaperAttached?.(res.paper, res.message);
+      }
+    } catch (err) {
+      onToast(`补挂 PDF 失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAttachingPct(null);
+    }
+  };
+
+  const scrollToPage = useCallback(
+    (pageNum: number, highlightId?: string, regionId?: string, yNorm?: number) => {
+      if (!scrollRef.current || !pdfDoc) return;
+      const clamped = Math.max(1, Math.min(pdfDoc.numPages, pageNum));
+      const target = scrollRef.current.querySelector<HTMLElement>(
+        `[data-page-num="${clamped}"]`
+      );
+      if (target) {
+        if (typeof yNorm === 'number' && yNorm > 0.02) {
+          const offsetWithinPage = Math.max(0, target.offsetHeight * yNorm - 24);
+          scrollRef.current.scrollTo({
+            top: Math.max(0, target.offsetTop + offsetWithinPage),
+            behavior: 'smooth',
+          });
+        } else {
+          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }
+      setCurrentPage(clamped);
+      setPageInput(String(clamped));
+      onPageChange?.(clamped);
+
+      if (highlightId) {
+        setPulsingMarkId(highlightId);
+        setTimeout(() => setPulsingMarkId(undefined), 3200);
+      }
+      if (regionId) {
+        setPulsingRegionId(regionId);
+        setTimeout(() => setPulsingRegionId(undefined), 3200);
+      }
+    },
+    [pdfDoc, onPageChange]
+  );
+
+  useEffect(() => {
+    if (!jumpRequest || !pdfDoc || hidden) return;
+    const timer = setTimeout(() => {
+      scrollToPage(jumpRequest.page, jumpRequest.highlightId, jumpRequest.regionId);
+    }, 100);
+    return () => clearTimeout(timer);
+  }, [jumpRequest, pdfDoc, hidden, scrollToPage]);
+
+  const handleScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const container = scrollRef.current;
+      if (!container) return;
+      const pages = container.querySelectorAll<HTMLElement>('.pdf-page-wrapper');
+      const containerTop = container.getBoundingClientRect().top;
+      let bestPage = currentPage;
+      let bestDist = Infinity;
+      let bestPageEl: HTMLElement | null = null;
+      pages.forEach((el) => {
+        const rect = el.getBoundingClientRect();
+        const dist = Math.abs(rect.top - containerTop - 16);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestPage = Number(el.dataset.pageNum || 1);
+          bestPageEl = el;
+        }
+      });
+      if (bestPage !== currentPage) {
+        setCurrentPage(bestPage);
+        setPageInput(String(bestPage));
+        onPageChange?.(bestPage);
+      }
+
+      if (tocItems.length > 0 && bestPageEl) {
+        const rect = (bestPageEl as HTMLElement).getBoundingClientRect();
+        const yNorm =
+          rect.height > 0
+            ? Math.max(0, Math.min(1, (containerTop - rect.top + 36) / rect.height))
+            : 0;
+        let currentToc: TocItem | null = null;
+        for (const item of tocItems) {
+          if (
+            item.page < bestPage ||
+            (item.page === bestPage && item.yNorm <= yNorm + 0.08)
+          ) {
+            currentToc = item;
+          } else {
+            break;
+          }
+        }
+        const nextId = currentToc?.id || tocItems[0]?.id || null;
+        if (nextId !== activeTocId) setActiveTocId(nextId);
+      }
+    });
+  }, [currentPage, onPageChange, tocItems, activeTocId]);
+
+  // Manual drag-to-select -> shows compact floating bar (and clicking 翻译 opens calm bottom dock!)
+  const handleMouseUp = useCallback(() => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+    const text = sel.toString().replace(/\s+/g, ' ').trim();
+    if (!text || text.length < 2) return;
+
+    const range = sel.getRangeAt(0);
+    let node: Node | null = range.commonAncestorContainer;
+    if (node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+    const pageEl = (node as HTMLElement | null)?.closest<HTMLElement>(
+      '.pdf-page-wrapper'
+    );
+    if (!pageEl) return;
+
+    const pageNum = Number(pageEl.dataset.pageNum || 1);
+    const pageRect = pageEl.getBoundingClientRect();
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 2 && r.height > 2
+    );
+
+    const rects: MarkRect[] = clientRects.map((r) => ({
+      x: Math.max(0, (r.left - pageRect.left) / pageRect.width),
+      y: Math.max(0, (r.top - pageRect.top) / pageRect.height),
+      w: Math.min(1, r.width / pageRect.width),
+      h: Math.min(1, r.height / pageRect.height),
+    }));
+
+    const bound = range.getBoundingClientRect();
+    const x = Math.max(8, Math.min(window.innerWidth - 280, bound.left));
+    const y = Math.max(52, Math.min(window.innerHeight - 64, bound.top - 44));
+
+    setSelectedRegionId(undefined);
+    setSelection({ text, page: pageNum, rects, x, y });
+  }, []);
+
+  const selectParagraphIntoDock = useCallback(
+    (region: PaperRegion) => {
+      const chain = collectLogicalParagraphChain(region, regionsById);
+      const { text, pagesLabel, isStitched } = buildStitchedParagraphText(chain);
+      const finalText =
+        text ||
+        [region.label, region.caption, region.content].filter(Boolean).join('\n').trim() ||
+        `${region.label || KIND_LABEL[region.kind]} (p.${region.page})`;
+
+      setSelection(null);
+      setSelectedRegionId(region.id);
+      setActiveSentence(null);
+      triggerDockTranslation({
+        text: finalText,
+        page: region.page,
+        rects: [region.bbox],
+        region,
+        isSentence: false,
+        stitchedLabel: isStitched ? `已拼接完整段 (${pagesLabel})` : undefined,
+      });
+    },
+    [regionsById, triggerDockTranslation]
+  );
+
+  const handleClickPagePoint = useCallback(
+    (params: {
+      pageEl: HTMLElement;
+      pageNum: number;
+      clientX: number;
+      clientY: number;
+      region: PaperRegion | null;
+    }) => {
+      const { pageEl, pageNum, clientX, clientY, region } = params;
+
+      // Visual Figure/Table/Formula block -> compact floating bar
+      if (
+        region &&
+        (region.kind === 'figure' ||
+          region.kind === 'table' ||
+          region.kind === 'formula')
+      ) {
+        const text = [region.label, region.caption, region.content]
+          .filter(Boolean)
+          .join('\n')
+          .trim();
+        setSelectedRegionId(region.id);
+        setActiveSentence(null);
+        const x = Math.max(8, Math.min(window.innerWidth - 280, clientX - 100));
+        const y = Math.max(52, Math.min(window.innerHeight - 64, clientY - 48));
+        setSelection({
+          text: text || `${region.label || KIND_LABEL[region.kind]} (p.${region.page})`,
+          page: region.page,
+          rects: [region.bbox],
+          x,
+          y,
+          region,
+        });
+        return;
+      }
+
+      if (clickMode === 'paragraph') {
+        if (region) {
+          selectParagraphIntoDock(region);
+        } else {
+          const block = extractClickedParagraphBlock({ pageEl, clientX, clientY });
+          if (block) {
+            setSelection(null);
+            setSelectedRegionId(undefined);
+            setActiveSentence({ page: pageNum, rects: [block.bbox] });
+            triggerDockTranslation({
+              text: block.text,
+              page: pageNum,
+              rects: [block.bbox],
+              isSentence: false,
+            });
+          }
+        }
+        return;
+      }
+
+      // clickMode === 'sentence': calm, zero-jump click -> letter-exact highlight + auto-translate in fixed bottom dock!
+      const res = extractClickedSentenceGroup({
+        pageEl,
+        pageNum,
+        clientX,
+        clientY,
+        region: region || undefined,
+        regionsById,
+      });
+
+      if (res) {
+        const item = res.group.items[res.activeIndex];
+        setSelection(null);
+        setSelectedRegionId(undefined);
+        setActiveSentence({ page: pageNum, rects: item.rects });
+        triggerDockTranslation({
+          text: item.text,
+          page: pageNum,
+          rects: item.rects,
+          region: region || undefined,
+          isSentence: true,
+          stitchedLabel: item.stitchedLabel,
+          sentenceGroup: res.group,
+          sentenceIndex: res.activeIndex,
+        });
+      } else if (region) {
+        selectParagraphIntoDock(region);
+      }
+    },
+    [clickMode, regionsById, selectParagraphIntoDock, triggerDockTranslation]
+  );
+
+  const handleJumpToRef = useCallback(
+    (fromPage: number, targetPage: number, targetRegionId: string) => {
+      if (fromPage !== targetPage) {
+        setReturnPage(fromPage);
+      }
+      setSelection(null);
+      setSelectedRegionId(undefined);
+      setActiveSentence(null);
+      scrollToPage(targetPage, undefined, targetRegionId);
+    },
+    [scrollToPage]
+  );
+
+  const saveHighlight = async (
+    target: { page: number; rects: MarkRect[]; text: string; translation?: string },
+    color: HighlightColor,
+    kind: 'highlight' | 'translation' = 'highlight'
+  ) => {
+    try {
+      await bridge.callTool('app_save_mark', {
+        paper_id: paper.paperId,
+        kind,
+        page: target.page,
+        rects: target.rects,
+        text: target.text.slice(0, 2000),
+        color,
+        translation: target.translation,
+      });
+      window.getSelection()?.removeAllRanges();
+      setSelection(null);
+      onMarksChanged();
+      onToast(
+        kind === 'translation'
+          ? `译文已存为批注（p.${target.page}）`
+          : `已高亮并保存到 marks（p.${target.page}）`
+      );
+    } catch (err) {
+      onToast(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const attachContext = async (target: {
+    page: number;
+    text: string;
+    region?: PaperRegion;
+    isSentence?: boolean;
+  }) => {
+    try {
+      const shortTitle =
+        paper.title.length > 24 ? `${paper.title.slice(0, 24)}…` : paper.title;
+      const suffix =
+        !target.isSentence && target.region?.label
+          ? ` · ${target.region.label}`
+          : ` · p.${target.page}`;
+      await bridge.attachContextPill({
+        label: `${shortTitle}${suffix}`,
+        description: target.text.slice(0, 140),
+        text: `[PaperRead ${
+          target.isSentence
+            ? 'Sentence'
+            : target.region
+              ? `Region (${target.region.kind})`
+              : 'Excerpt'
+        }]\nPaper: ${paper.title}\nCite: ${paper.paperId}#p${target.page}${
+          target.region ? ` (region: ${target.region.id})` : ''
+        }\n\n"""\n${target.text}\n"""`,
+      });
+      window.getSelection()?.removeAllRanges();
+      setSelection(null);
+      onToast(`已挂载到下一条对话上下文（p.${target.page}）`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const askAntigravity = async (
+    target: { page: number; text: string; region?: PaperRegion; isSentence?: boolean },
+    promptPrefix = '请结合论文上下文，用中文清晰解释以下内容的核心含义、图表结论或公式逻辑：'
+  ) => {
+    try {
+      const tag =
+        !target.isSentence && target.region?.label ? ` / ${target.region.label}` : '';
+      const msg = `${promptPrefix}\n\n来源：《${paper.title}》（\`${paper.paperId}#p${target.page}\`${tag}）\n> ${target.text}`;
+      await bridge.sendMessageToChat(msg);
+      window.getSelection()?.removeAllRanges();
+      setSelection(null);
+      onToast('已发送到反重力对话');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const insertToNotes = async (
+    target: { page: number; text: string; region?: PaperRegion; isSentence?: boolean },
+    translation?: string
+  ) => {
+    const lines: string[] = [];
+    if (!target.isSentence && target.region && target.region.kind === 'figure') {
+      lines.push(
+        `### ${target.region.label || 'Figure'} [p.${target.page}](paperread://jump?page=${target.page})`
+      );
+      if (target.region.imageRelPath) {
+        lines.push(`![${target.region.label || 'Figure'}](./${target.region.imageRelPath})`);
+      }
+      if (target.region.caption) lines.push(`> ${target.region.caption}`);
+    } else if (!target.isSentence && target.region && target.region.kind === 'table') {
+      lines.push(
+        `### ${target.region.label || 'Table'} [p.${target.page}](paperread://jump?page=${target.page})`
+      );
+      if (target.region.caption) lines.push(`> ${target.region.caption}`);
+      if (target.region.content) lines.push('', target.region.content);
+    } else {
+      lines.push(`> ${target.text} [p.${target.page}](paperread://jump?page=${target.page})`);
+    }
+    if (translation) {
+      lines.push(`- 译文：${translation}`);
+    }
+    await onInsertToNotes(lines.join('\n'));
+    window.getSelection()?.removeAllRanges();
+    setSelection(null);
+    onToast(`已插入到 NOTES.md（p.${target.page}）`);
+  };
+
+  const handleSwitchBilibiliModel = async (nextModel: BilibiliTranslateModel) => {
+    onBilibiliModelChange?.(nextModel);
+    bridge
+      .callTool('app_update_settings', {
+        translation: { bilibiliModel: nextModel },
+      })
+      .catch(() => {});
+    if (dockState) {
+      triggerDockTranslation(
+        {
+          text: dockState.text,
+          page: dockState.page,
+          rects: dockState.rects,
+          region: dockState.region,
+          isSentence: dockState.isSentence,
+          stitchedLabel: dockState.stitchedLabel,
+          sentenceGroup: dockState.sentenceGroup,
+          sentenceIndex: dockState.sentenceIndex,
+        },
+        nextModel
+      );
+    }
+  };
+
+  const runInPaperSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!findQuery.trim()) {
+      setFindHits([]);
+      return;
+    }
+    setFindLoading(true);
+    try {
+      const res = await bridge.callTool<{ hits: SearchHit[] }>('search_vault', {
+        query: findQuery.trim(),
+        scope: 'papers',
+        paper_id: paper.paperId,
+        limit: 20,
+      });
+      setFindHits(res.hits || []);
+    } catch {
+      setFindHits([]);
+    } finally {
+      setFindLoading(false);
+    }
+  };
+
+  const fitWidth = async () => {
+    if (!pdfDoc || !scrollRef.current) return;
+    const p = await pdfDoc.getPage(currentPage);
+    const vp = p.getViewport({ scale: 1 });
+    const next = Math.max(
+      MIN_SCALE,
+      Math.min(MAX_SCALE, (scrollRef.current.clientWidth - 36) / vp.width)
+    );
+    setScale(Number(next.toFixed(2)));
+  };
+
+  const handleChangeFontSize = (delta: -1 | 1) => {
+    const nextSize = Math.max(12, Math.min(22, translationFontSize + delta));
+    if (nextSize === translationFontSize) return;
+    onTranslationFontSizeChange?.(nextSize);
+    bridge
+      .callTool('app_update_settings', { translationFontSize: nextSize })
+      .catch(() => {});
+  };
+
+  const handleStartResizeDock = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = dockRef.current?.getBoundingClientRect().height || dockHeight || 200;
+    const paneH = paneRef.current?.getBoundingClientRect().height || 680;
+    const maxH = Math.max(200, Math.round(paneH * 0.65));
+    setResizingDock(true);
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(118, Math.min(maxH, Math.round(startH + (startY - ev.clientY))));
+      setDockHeight(next);
+    };
+    const onUp = () => {
+      setResizingDock(false);
+      document.body.style.userSelect = prevUserSelect;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const isNarrowReader = readerWidth < 700;
+
+  const isParsing =
+    parseJob &&
+    (parseJob.status === 'submitting' ||
+      parseJob.status === 'pending' ||
+      parseJob.status === 'running' ||
+      parseJob.status === 'saving');
+
+  return (
+    <div ref={paneRef} className="reader-pane" style={hidden ? { display: 'none' } : undefined}>
+      {/* PDF Controls Toolbar */}
+      <div className="pdf-toolbar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <button
+            className={`btn btn-sm ${showToc ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={() => setShowToc((v) => !v)}
+            title={showToc ? '收起文章目录' : '展开左侧文章目录（自动识别大小标题）'}
+          >
+            <ListTree size={14} />
+            目录
+            {tocItems.length > 0 && (
+              <span style={{ opacity: 0.78, fontSize: 10.5 }}>({tocItems.length})</span>
+            )}
+          </button>
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            disabled={!pdfDoc || currentPage <= 1}
+            onClick={() => scrollToPage(currentPage - 1)}
+            title="上一页"
+          >
+            <ChevronLeft size={15} />
+          </button>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const n = Number.parseInt(pageInput, 10);
+              if (!Number.isNaN(n)) scrollToPage(n);
+            }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+          >
+            <input
+              className="input"
+              value={pageInput}
+              onChange={(e) => setPageInput(e.target.value)}
+              style={{ width: 42, height: 24, padding: '0 6px', textAlign: 'center' }}
+            />
+            <span style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+              / {pdfDoc?.numPages || paper.pageCount || '-'}
+            </span>
+          </form>
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            disabled={!pdfDoc || currentPage >= pdfDoc.numPages}
+            onClick={() => scrollToPage(currentPage + 1)}
+            title="下一页"
+          >
+            <ChevronRight size={15} />
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+          {paper.hasPdf && (
+            <button
+              className={`btn btn-sm ${layout ? 'btn-ghost' : 'btn-primary'}`}
+              disabled={Boolean(isParsing)}
+              onClick={() => onStartParse(Boolean(layout))}
+              title={
+                layout
+                  ? `已解析（${layout.summary.figures}图 ${layout.summary.tables}表），点击重新解析`
+                  : '调用百度 AI Studio PaddleOCR 解析页面版面与表图'
+              }
+            >
+              {isParsing ? (
+                <>
+                  <Loader2 size={12} className="spin" />
+                  {parseJob?.totalPages && parseJob?.extractedPages !== undefined
+                    ? `解析 ${parseJob.extractedPages}/${parseJob.totalPages}`
+                    : '解析中…'}
+                </>
+              ) : (
+                <>
+                  <ScanText size={12} />
+                  {layout ? '重解析' : '解析版面'}
+                </>
+              )}
+            </button>
+          )}
+
+          <div
+            className="segmented"
+            title="点选直译粒度：按句（单击任意句自动在底部栏翻译）/ 按段（整段）/ 关（仅自由拖选）"
+          >
+            <button
+              className={clickMode === 'sentence' ? 'active' : ''}
+              onClick={() => {
+                setClickMode('sentence');
+                setSelectedRegionId(undefined);
+              }}
+            >
+              按句
+            </button>
+            <button
+              className={clickMode === 'paragraph' ? 'active' : ''}
+              onClick={() => {
+                setClickMode('paragraph');
+                setActiveSentence(null);
+              }}
+            >
+              按段
+            </button>
+            <button
+              className={clickMode === 'off' ? 'active' : ''}
+              onClick={() => {
+                setClickMode('off');
+                setSelectedRegionId(undefined);
+                setActiveSentence(null);
+              }}
+            >
+              关
+            </button>
+          </div>
+
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            onClick={() =>
+              setScale((s) => Math.max(MIN_SCALE, Number((s - 0.15).toFixed(2))))
+            }
+            title="缩小（支持触摸板双指捏合）"
+          >
+            <ZoomOut size={14} />
+          </button>
+          <button
+            className="btn btn-ghost btn-sm"
+            onClick={fitWidth}
+            title="适应宽度（支持触摸板捏合与 Cmd+/-/0）"
+            style={{ minWidth: 46 }}
+          >
+            {displayScalePct}%
+          </button>
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            onClick={() =>
+              setScale((s) => Math.min(MAX_SCALE, Number((s + 0.15).toFixed(2))))
+            }
+            title="放大（支持触摸板双指捏合）"
+          >
+            <ZoomIn size={14} />
+          </button>
+
+          <button
+            className={`btn btn-sm ${showFind ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={() => setShowFind((v) => !v)}
+            title="篇内搜索 (Cmd+F)"
+          >
+            <Search size={13} />
+          </button>
+
+          <input
+            ref={attachFileRef}
+            type="file"
+            accept="application/pdf,.pdf"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) handleAttachLocalPdf(f);
+              e.target.value = '';
+            }}
+          />
+          <button
+            className="btn btn-ghost btn-sm"
+            disabled={attachingPct !== null}
+            onClick={() => attachFileRef.current?.click()}
+            title={paper.hasPdf ? '替换本篇 PDF 文件' : '补挂本地 PDF 文件'}
+          >
+            <Upload size={13} />
+          </button>
+
+          {paper.arxivId && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() =>
+                bridge.openExternalLink(`https://arxiv.org/abs/${paper.arxivId}`)
+              }
+              title="在浏览器打开 arXiv 页面"
+            >
+              <ExternalLink size={13} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* In-paper search drawer */}
+      {showFind && (
+        <div
+          style={{
+            padding: '8px 10px',
+            borderBottom: '1px solid var(--border-1)',
+            background: 'var(--bg-1)',
+          }}
+        >
+          <form onSubmit={runInPaperSearch} style={{ display: 'flex', gap: 6 }}>
+            <input
+              className="input"
+              placeholder="在本文内检索关键词，回车跳转命中页..."
+              value={findQuery}
+              onChange={(e) => setFindQuery(e.target.value)}
+              autoFocus
+            />
+            <button type="submit" className="btn btn-primary btn-sm">
+              {findLoading ? <Loader2 size={13} className="spin" /> : '搜索'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              onClick={() => {
+                setShowFind(false);
+                setFindHits([]);
+              }}
+            >
+              <X size={14} />
+            </button>
+          </form>
+          {findHits.length > 0 && (
+            <div
+              style={{
+                maxHeight: 150,
+                overflowY: 'auto',
+                marginTop: 6,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
+              {findHits.map((h, i) => (
+                <button
+                  key={`${h.cite}-${i}`}
+                  className="nav-item"
+                  style={{
+                    background: 'var(--bg-2)',
+                    flexDirection: 'column',
+                    alignItems: 'flex-start',
+                    gap: 2,
+                  }}
+                  onClick={() => h.pageNum && scrollToPage(h.pageNum)}
+                >
+                  <span style={{ fontWeight: 600, fontSize: 11.5, color: 'var(--accent)' }}>
+                    p.{h.pageNum || 1}
+                  </span>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                    {h.snippet}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Reader Body: Optional Left TOC Sidebar + Scrollable PDF Canvas Stack */}
+      <div className="pdf-reader-body">
+        {showToc && isNarrowReader && (
+          <div className="pdf-toc-backdrop" onClick={() => setShowToc(false)} />
+        )}
+
+        {showToc && (
+          <aside className={`pdf-toc-sidebar${isNarrowReader ? ' overlay' : ''}`}>
+            <div className="pdf-toc-header">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <ListTree size={13} style={{ color: 'var(--accent)' }} />
+                文章目录
+              </span>
+              <button
+                className="btn btn-ghost btn-icon btn-sm"
+                onClick={() => setShowToc(false)}
+                title="收起目录"
+              >
+                <X size={13} />
+              </button>
+            </div>
+
+            <div className="pdf-toc-list">
+              {tocLoading ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '16px 10px',
+                    fontSize: 12,
+                    color: 'var(--text-3)',
+                  }}
+                >
+                  <Loader2 size={13} className="spin" /> 正在识别大小标题...
+                </div>
+              ) : tocItems.length === 0 ? (
+                <div style={{ padding: '16px 10px', fontSize: 12, color: 'var(--text-3)' }}>
+                  未识别到章节标题（可点击顶部「解析版面」补充识别）
+                </div>
+              ) : (
+                tocItems.map((item) => (
+                  <button
+                    key={item.id}
+                    className={`pdf-toc-item level-${item.level}${
+                      activeTocId === item.id ? ' active' : ''
+                    }`}
+                    title={`${item.title} (p.${item.page})`}
+                    onClick={() => {
+                      setActiveTocId(item.id);
+                      scrollToPage(item.page, undefined, item.regionId, item.yNorm);
+                      if (isNarrowReader) setShowToc(false);
+                    }}
+                  >
+                    <span className="pdf-toc-title">{item.title}</span>
+                    <span className="pdf-toc-page">p.{item.page}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* Scrollable PDF canvas stack */}
+        <div
+          ref={scrollRef}
+          className="pdf-scroll-container"
+          onScroll={handleScroll}
+          onMouseUp={handleMouseUp}
+          onMouseDown={(e) => {
+            if (!(e.target as HTMLElement).closest('.selection-toolbar')) {
+              setSelection(null);
+            }
+          }}
+        >
+          {loading && (
+            <div className="empty-state">
+              <Loader2 size={24} className="spin" />
+              <div>正在加载 PDF（{loadProgress}%）...</div>
+            </div>
+          )}
+
+          {error && !loading && (
+            <div className="empty-state" style={{ maxWidth: 420 }}>
+              <div style={{ color: 'var(--warning)', fontWeight: 600 }}>
+                {paper.hasPdf ? '无法打开当前 PDF' : '当前条目还没有关联 PDF 文件'}
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--text-2)' }}>{error}</div>
+              <div
+                className={`dropzone ${attachDragover ? 'dragover' : ''}`}
+                style={{ width: '100%', marginTop: 6 }}
+                onClick={() => attachFileRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setAttachDragover(true);
+                }}
+                onDragLeave={() => setAttachDragover(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setAttachDragover(false);
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) handleAttachLocalPdf(f);
+                }}
+              >
+                {attachingPct !== null ? (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Loader2 size={15} className="spin" /> 正在上传并建索引 ({attachingPct}%)...
+                  </div>
+                ) : (
+                  <>
+                    <Upload size={18} style={{ marginBottom: 4 }} />
+                    <div style={{ fontWeight: 500, fontSize: 12.5 }}>
+                      点击选择或拖拽本地 PDF 到此处，直接补挂到本条目
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {pdfDoc && (
+            <div ref={stackRef} className="pdf-pages-stack">
+              {Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1).map((pageNum) => (
+                <PdfPageCard
+                  key={`${paper.paperId}-p${pageNum}`}
+                  pdfDoc={pdfDoc}
+                  pageNum={pageNum}
+                  scale={scale}
+                  marks={marksByPage.get(pageNum) || []}
+                  regions={regionsByPage.get(pageNum) || []}
+                  regionsById={regionsById}
+                  clickMode={clickMode}
+                  selectedRegionId={selectedRegionId}
+                  activeSentenceRects={
+                    activeSentence && activeSentence.page === pageNum
+                      ? activeSentence.rects
+                      : undefined
+                  }
+                  pulsingMarkId={pulsingMarkId}
+                  pulsingRegionId={pulsingRegionId}
+                  onSelectMark={onSelectMark}
+                  onClickPagePoint={handleClickPagePoint}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Floating Jump-Back Pill after clicking Figure/Table reference */}
+      {returnPage !== null && (
+        <button
+          className="jump-back-pill"
+          style={dockState ? { bottom: (dockHeight ?? 200) + 14 } : undefined}
+          onClick={() => {
+            const p = returnPage;
+            setReturnPage(null);
+            scrollToPage(p);
+          }}
+        >
+          <Undo2 size={13} />
+          返回 p.{returnPage}
+        </button>
+      )}
+
+      {/* Calm Fixed Bottom Sentence-by-Sentence Reading & Translation Dock (Resizable) */}
+      {dockState && (
+        <div
+          ref={dockRef}
+          className="sentence-dock"
+          style={dockHeight ? { height: dockHeight } : undefined}
+        >
+          <div
+            className={`sentence-dock-resizer${resizingDock ? ' dragging' : ''}`}
+            onPointerDown={handleStartResizeDock}
+            onDoubleClick={() => setDockHeight(null)}
+            title="上下拖拽调整翻译区高度（双击恢复默认）"
+          >
+            <span className="sentence-dock-grip" />
+          </div>
+
+          <div className="sentence-dock-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  fontWeight: 600,
+                  fontSize: 12,
+                }}
+              >
+                <Languages size={13} style={{ color: 'var(--accent)' }} />
+                p.{dockState.page}
+              </span>
+
+              {dockState.sentenceGroup && dockState.sentenceIndex !== undefined && (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                  <button
+                    className="btn btn-ghost btn-icon btn-sm"
+                    disabled={dockState.sentenceIndex <= 0}
+                    onClick={() => stepSentence(-1)}
+                    title="上一句 (↑)"
+                  >
+                    <ChevronUp size={14} />
+                  </button>
+                  <span style={{ fontSize: 11, color: 'var(--text-2)', minWidth: 28, textAlign: 'center' }}>
+                    {dockState.sentenceIndex + 1}/{dockState.sentenceGroup.items.length}
+                  </span>
+                  <button
+                    className="btn btn-ghost btn-icon btn-sm"
+                    disabled={
+                      dockState.sentenceIndex >=
+                      dockState.sentenceGroup.items.length - 1
+                    }
+                    onClick={() => stepSentence(1)}
+                    title="下一句 (↓)"
+                  >
+                    <ChevronDown size={14} />
+                  </button>
+                </div>
+              )}
+
+              {/* Quick 2B / 35B Bilibili Index-Translate Switcher */}
+              <div className="segmented" title="B站免费 Index-Translate 模型尺寸切换">
+                <button
+                  className={bilibiliModel === 'Index-Translate-2B' ? 'active' : ''}
+                  onClick={() => handleSwitchBilibiliModel('Index-Translate-2B')}
+                >
+                  2B
+                </button>
+                <button
+                  className={bilibiliModel === 'Index-Translate-35B-A3B' ? 'active' : ''}
+                  onClick={() => handleSwitchBilibiliModel('Index-Translate-35B-A3B')}
+                >
+                  35B
+                </button>
+              </div>
+
+              {dockState.result && (
+                <span className="badge" style={{ fontSize: 10 }}>
+                  {dockState.result.providerUsed}
+                </span>
+              )}
+              {dockState.stitchedLabel && (
+                <span className="badge badge-done" style={{ fontSize: 10 }}>
+                  {dockState.stitchedLabel}
+                </span>
+              )}
+              {dockRefs.map((ref) => (
+                <button
+                  key={`dock-ref-${ref.refKey}`}
+                  className="dock-ref-pill"
+                  title={`跳转到 ${ref.label}（p.${ref.targetPage}）`}
+                  onClick={() =>
+                    handleJumpToRef(dockState.page, ref.targetPage, ref.targetRegionId)
+                  }
+                >
+                  <ArrowUpRight size={11} />
+                  {ref.label} · p.{ref.targetPage}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+              {/* Translation Font Size Stepper (12px–22px, auto-saved) */}
+              <div className="font-size-stepper" title="调节译文字号（自动记住设置）">
+                <button
+                  disabled={translationFontSize <= 12}
+                  onClick={() => handleChangeFontSize(-1)}
+                  title="缩小译文字号"
+                >
+                  A-
+                </button>
+                <span>{translationFontSize}</span>
+                <button
+                  disabled={translationFontSize >= 22}
+                  onClick={() => handleChangeFontSize(1)}
+                  title="增大译文字号"
+                >
+                  A+
+                </button>
+              </div>
+
+              {dockState.isSentence && dockState.region && (
+                <button
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => selectParagraphIntoDock(dockState.region!)}
+                  title="扩展到完整逻辑段落（含跨栏/跨页续接）"
+                >
+                  <Maximize2 size={12} /> 整段
+                </button>
+              )}
+              <button
+                className="btn btn-ghost btn-icon btn-sm"
+                onClick={() => saveHighlight(dockState, 'yellow', 'highlight')}
+                title="黄色高亮本句"
+              >
+                <Highlighter size={13} />
+              </button>
+              {dockState.result && (
+                <button
+                  className="btn btn-ghost btn-icon btn-sm"
+                  onClick={() =>
+                    saveHighlight(
+                      { ...dockState, translation: dockState.result?.translation },
+                      'blue',
+                      'translation'
+                    )
+                  }
+                  title="保存原文+译文到批注"
+                >
+                  <BookmarkPlus size={13} />
+                </button>
+              )}
+              <button
+                className="btn btn-ghost btn-icon btn-sm"
+                onClick={() => insertToNotes(dockState, dockState.result?.translation)}
+                title="插入 NOTES.md（带回跳页码）"
+              >
+                <FilePlus2 size={13} />
+              </button>
+              {caps.canUpdateContext && (
+                <button
+                  className="btn btn-ghost btn-icon btn-sm"
+                  onClick={() => attachContext(dockState)}
+                  title="挂载为下一条反重力对话上下文"
+                >
+                  <Paperclip size={13} />
+                </button>
+              )}
+              {caps.canSendMessage && (
+                <button
+                  className="btn btn-ghost btn-sm"
+                  onClick={() =>
+                    askAntigravity(
+                      dockState,
+                      '请结合论文上下文，深入解读这句话的科研含义、专业术语与隐含逻辑：'
+                    )
+                  }
+                  title="发给反重力深挖"
+                >
+                  <Sparkles size={12} /> 问反重力
+                </button>
+              )}
+              <button
+                className="btn btn-ghost btn-icon btn-sm"
+                onClick={() => {
+                  setDockState(null);
+                  setActiveSentence(null);
+                  setSelectedRegionId(undefined);
+                }}
+                title="关闭逐句栏 (Esc)"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+
+          <div className="sentence-dock-body">
+            <div
+              className="sentence-dock-source"
+              title={dockState.text}
+              style={{ fontSize: Math.max(11, translationFontSize - 2) }}
+            >
+              {dockState.text}
+            </div>
+            {dockState.translating ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  color: 'var(--text-2)',
+                  fontSize: Math.max(12, translationFontSize - 1),
+                }}
+              >
+                <Loader2 size={13} className="spin" /> 正在翻译...
+              </div>
+            ) : dockState.error ? (
+              <div style={{ color: 'var(--danger)', fontSize: 12 }}>{dockState.error}</div>
+            ) : (
+              <div
+                className="sentence-dock-translation"
+                style={{ fontSize: translationFontSize }}
+              >
+                {dockState.result?.translation}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Compact Floating Toolbar (ONLY for manual drag-selection or visual Figure/Table/Formula clicks) */}
+      {selection && (
+        <div
+          className="selection-toolbar"
+          style={{ left: selection.x, top: selection.y }}
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          {selection.region && (
+            <>
+              <span className="badge badge-reading" style={{ fontSize: 10.5 }}>
+                {selection.region.label || KIND_LABEL[selection.region.kind]}
+              </span>
+              <div className="toolbar-divider" />
+            </>
+          )}
+
+          {(['yellow', 'green', 'blue', 'pink'] as HighlightColor[]).map((c) => (
+            <button
+              key={c}
+              className={`color-dot ${c}`}
+              title={`高亮 (${c})`}
+              onClick={() => saveHighlight(selection, c, 'highlight')}
+            />
+          ))}
+          <div className="toolbar-divider" />
+          <button
+            className="btn btn-ghost btn-sm"
+            onClick={() => {
+              const snap = { ...selection };
+              setSelection(null);
+              triggerDockTranslation({
+                text: snap.text,
+                page: snap.page,
+                rects: snap.rects,
+                region: snap.region,
+                isSentence: false,
+                stitchedLabel: snap.stitchedLabel,
+              });
+            }}
+          >
+            <Languages size={13} />
+            翻译
+          </button>
+          {caps.canUpdateContext && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => attachContext(selection)}
+              title="挂载为下一条反重力对话的上下文胶囊"
+            >
+              <Paperclip size={13} />
+              挂上下文
+            </button>
+          )}
+          {caps.canSendMessage && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => askAntigravity(selection)}
+              title="直接发给当前反重力对话深度讲解"
+            >
+              <MessageSquare size={13} />
+              问反重力
+            </button>
+          )}
+          <button
+            className="btn btn-ghost btn-sm"
+            onClick={() => insertToNotes(selection)}
+            title="附带页码引用插入 NOTES.md"
+          >
+            <FilePlus2 size={13} />
+            记笔记
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};

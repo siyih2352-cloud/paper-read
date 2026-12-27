@@ -1,0 +1,268 @@
+export type ReadingState = 'unread' | 'reading' | 'done';
+
+export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink';
+
+export type MarkKind = 'highlight' | 'translation' | 'note';
+
+export type RegionKind =
+  | 'paragraph'
+  | 'heading'
+  | 'figure'
+  | 'table'
+  | 'formula'
+  | 'caption'
+  | 'other';
+
+export interface MarkRect {
+  /** Normalized coordinates [0..1] relative to PDF page dimensions */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PaperMark {
+  id: string;
+  paperId: string;
+  kind: MarkKind;
+  page: number; // 1-indexed
+  rects: MarkRect[];
+  text: string;
+  color: HighlightColor;
+  note?: string;
+  translation?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaperRegion {
+  id: string; // e.g. "p3-fig-1" or "p2-blk-4"
+  page: number; // 1-indexed
+  order: number;
+  kind: RegionKind;
+  rawLabel: string;
+  /** Normalized bbox [0..1] relative to page width & height */
+  bbox: MarkRect;
+  /** Cleaned Markdown / LaTeX / HTML content for this block */
+  content: string;
+  /** Display label for figures/tables/headings, e.g. "Figure 2", "Table 1" */
+  label?: string;
+  /** Canonical lookup key for cross-references, e.g. "fig:2", "table:1" */
+  refKey?: string;
+  /** Paired caption text for figures/tables */
+  caption?: string;
+  /** Page number where the paired caption lives (may be page+1 for full-page figures) */
+  captionPage?: number;
+  /** Number of raw sub-panels merged into this unified figure/table region */
+  subPanelCount?: number;
+  /** Vault-relative image path inside {paper}/assets/regions/... */
+  imageRelPath?: string;
+  /** Cross-column / cross-page logical paragraph continuation links */
+  continuedFrom?: string;
+  continuedTo?: string;
+  logicalGroupId?: string;
+  /** Detected references to figures/tables inside this block, e.g. ["fig:1", "table:2"] */
+  refs?: Array<{ label: string; refKey: string; targetRegionId?: string; targetPage?: number }>;
+}
+
+export interface PaperLayout {
+  version: number;
+  paperId: string;
+  provider: string;
+  model: string;
+  parsedAt: string;
+  pageCount: number;
+  regions: PaperRegion[];
+  summary: {
+    figures: number;
+    tables: number;
+    formulas: number;
+    headings: number;
+    paragraphs: number;
+  };
+}
+
+export interface ParseJobStatus {
+  paperId: string;
+  status: 'idle' | 'submitting' | 'pending' | 'running' | 'saving' | 'done' | 'failed';
+  jobId?: string;
+  model?: string;
+  extractedPages?: number;
+  totalPages?: number;
+  message?: string;
+  error?: string;
+}
+
+export interface PaperRecord {
+  paperId: string; // Vault-relative e.g. "papers/llm/1706.03762"
+  title: string;
+  authors: string[];
+  year: number | null;
+  venue: string;
+  arxivId: string;
+  doi: string;
+  abstract: string;
+  topic: string; // e.g. "" or "llm"
+  pdfFilename: string;
+  pdfAbsPath: string;
+  pdfSizeBytes: number;
+  pdfSha256: string;
+  notesAbsPath: string;
+  hasPdf: boolean;
+  hasNotes: boolean;
+  hasPaperMd: boolean;
+  hasLayout: boolean;
+  pageCount: number;
+  state: ReadingState;
+  tags: string[];
+  marksCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VaultNoteSummary {
+  notePath: string; // Vault-relative e.g. "notes/transformer-survey.md"
+  title: string;
+  absPath: string;
+  updatedAt: string;
+  sizeBytes: number;
+}
+
+export interface SearchHit {
+  sourceType: 'pdf_page' | 'paper_md' | 'note' | 'mark';
+  sourceId: string; // paperId or notePath
+  title: string;
+  pageNum: number | null;
+  markId?: string;
+  cite: string;
+  snippet: string;
+  rank: number;
+}
+
+export interface TrashItem {
+  trashId: string;
+  kind: 'paper' | 'note';
+  originalId: string;
+  title: string;
+  deletedAt: string;
+  reason?: string;
+}
+
+export interface DuplicateGroup {
+  groupId: string;
+  reason: 'doi' | 'arxiv' | 'pdf_hash' | 'title';
+  matchKey: string;
+  papers: PaperRecord[];
+}
+
+export type DuplicateResolutionMode = 'auto' | 'replace' | 'force_new';
+
+export interface ImportResult {
+  status: 'imported' | 'attached_pdf' | 'replaced_pdf' | 'duplicate_conflict';
+  paper?: PaperRecord;
+  existingPaper?: PaperRecord;
+  matchReason?: 'doi' | 'arxiv' | 'pdf_hash' | 'title';
+  pdfDownloaded: boolean;
+  message: string;
+}
+
+export type BilibiliTranslateModel =
+  | 'Index-Translate-2B'
+  | 'Index-Translate-9B'
+  | 'Index-Translate-35B-A3B';
+
+export interface TranslationConfig {
+  provider: 'auto' | 'bilibili' | 'free' | 'openai' | 'ollama';
+  targetLang: string;
+  bilibiliModel: BilibiliTranslateModel;
+  openai: {
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+  };
+  ollama: {
+    baseUrl: string;
+    model: string;
+  };
+}
+
+export interface ParserConfig {
+  accessToken: string;
+  model: string;
+  useChartRecognition: boolean;
+}
+
+export interface PluginSettings {
+  vaultPath: string;
+  defaultTopic: string;
+  translation: TranslationConfig;
+  parser: ParserConfig;
+  translationFontSize?: number;
+  lastOpenedPaperId?: string;
+  lastOpenedPage?: number;
+}
+
+export interface PublicPluginSettings extends Omit<PluginSettings, 'translation' | 'parser'> {
+  translation: Omit<TranslationConfig, 'openai'> & {
+    openai: {
+      baseUrl: string;
+      apiKeyMasked: string;
+      hasApiKey: boolean;
+      model: string;
+    };
+  };
+  parser: {
+    accessTokenMasked: string;
+    hasAccessToken: boolean;
+    model: string;
+    useChartRecognition: boolean;
+  };
+}
+
+export interface WikilinkTarget {
+  raw: string;
+  alias?: string;
+  resolvedType: 'paper' | 'note' | 'missing' | 'ambiguous';
+  targetId?: string;
+  candidates?: Array<{ type: 'paper' | 'note'; id: string; title: string }>;
+}
+
+export interface NoteDocument {
+  kind: 'paper_note' | 'vault_note';
+  targetId: string; // paperId or notePath
+  title: string;
+  content: string;
+  revision: string;
+  absPath: string;
+  links: WikilinkTarget[];
+}
+
+export interface BootstrapPayload {
+  mode: 'library' | 'reader';
+  settings: PublicPluginSettings;
+  vaultExists: boolean;
+  agenteroCatalogDetected: boolean;
+  papers: PaperRecord[];
+  topics: string[];
+  allTags: string[];
+  notes: VaultNoteSummary[];
+  trashCount: number;
+  duplicateGroupCount: number;
+  activeCommand?: {
+    paperId?: string;
+    notePath?: string;
+    page?: number;
+    highlightId?: string;
+    regionId?: string;
+    tab?: 'pdf' | 'notes' | 'marks' | 'regions' | 'library';
+    query?: string;
+    nonce: string;
+  };
+}
+
+export interface TranslateResult {
+  translation: string;
+  providerUsed: string;
+  sourceText: string;
+  targetLang: string;
+}

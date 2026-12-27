@@ -1,0 +1,508 @@
+import React, { useState } from 'react';
+import { Folder, Languages, Loader2, ScanText, X } from 'lucide-react';
+import type {
+  BilibiliTranslateModel,
+  PublicPluginSettings,
+  TranslateResult,
+} from '../../shared/types';
+import type { PaperReadHostBridge } from '../lib/mcp';
+
+export type SettingsTab = 'vault' | 'parser' | 'translation';
+
+interface SettingsModalProps {
+  settings: PublicPluginSettings;
+  initialTab?: SettingsTab;
+  bridge: PaperReadHostBridge;
+  onClose: () => void;
+  onSaved: (next: PublicPluginSettings) => void;
+}
+
+const PRESET_PADDLE_MODELS = [
+  'PaddleOCR-VL-1.5',
+  'PaddleOCR-VL',
+  'PP-StructureV3',
+  'PaddleOCR-VL-1.8',
+];
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  settings,
+  initialTab = 'vault',
+  bridge,
+  onClose,
+  onSaved,
+}) => {
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [vaultPath, setVaultPath] = useState(settings.vaultPath);
+  const [defaultTopic, setDefaultTopic] = useState(settings.defaultTopic);
+
+  // Translation config
+  const [provider, setProvider] = useState(settings.translation.provider);
+  const [targetLang, setTargetLang] = useState(settings.translation.targetLang);
+  const [bilibiliModel, setBilibiliModel] = useState<BilibiliTranslateModel>(
+    settings.translation.bilibiliModel || 'Index-Translate-35B-A3B'
+  );
+  const [openaiBaseUrl, setOpenaiBaseUrl] = useState(
+    settings.translation.openai.baseUrl
+  );
+  const [openaiApiKey, setOpenaiApiKey] = useState('');
+  const [clearApiKey, setClearApiKey] = useState(false);
+  const [openaiModel, setOpenaiModel] = useState(settings.translation.openai.model);
+  const [ollamaBaseUrl, setOllamaBaseUrl] = useState(
+    settings.translation.ollama.baseUrl
+  );
+  const [ollamaModel, setOllamaModel] = useState(settings.translation.ollama.model);
+
+  // Baidu AI Studio PaddleOCR parser config
+  const [paddleToken, setPaddleToken] = useState('');
+  const [clearPaddleToken, setClearPaddleToken] = useState(false);
+  const [paddleModel, setPaddleModel] = useState(
+    settings.parser?.model || 'PaddleOCR-VL-1.5'
+  );
+  const [useChartRecognition, setUseChartRecognition] = useState(
+    Boolean(settings.parser?.useChartRecognition)
+  );
+
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      const openaiPatch: Record<string, string> = {
+        baseUrl: openaiBaseUrl,
+        model: openaiModel,
+      };
+      if (clearApiKey) {
+        openaiPatch.apiKey = '';
+      } else if (openaiApiKey.trim()) {
+        openaiPatch.apiKey = openaiApiKey.trim();
+      }
+
+      const parserPatch: Record<string, unknown> = {
+        model: paddleModel.trim() || 'PaddleOCR-VL-1.5',
+        useChartRecognition,
+      };
+      if (clearPaddleToken) {
+        parserPatch.accessToken = '';
+      } else if (paddleToken.trim()) {
+        parserPatch.accessToken = paddleToken.trim();
+      }
+
+      const res = await bridge.callTool<{ settings: PublicPluginSettings }>(
+        'app_update_settings',
+        {
+          vaultPath,
+          defaultTopic,
+          translation: {
+            provider,
+            targetLang,
+            bilibiliModel,
+            openai: openaiPatch,
+            ollama: {
+              baseUrl: ollamaBaseUrl,
+              model: ollamaModel,
+            },
+          },
+          parser: parserPatch,
+        }
+      );
+      onSaved(res.settings);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTestTranslate = async () => {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const res = await bridge.callTool<TranslateResult>('app_translate', {
+        text: 'We propose a simple network architecture, the Transformer, based solely on attention mechanisms.',
+      });
+      setTestResult(`[${res.providerUsed}] ${res.translation}`);
+    } catch (err) {
+      setTestResult(`测试失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="modal-card"
+        style={{ width: 'min(540px, calc(100vw - 24px))' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-header">
+          <span>PaperRead 设置</span>
+          <button className="btn btn-ghost btn-icon btn-sm" onClick={onClose}>
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="modal-tabs">
+          <div className="segmented">
+            <button
+              type="button"
+              className={activeTab === 'vault' ? 'active' : ''}
+              onClick={() => setActiveTab('vault')}
+            >
+              <Folder size={12} /> Vault 通用
+            </button>
+            <button
+              type="button"
+              className={activeTab === 'parser' ? 'active' : ''}
+              onClick={() => setActiveTab('parser')}
+            >
+              <ScanText size={12} /> 百度版面解析
+              {settings.parser?.hasAccessToken ? ' ✓' : ''}
+            </button>
+            <button
+              type="button"
+              className={activeTab === 'translation' ? 'active' : ''}
+              onClick={() => setActiveTab('translation')}
+            >
+              <Languages size={12} /> 划词翻译
+            </button>
+          </div>
+        </div>
+
+        <form className="modal-form" onSubmit={handleSave}>
+          <div className="modal-body">
+            {activeTab === 'vault' && (
+              <>
+                <div>
+                  <label className="field-label">Vault 知识库目录（Agentero 兼容）</label>
+                  <input
+                    className="input"
+                    value={vaultPath}
+                    onChange={(e) => setVaultPath(e.target.value)}
+                    placeholder="~/PaperRead"
+                  />
+                  <div className="field-hint">
+                    可填新建目录（默认 ~/PaperRead）或直接指向你现有的 Agentero Vault 文件夹，切换后会立即增量扫描索引。
+                  </div>
+                </div>
+
+                <div>
+                  <label className="field-label">默认导入主题子目录（可选）</label>
+                  <input
+                    className="input"
+                    value={defaultTopic}
+                    onChange={(e) => setDefaultTopic(e.target.value)}
+                    placeholder="留空则直接放入 papers/<paper-id>/"
+                  />
+                  <div className="field-hint">
+                    例如填写 llm 或 bio/asthma，新导入的论文将默认归档到该子目录下。
+                  </div>
+                </div>
+              </>
+            )}
+
+            {activeTab === 'parser' && (
+              <div
+                style={{
+                  background: 'var(--bg-2)',
+                  padding: 12,
+                  borderRadius: 8,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                  百度 AI Studio PaddleOCR 异步解析 API
+                </div>
+
+                <div>
+                  <label className="field-label" style={{ fontSize: 11.5 }}>
+                    AI Studio Access Token
+                  </label>
+                  <input
+                    className="input"
+                    type="password"
+                    value={paddleToken}
+                    onChange={(e) => {
+                      setPaddleToken(e.target.value);
+                      setClearPaddleToken(false);
+                    }}
+                    placeholder={
+                      settings.parser?.hasAccessToken
+                        ? `已保存 (${settings.parser.accessTokenMasked})，留空保持不变`
+                        : '粘贴你在 aistudio.baidu.com 获取的 Access Token'
+                    }
+                  />
+                  {settings.parser?.hasAccessToken && (
+                    <label
+                      style={{
+                        fontSize: 11.5,
+                        color: 'var(--text-2)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        marginTop: 5,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={clearPaddleToken}
+                        onChange={(e) => setClearPaddleToken(e.target.checked)}
+                      />
+                      清除已保存的 Access Token
+                    </label>
+                  )}
+                </div>
+
+                <div>
+                  <label className="field-label" style={{ fontSize: 11.5 }}>
+                    解析模型（可下拉选择或直接输入新版本模型名）
+                  </label>
+                  <input
+                    className="input"
+                    list="paddle-models-list"
+                    value={paddleModel}
+                    onChange={(e) => setPaddleModel(e.target.value)}
+                    placeholder="PaddleOCR-VL-1.5"
+                  />
+                  <datalist id="paddle-models-list">
+                    {PRESET_PADDLE_MODELS.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
+                </div>
+
+                <label
+                  style={{
+                    fontSize: 11.5,
+                    color: 'var(--text-2)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={useChartRecognition}
+                    onChange={(e) => setUseChartRecognition(e.target.checked)}
+                  />
+                  启用图表数据还原（useChartRecognition，解析略慢但可提取柱状/折线图数值）
+                </label>
+
+                <div className="field-hint">
+                  接口地址固定为官方异步任务 API（paddleocr.aistudio-app.com/api/v2/ocr/jobs），Token 仅以 0600 权限保存在本地。解析结果会写入 source/layout.json、PAPER.md 与 assets/regions/ 并永久缓存。
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'translation' && (
+              <>
+                <div className="form-grid-2">
+                  <div>
+                    <label className="field-label">翻译引擎策略</label>
+                    <select
+                      className="select"
+                      value={provider}
+                      onChange={(e) =>
+                        setProvider(
+                          e.target.value as PublicPluginSettings['translation']['provider']
+                        )
+                      }
+                    >
+                      <option value="auto">自动（优先已配 LLM/Ollama，默认用 B站 Index-Translate 免费模型）</option>
+                      <option value="bilibili">B站 Index-Translate（免费免 Key，推荐）</option>
+                      <option value="free">仅 Google / MyMemory 免费兜底</option>
+                      <option value="openai">OpenAI 兼容 API（DeepSeek / Gemini / OpenAI）</option>
+                      <option value="ollama">本地 Ollama</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="field-label">目标语言</label>
+                    <select
+                      className="select"
+                      value={targetLang}
+                      onChange={(e) => setTargetLang(e.target.value)}
+                    >
+                      <option value="zh-CN">简体中文</option>
+                      <option value="zh-TW">繁體中文</option>
+                      <option value="en">English</option>
+                    </select>
+                  </div>
+                </div>
+
+                {(provider === 'auto' || provider === 'bilibili') && (
+                  <div
+                    style={{
+                      background: 'var(--bg-2)',
+                      padding: 10,
+                      borderRadius: 8,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: 12 }}>
+                      B站 Index-Translate 模型尺寸（免费免 Key，阅读底部栏也可一键切换）
+                    </div>
+                    <select
+                      className="select"
+                      value={bilibiliModel}
+                      onChange={(e) =>
+                        setBilibiliModel(e.target.value as BilibiliTranslateModel)
+                      }
+                    >
+                      <option value="Index-Translate-35B-A3B">
+                        Index-Translate-35B-A3B（旗舰 MoE，学术术语最准，推荐）
+                      </option>
+                      <option value="Index-Translate-2B">
+                        Index-Translate-2B（轻量极速，延迟最低）
+                      </option>
+                      <option value="Index-Translate-9B">
+                        Index-Translate-9B（均衡档位）
+                      </option>
+                    </select>
+                  </div>
+                )}
+
+                {(provider === 'auto' || provider === 'openai') && (
+                  <div
+                    style={{
+                      background: 'var(--bg-2)',
+                      padding: 10,
+                      borderRadius: 8,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: 12 }}>
+                      OpenAI 兼容 API（可选，升级科研术语翻译）
+                    </div>
+                    <input
+                      className="input"
+                      value={openaiBaseUrl}
+                      onChange={(e) => setOpenaiBaseUrl(e.target.value)}
+                      placeholder="Base URL，如 https://api.deepseek.com/v1"
+                    />
+                    <div className="form-grid-2">
+                      <input
+                        className="input"
+                        type="password"
+                        value={openaiApiKey}
+                        onChange={(e) => {
+                          setOpenaiApiKey(e.target.value);
+                          setClearApiKey(false);
+                        }}
+                        placeholder={
+                          settings.translation.openai.hasApiKey
+                            ? `已保存 (${settings.translation.openai.apiKeyMasked})，留空不变`
+                            : 'sk-...'
+                        }
+                      />
+                      <input
+                        className="input"
+                        value={openaiModel}
+                        onChange={(e) => setOpenaiModel(e.target.value)}
+                        placeholder="模型名，如 deepseek-chat"
+                      />
+                    </div>
+                    {settings.translation.openai.hasApiKey && (
+                      <label
+                        style={{
+                          fontSize: 11.5,
+                          color: 'var(--text-2)',
+                          display: 'flex',
+                          gap: 6,
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={clearApiKey}
+                          onChange={(e) => setClearApiKey(e.target.checked)}
+                        />
+                        清除已保存的 API Key
+                      </label>
+                    )}
+                  </div>
+                )}
+
+                {(provider === 'auto' || provider === 'ollama') && (
+                  <div
+                    style={{
+                      background: 'var(--bg-2)',
+                      padding: 10,
+                      borderRadius: 8,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: 12 }}>本地 Ollama（可选）</div>
+                    <div className="form-grid-2">
+                      <input
+                        className="input"
+                        value={ollamaBaseUrl}
+                        onChange={(e) => setOllamaBaseUrl(e.target.value)}
+                        placeholder="http://127.0.0.1:11434"
+                      />
+                      <input
+                        className="input"
+                        value={ollamaModel}
+                        onChange={(e) => setOllamaModel(e.target.value)}
+                        placeholder="模型名，如 qwen2.5:7b"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={handleTestTranslate}
+                    disabled={testing}
+                  >
+                    {testing ? <Loader2 size={12} className="spin" /> : '测试当前翻译引擎'}
+                  </button>
+                  <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                    （修改后请先点右下角「保存设置」再测试）
+                  </span>
+                </div>
+                {testResult && (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      padding: '7px 10px',
+                      borderRadius: 6,
+                      background: 'var(--bg-2)',
+                      color: 'var(--text-1)',
+                    }}
+                  >
+                    {testResult}
+                  </div>
+                )}
+              </>
+            )}
+
+            {error && <div style={{ color: 'var(--danger)', fontSize: 12 }}>{error}</div>}
+          </div>
+
+          <div className="modal-footer">
+            <button type="button" className="btn" onClick={onClose} disabled={saving}>
+              取消
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              {saving ? '保存并应用...' : '保存设置'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,12 @@
+{
+  "name": "paper-read",
+  "displayName": "PaperRead",
+  "version": "1.6.0",
+  "description": "Local-first academic paper reader and AI research knowledge base (Agentero Vault compatible) with side-pane PDF reading, highlights, instant translation, notes, and full-text citation search.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 PaperRead 论文库，帮我导入一篇 arXiv 论文并生成阅读笔记",
+    "在 PaperRead 知识库中检索某主题的论文段落并附精确页码引用",
+    "打开我最近精读的论文，结合高亮批注梳理核心方法与实验结论"
+  ]
+}

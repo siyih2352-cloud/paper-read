@@ -45,18 +45,34 @@ jobs:
           fi
           VER="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          node -e "
-            const fs = require('fs');
-            const ver = process.argv[1];
-            const md = fs.existsSync('CHANGELOG.md') ? fs.readFileSync('CHANGELOG.md', 'utf8') : '';
-            const escaped = ver.replace(/[.*+?^$\{\}()|[\]\\\]/g, '\\\\$&');
-            const re = new RegExp('^## \\\\[' + escaped + '\\\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\\\[|\\Z)', 'm');
-            const m = md.match(re);
-            const body = m && m[1].trim()
-              ? m[1].trim()
-              : 'Release ' + ver + '. See CHANGELOG.md for details.';
-            fs.writeFileSync('release-dist/RELEASE_NOTES.md', body + '\\n', 'utf8');
-          " "$VER"
+          node - "$VER" <<'EOF'
+          const fs = require('fs');
+          const ver = process.argv[2];
+          const lines = fs.existsSync('CHANGELOG.md')
+            ? fs.readFileSync('CHANGELOG.md', 'utf8').split(/\r?\n/)
+            : [];
+          const start = lines.findIndex((l) => l.startsWith(`## [${ver}]`));
+          let body = '';
+          if (start !== -1) {
+            let end = lines.length;
+            for (let i = start + 1; i < lines.length; i++) {
+              if (lines[i].startsWith('## [')) {
+                end = i;
+                break;
+              }
+            }
+            body = lines
+              .slice(start + 1, end)
+              .join('\n')
+              .replace(/^\s*---\s*$/gm, '')
+              .trim();
+          }
+          fs.writeFileSync(
+            'release-dist/RELEASE_NOTES.md',
+            (body || `Release ${ver}. See CHANGELOG.md for details.`) + '\n',
+            'utf8'
+          );
+          EOF
 
       - name: Publish or update GitHub Release
         env:

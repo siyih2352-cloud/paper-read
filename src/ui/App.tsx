@@ -23,6 +23,7 @@ import type {
   PaperRecord,
   ParseJobStatus,
   PublicPluginSettings,
+  ThemePreset,
   TitleDisplayMode,
   UpdateStatus,
   VaultNoteSummary,
@@ -32,6 +33,7 @@ import {
   type HostCapabilitiesSummary,
   type ToolResultEnvelope,
 } from './lib/mcp';
+import { applyThemePreset } from './lib/themes';
 import { LibraryView } from './components/LibraryView';
 import { PdfReader } from './components/PdfReader';
 import { NotesPanel } from './components/NotesPanel';
@@ -121,6 +123,37 @@ export const App: React.FC = () => {
     },
     [bridge]
   );
+
+  const handleThemePresetChange = useCallback(
+    (nextPreset: ThemePreset) => {
+      applyThemePreset(nextPreset);
+      setSettings((prev) =>
+        prev ? { ...prev, themePreset: nextPreset } : prev
+      );
+      bridge
+        .callTool('app_update_settings', { themePreset: nextPreset })
+        .catch(() => {});
+    },
+    [bridge]
+  );
+
+  const handleTranslationFontSizeChange = useCallback(
+    (nextSize: number) => {
+      const clamped = Math.max(12, Math.min(22, Math.round(nextSize)));
+      setSettings((prev) =>
+        prev ? { ...prev, translationFontSize: clamped } : prev
+      );
+      bridge
+        .callTool('app_update_settings', { translationFontSize: clamped })
+        .catch(() => {});
+    },
+    [bridge]
+  );
+
+  // Sync preset theme attribute whenever settings load or change
+  useEffect(() => {
+    applyThemePreset(settings?.themePreset);
+  }, [settings?.themePreset]);
 
   // Silently backfill missing Chinese paper titles in background when user selects translated/bilingual mode
   useEffect(() => {
@@ -1028,12 +1061,16 @@ export const App: React.FC = () => {
           initialTab={settingsTab}
           bridge={bridge}
           onClose={() => setShowSettings(false)}
+          onThemePresetChange={handleThemePresetChange}
+          onTitleDisplayModeChange={handleTitleDisplayModeChange}
+          onTranslationFontSizeChange={handleTranslationFontSizeChange}
           onUpdateStatusChange={(st) => {
             setUpdateStatus(st);
             if (st.state === 'updated_pending_reload') setDismissedUpdateBanner(false);
           }}
           onSaved={async (next) => {
             setSettings(next);
+            applyThemePreset(next.themePreset);
             setShowSettings(false);
             await refreshBootstrap(false);
             showToast(`设置已保存（Vault: ${next.vaultPath}）`);

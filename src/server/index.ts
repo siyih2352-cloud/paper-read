@@ -379,7 +379,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.11.0',
+    version: '1.12.0',
   });
 
   // ---- UI Resource ----
@@ -1833,6 +1833,7 @@ export function createPaperReadServer(options?: {
         defaultTopic: z.string().optional(),
         translationFontSize: z.number().int().min(12).max(22).optional(),
         titleDisplayMode: z.enum(['original', 'translated', 'bilingual']).optional(),
+        themePreset: z.enum(['default', 'claude', 'codex', 'linear', 'paper']).optional(),
         lastOpenedPaperId: z.string().optional(),
         lastOpenedPage: z.number().int().min(1).optional(),
         translation: z

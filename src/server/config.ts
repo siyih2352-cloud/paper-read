@@ -5,8 +5,23 @@ import type {
   BilibiliTranslateModel,
   PluginSettings,
   PublicPluginSettings,
+  ThemePreset,
   TitleDisplayMode,
 } from '../shared/types.js';
+
+const VALID_THEME_PRESETS: ReadonlySet<ThemePreset> = new Set([
+  'default',
+  'claude',
+  'codex',
+  'linear',
+  'paper',
+]);
+
+function normalizeThemePreset(val: unknown): ThemePreset {
+  return typeof val === 'string' && VALID_THEME_PRESETS.has(val as ThemePreset)
+    ? (val as ThemePreset)
+    : 'default';
+}
 
 export const DEFAULT_VAULT_DIR = path.join(os.homedir(), 'PaperRead');
 
@@ -51,6 +66,7 @@ export function getDefaultSettings(): PluginSettings {
     },
     translationFontSize: 14,
     titleDisplayMode: 'original',
+    themePreset: 'default',
   };
 }
 
@@ -156,6 +172,7 @@ export class ConfigStore {
         s.titleDisplayMode === 'translated' || s.titleDisplayMode === 'bilingual'
           ? s.titleDisplayMode
           : 'original',
+      themePreset: normalizeThemePreset(s.themePreset),
       lastOpenedPaperId: s.lastOpenedPaperId,
       lastOpenedPage: s.lastOpenedPage,
       translation: {
@@ -196,6 +213,7 @@ export class ConfigStore {
     defaultTopic?: string;
     translationFontSize?: number;
     titleDisplayMode?: TitleDisplayMode;
+    themePreset?: ThemePreset;
     lastOpenedPaperId?: string;
     lastOpenedPage?: number;
     translation?: {
@@ -246,6 +264,10 @@ export class ConfigStore {
         patch.titleDisplayMode === 'bilingual'
           ? patch.titleDisplayMode
           : cur.titleDisplayMode ?? 'original',
+      themePreset:
+        patch.themePreset !== undefined
+          ? normalizeThemePreset(patch.themePreset)
+          : normalizeThemePreset(cur.themePreset),
       lastOpenedPaperId:
         patch.lastOpenedPaperId !== undefined
           ? patch.lastOpenedPaperId

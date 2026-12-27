@@ -1026,6 +1026,17 @@ test('PluginUpdater: semver, checksum verification, atomic tarball install, and 
       fs.readFileSync(path.join(externalNm, 'keep.txt'), 'utf8'),
       'must-not-be-deleted'
     );
+
+    // 3. Appearance themePreset & titleDisplayMode persistence + invalid value fallback
+    assert.equal(cfgStore.getPublic().themePreset, 'default');
+    cfgStore.update({ themePreset: 'claude', titleDisplayMode: 'bilingual' });
+    const reloadedCfg = new ConfigStore(dataDir);
+    assert.equal(reloadedCfg.getPublic().themePreset, 'claude');
+    assert.equal(reloadedCfg.getPublic().titleDisplayMode, 'bilingual');
+    reloadedCfg.update({ themePreset: 'codex' });
+    assert.equal(reloadedCfg.getPublic().themePreset, 'codex');
+    reloadedCfg.update({ themePreset: 'unknown-theme' as 'default' });
+    assert.equal(reloadedCfg.getPublic().themePreset, 'default');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

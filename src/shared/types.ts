@@ -2,6 +2,8 @@ export type ReadingState = 'unread' | 'reading' | 'done';
 
 export type TitleDisplayMode = 'original' | 'translated' | 'bilingual';
 
+export type ThemePreset = 'default' | 'claude' | 'codex' | 'linear' | 'paper';
+
 export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink';
 
 export type MarkKind = 'highlight' | 'translation' | 'note';
@@ -254,6 +256,7 @@ export interface PluginSettings {
   update: UpdateConfig;
   translationFontSize?: number;
   titleDisplayMode?: TitleDisplayMode;
+  themePreset?: ThemePreset;
   lastOpenedPaperId?: string;
   lastOpenedPage?: number;
 }

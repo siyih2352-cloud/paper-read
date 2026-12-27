@@ -41,6 +41,7 @@ Sentence translation · Figure parsing · Markdown notes · Page-cited AI answer
 | **Library management** | Import via arXiv / DOI / URL / PDF with metadata auto-fill, `Original / Translated / Bilingual` title display toggle, duplicates, folders, and trash |
 | **Journal metrics** | EasyScholar integration for impact factor, CAS quartile, JCR, and CCF |
 | **Full-text search** | Chinese and English search across PDFs, notes, highlights, and translations |
+| **Theme presets** | 5 dual-mode presets (`Antigravity Default / Claude / Codex / Linear / Paper`), auto-synced with host light/dark mode |
 
 <details>
 <summary><b>More screenshots</b></summary>

@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
   Blocks,
+  Check,
   Download,
   ExternalLink,
   Languages,
   Loader2,
+  Palette,
   RefreshCw,
   SlidersHorizontal,
   Trash2,
@@ -14,13 +16,16 @@ import type {
   BilibiliTranslateModel,
   JournalMetrics,
   PublicPluginSettings,
+  ThemePreset,
+  TitleDisplayMode,
   TranslateResult,
   TranslationCacheStats,
   UpdateStatus,
 } from '../../shared/types';
 import type { PaperReadHostBridge } from '../lib/mcp';
+import { THEME_PRESETS } from '../lib/themes';
 
-export type SettingsTab = 'general' | 'translation' | 'services';
+export type SettingsTab = 'general' | 'appearance' | 'translation' | 'services';
 
 interface SettingsModalProps {
   settings: PublicPluginSettings;
@@ -28,6 +33,9 @@ interface SettingsModalProps {
   bridge: PaperReadHostBridge;
   onClose: () => void;
   onSaved: (next: PublicPluginSettings) => void;
+  onThemePresetChange?: (preset: ThemePreset) => void;
+  onTitleDisplayModeChange?: (mode: TitleDisplayMode) => void;
+  onTranslationFontSizeChange?: (size: number) => void;
   onUpdateStatusChange?: (status: UpdateStatus) => void;
 }
 
@@ -61,11 +69,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   bridge,
   onClose,
   onSaved,
+  onThemePresetChange,
+  onTitleDisplayModeChange,
+  onTranslationFontSizeChange,
   onUpdateStatusChange,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [vaultPath, setVaultPath] = useState(settings.vaultPath);
   const [defaultTopic, setDefaultTopic] = useState(settings.defaultTopic);
+
+  // Appearance (live preview + immediate persist)
+  const [themePreset, setThemePreset] = useState<ThemePreset>(
+    settings.themePreset || 'default'
+  );
+  const [titleDisplayMode, setTitleDisplayMode] = useState<TitleDisplayMode>(
+    settings.titleDisplayMode || 'original'
+  );
+  const [translationFontSize, setTranslationFontSize] = useState<number>(
+    settings.translationFontSize ?? 14
+  );
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(
+    () => document.documentElement.getAttribute('data-theme') === 'dark'
+  );
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const sync = () => setIsDarkMode(root.getAttribute('data-theme') === 'dark');
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => obs.disconnect();
+  }, []);
 
   // Translation
   const [provider, setProvider] = useState(settings.translation.provider);
@@ -272,6 +306,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {
           vaultPath,
           defaultTopic,
+          themePreset,
+          titleDisplayMode,
+          translationFontSize,
           translation: {
             provider,
             targetLang,
@@ -319,6 +356,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('general')}
             >
               <SlidersHorizontal size={12} /> 常规
+            </button>
+            <button
+              type="button"
+              className={activeTab === 'appearance' ? 'active' : ''}
+              onClick={() => setActiveTab('appearance')}
+            >
+              <Palette size={12} /> 外观
             </button>
             <button
               type="button"
@@ -370,7 +414,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="settings-card">
                   <div className="settings-card-head">
                     <span>自动更新</span>
-                    <span className="badge">v{updateStatus?.currentVersion || '1.10.0'}</span>
+                    <span className="badge">v{updateStatus?.currentVersion || '1.12.0'}</span>
                   </div>
 
                   <div className="settings-switch-row">
@@ -447,6 +491,187 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {updateStatus.message}
                     </div>
                   )}
+                </div>
+              </>
+            )}
+
+            {activeTab === 'appearance' && (
+              <>
+                <div className="settings-card">
+                  <div className="settings-card-head">
+                    <span>主题预设</span>
+                    <span className="badge">
+                      自动跟随宿主{isDarkMode ? '深色' : '浅色'}
+                    </span>
+                  </div>
+
+                  <div className="theme-preset-grid">
+                    {THEME_PRESETS.map((preset) => {
+                      const sw = isDarkMode ? preset.dark : preset.light;
+                      const active = themePreset === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className={`theme-preset-card${active ? ' active' : ''}`}
+                          onClick={() => {
+                            setThemePreset(preset.id);
+                            onThemePresetChange?.(preset.id);
+                          }}
+                        >
+                          <div
+                            className="theme-mini-ui"
+                            style={{
+                              background: sw.bg1,
+                              borderColor: sw.border,
+                            }}
+                          >
+                            <div
+                              className="theme-mini-sidebar"
+                              style={{
+                                background: sw.bg2,
+                                borderRightColor: sw.border,
+                              }}
+                            >
+                              <div
+                                className="theme-mini-line"
+                                style={{
+                                  width: '78%',
+                                  background: sw.accent,
+                                  opacity: 0.9,
+                                }}
+                              />
+                              <div
+                                className="theme-mini-line"
+                                style={{
+                                  width: '62%',
+                                  background: sw.text,
+                                  opacity: 0.22,
+                                }}
+                              />
+                              <div
+                                className="theme-mini-line"
+                                style={{
+                                  width: '70%',
+                                  background: sw.text,
+                                  opacity: 0.16,
+                                }}
+                              />
+                            </div>
+                            <div className="theme-mini-main">
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                <div
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: 600,
+                                    lineHeight: 1.1,
+                                    color: sw.text,
+                                    fontFamily: preset.serifHeading
+                                      ? 'Georgia, "Songti SC", serif'
+                                      : 'inherit',
+                                  }}
+                                >
+                                  Aa 论文标题
+                                </div>
+                                <div
+                                  className="theme-mini-line"
+                                  style={{
+                                    width: '86%',
+                                    background: sw.text,
+                                    opacity: 0.2,
+                                  }}
+                                />
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                <div
+                                  className="theme-mini-pill"
+                                  style={{ background: sw.accent }}
+                                />
+                                <div
+                                  className="theme-mini-pill"
+                                  style={{
+                                    width: 16,
+                                    background: sw.bg2,
+                                    border: `1px solid ${sw.border}`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="theme-preset-meta">
+                            <div className="theme-preset-name">
+                              <span>{preset.name}</span>
+                              {active && (
+                                <Check size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                              )}
+                            </div>
+                            <div className="theme-preset-sub">{preset.subtitle}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="settings-card">
+                  <div className="settings-card-head">
+                    <span>阅读显示</span>
+                  </div>
+
+                  <div className="settings-switch-row">
+                    <span>论文标题默认显示</span>
+                    <div className="segmented">
+                      {(
+                        [
+                          ['original', '原文'],
+                          ['translated', '译文'],
+                          ['bilingual', '双语'],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className={titleDisplayMode === mode ? 'active' : ''}
+                          onClick={() => {
+                            setTitleDisplayMode(mode);
+                            onTitleDisplayModeChange?.(mode);
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="settings-switch-row">
+                    <span>底部精读译文字号</span>
+                    <div className="font-size-stepper">
+                      <button
+                        type="button"
+                        disabled={translationFontSize <= 12}
+                        onClick={() => {
+                          const next = Math.max(12, translationFontSize - 1);
+                          setTranslationFontSize(next);
+                          onTranslationFontSizeChange?.(next);
+                        }}
+                      >
+                        A-
+                      </button>
+                      <span>{translationFontSize}px</span>
+                      <button
+                        type="button"
+                        disabled={translationFontSize >= 22}
+                        onClick={() => {
+                          const next = Math.min(22, translationFontSize + 1);
+                          setTranslationFontSize(next);
+                          onTranslationFontSizeChange?.(next);
+                        }}
+                      >
+                        A+
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </>
             )}

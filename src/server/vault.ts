@@ -307,17 +307,34 @@ export class VaultEngine {
         size_bytes INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
-
-      CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
-        source_type,
-        source_id,
-        title,
-        page_num UNINDEXED,
-        mark_id UNINDEXED,
-        content,
-        tokenize = 'unicode61'
-      );
     `);
+
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
+          source_type,
+          source_id,
+          title,
+          page_num UNINDEXED,
+          mark_id UNINDEXED,
+          content,
+          tokenize = 'unicode61'
+        );
+      `);
+    } catch {
+      // Fallback for Node builds whose bundled SQLite lacks FTS5 (search() falls back to LIKE)
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS fts_chunks (
+          source_type TEXT NOT NULL,
+          source_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          page_num INTEGER NOT NULL DEFAULT 0,
+          mark_id TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_fts_chunks_source ON fts_chunks(source_type, source_id);
+      `);
+    }
 
     // Safe online schema migration for existing v1.0 index DBs
     const cols = new Set(

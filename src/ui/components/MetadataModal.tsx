@@ -25,6 +25,10 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
   const [venue, setVenue] = useState(paper.venue);
   const [doi, setDoi] = useState(paper.doi);
   const [arxivId, setArxivId] = useState(paper.arxivId);
+  const [impactFactorRaw, setImpactFactorRaw] = useState(
+    typeof paper.impactFactor === 'number' ? String(paper.impactFactor) : ''
+  );
+  const [journalMetrics, setJournalMetrics] = useState(paper.journalMetrics || null);
   const [topic, setTopic] = useState(paper.topic);
   const [tagsRaw, setTagsRaw] = useState(paper.tags.join(', '));
   const [state, setState] = useState<ReadingState>(paper.state);
@@ -49,6 +53,11 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
         .map((s) => s.trim())
         .filter(Boolean);
       const parsedYear = yearRaw.trim() ? Number.parseInt(yearRaw.trim(), 10) : null;
+      const parsedIf = impactFactorRaw.trim()
+        ? Number.parseFloat(impactFactorRaw.trim())
+        : null;
+      const nextIf =
+        parsedIf !== null && Number.isFinite(parsedIf) ? parsedIf : null;
 
       const res = await bridge.callTool<{ paper: PaperRecord }>(
         'update_paper_metadata',
@@ -60,6 +69,7 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
           venue: venue.trim(),
           doi: doi.trim(),
           arxiv_id: arxivId.trim(),
+          impact_factor: nextIf,
           topic: topic.trim(),
           tags,
           state,
@@ -93,6 +103,8 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
       setVenue(p.venue);
       setDoi(p.doi);
       setArxivId(p.arxivId);
+      setImpactFactorRaw(typeof p.impactFactor === 'number' ? String(p.impactFactor) : '');
+      setJournalMetrics(p.journalMetrics || null);
       onUpdated(p, `已联网补全「${p.title}」的元数据`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -216,7 +228,7 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
               />
             </div>
 
-            <div className="form-grid-2">
+            <div className="form-grid-3">
               <div>
                 <label className="field-label">年份</label>
                 <input
@@ -234,7 +246,45 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
                   onChange={(e) => setVenue(e.target.value)}
                 />
               </div>
+              <div>
+                <label className="field-label">影响因子 (IF)</label>
+                <input
+                  className="input"
+                  value={impactFactorRaw}
+                  onChange={(e) => setImpactFactorRaw(e.target.value)}
+                  placeholder="如 13.3"
+                />
+              </div>
             </div>
+
+            {journalMetrics &&
+              (journalMetrics.casZone ||
+                journalMetrics.jcrZone ||
+                journalMetrics.ccf ||
+                journalMetrics.coreBadges?.length ||
+                journalMetrics.warning) && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-3)' }}>EasyScholar 指标：</span>
+                  {journalMetrics.casZone && (
+                    <span className="badge metric-badge-rank">{journalMetrics.casZone}</span>
+                  )}
+                  {journalMetrics.casTop && <span className="badge metric-badge-top">Top</span>}
+                  {journalMetrics.jcrZone && (
+                    <span className="badge metric-badge-rank">{journalMetrics.jcrZone}</span>
+                  )}
+                  {journalMetrics.ccf && (
+                    <span className="badge metric-badge-rank">{journalMetrics.ccf}</span>
+                  )}
+                  {journalMetrics.coreBadges?.map((b) => (
+                    <span key={b} className="badge">
+                      {b}
+                    </span>
+                  ))}
+                  {journalMetrics.warning && (
+                    <span className="badge metric-badge-warn">预警: {journalMetrics.warning}</span>
+                  )}
+                </div>
+              )}
 
             <div className="form-grid-2">
               <div>

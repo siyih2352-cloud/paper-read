@@ -14,6 +14,7 @@ import {
   TranslationCache,
   buildTranslationCacheKey,
 } from '../server/translation-cache.js';
+import { parseEasyScholarResponse } from '../server/easyscholar.js';
 import {
   buildAndSaveLayoutFromPaddleJsonl,
   extractTextReferences,
@@ -299,15 +300,61 @@ test('VaultEngine: Agentero compatibility, dedup auto-attach, merge, trash/resto
     );
     assert.equal(engine.findDuplicates().length, 0);
 
-    // Trash & Restore & Purge lifecycle
+    // Trash & Restore & Purge lifecycle (now stored under .paperread/.trash/, backward-compatible with .agentero/.trash/)
     const trashed = engine.trashPaper('papers/legacy/1706.03762', 'test cleanup');
     assert.equal(engine.getPaper('papers/legacy/1706.03762'), null);
+    assert.ok(
+      fs.existsSync(path.join(vaultPath, '.paperread', '.trash', trashed.trashId, 'trash.meta.json'))
+    );
     assert.ok(engine.listTrash().some((t) => t.trashId === trashed.trashId));
 
     const restored = await engine.restoreTrashItem(trashed.trashId);
     assert.equal(restored.restoredId, 'papers/legacy/1706.03762');
     assert.ok(engine.getPaper('papers/legacy/1706.03762'));
     assert.equal(engine.listMarks('papers/legacy/1706.03762').length, 1);
+
+    // Folder CRUD: create empty nested folder, rename folder, move paper, delete empty folder
+    const createdFolder = engine.createFolder('clinical/asthma');
+    assert.ok(createdFolder.topics.includes('clinical/asthma'));
+    const renamedFolder = await engine.renameFolder('clinical/asthma', 'clinical/airway');
+    assert.ok(renamedFolder.topics.includes('clinical/airway'));
+    assert.ok(!renamedFolder.topics.includes('clinical/asthma'));
+    const deletedFolder = engine.deleteFolder('clinical/airway');
+    assert.ok(!deletedFolder.topics.includes('clinical/airway'));
+
+    // EasyScholar parser & rich metadata persistence in NOTES.md + SQLite
+    const parsedMetrics = parseEasyScholarResponse({
+      code: 200,
+      msg: 'SUCCESS',
+      data: {
+        officialRank: {
+          all: {
+            sciif: '13.3',
+            sciif5: '14.1',
+            sci: 'Q1',
+            sciUp: '医学1区',
+            sciUpTop: '是',
+            ccf: 'A',
+            pku: '北大核心',
+          },
+        },
+      },
+    });
+    assert.ok(parsedMetrics);
+    assert.equal(parsedMetrics.impactFactor, 13.3);
+    assert.equal(parsedMetrics.casZone, '中科院1区');
+    assert.equal(parsedMetrics.casTop, true);
+    assert.equal(parsedMetrics.jcrZone, 'Q1');
+    assert.equal(parsedMetrics.ccf, 'CCF-A');
+
+    const enrichedPaper = await engine.updatePaperMetadata({
+      paperId: 'papers/legacy/1706.03762',
+      impactFactor: parsedMetrics.impactFactor,
+      journalMetrics: parsedMetrics,
+    });
+    assert.equal(enrichedPaper.impactFactor, 13.3);
+    assert.equal(enrichedPaper.journalMetrics?.casZone, '中科院1区');
+    assert.equal(enrichedPaper.journalMetrics?.casTop, true);
 
     // Purge remaining merged duplicate in trash
     const purged = engine.purgeTrash();

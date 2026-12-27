@@ -7,6 +7,7 @@ import type {
   DuplicateResolutionMode,
   HighlightColor,
   ImportResult,
+  JournalMetrics,
   MarkKind,
   MarkRect,
   NoteDocument,
@@ -48,6 +49,8 @@ interface PaperRow {
   arxiv_id: string;
   doi: string;
   abstract: string;
+  impact_factor: number | null;
+  journal_metrics_json: string;
   topic: string;
   pdf_filename: string;
   pdf_size_bytes: number;
@@ -241,7 +244,7 @@ export class VaultEngine {
           'This directory follows the Agentero-compatible Vault layout:',
           '- `papers/<topic>/<paper-id>/`: PDF, `NOTES.md`, optional `PAPER.md`, and `marks/*.json`.',
           '- `notes/`: Cross-paper concept notes with `[[wikilink]]` references.',
-          '- `.agentero/.trash/`: Soft-deleted papers and notes.',
+          '- `.paperread/.trash/`: Soft-deleted papers and notes.',
           '',
           'Use the PaperRead MCP tools (`search_vault`, `read_paper_pages`, `open_paper_reader`, `read_note`, `update_note`) to collaborate on papers and notes.',
           '',
@@ -269,6 +272,8 @@ export class VaultEngine {
         arxiv_id TEXT NOT NULL DEFAULT '',
         doi TEXT NOT NULL DEFAULT '',
         abstract TEXT NOT NULL DEFAULT '',
+        impact_factor REAL,
+        journal_metrics_json TEXT NOT NULL DEFAULT '',
         topic TEXT NOT NULL DEFAULT '',
         pdf_filename TEXT NOT NULL DEFAULT '',
         pdf_size_bytes INTEGER NOT NULL DEFAULT 0,
@@ -326,6 +331,14 @@ export class VaultEngine {
     if (!cols.has('pdf_sha256')) {
       this.db.exec("ALTER TABLE papers ADD COLUMN pdf_sha256 TEXT NOT NULL DEFAULT '';");
     }
+    if (!cols.has('impact_factor')) {
+      this.db.exec('ALTER TABLE papers ADD COLUMN impact_factor REAL;');
+    }
+    if (!cols.has('journal_metrics_json')) {
+      this.db.exec(
+        "ALTER TABLE papers ADD COLUMN journal_metrics_json TEXT NOT NULL DEFAULT '';"
+      );
+    }
   }
 
   private safeResolve(vaultRelPath: string): string {
@@ -339,9 +352,16 @@ export class VaultEngine {
   }
 
   private getTrashRoot(): string {
-    const dir = path.join(this.vaultPath, '.agentero', '.trash');
+    const dir = path.join(this.vaultPath, '.paperread', '.trash');
     fs.mkdirSync(dir, { recursive: true });
     return dir;
+  }
+
+  private getAllTrashRoots(): string[] {
+    return [
+      path.join(this.vaultPath, '.paperread', '.trash'),
+      path.join(this.vaultPath, '.agentero', '.trash'),
+    ];
   }
 
   private readAgenteroCatalog(): Map<string, AgenteroCatalogEntry> {
@@ -656,6 +676,11 @@ export class VaultEngine {
     let arxivId = existing?.arxiv_id || '';
     let doi = existing?.doi || '';
     let abstract = existing?.abstract || '';
+    let impactFactor: number | null =
+      typeof existing?.impact_factor === 'number' ? existing.impact_factor : null;
+    let journalMetrics: JournalMetrics | null = existing?.journal_metrics_json
+      ? safeJsonParse<JournalMetrics | null>(existing.journal_metrics_json, null)
+      : null;
     let state: ReadingState = (existing?.state as ReadingState) || 'unread';
     let tags = existing ? safeJsonParse<string[]>(existing.tags_json, []) : [];
     let pageCount = existing?.page_count || 0;
@@ -755,6 +780,14 @@ export class VaultEngine {
         if (fm.venue !== undefined) venue = fm.venue;
         if (fm.arxivId !== undefined) arxivId = fm.arxivId;
         if (fm.doi !== undefined) doi = fm.doi;
+        if (fm.journalMetrics !== undefined) {
+          journalMetrics = fm.journalMetrics;
+        }
+        if (fm.impactFactor !== undefined) {
+          impactFactor = fm.impactFactor;
+        } else if (fm.journalMetrics?.impactFactor !== undefined) {
+          impactFactor = fm.journalMetrics.impactFactor ?? null;
+        }
         if (fm.state) state = fm.state;
         if (fm.tags) tags = fm.tags;
         if (md.trim()) {
@@ -811,10 +844,11 @@ export class VaultEngine {
       .prepare(
         `INSERT INTO papers (
           paper_id, title, authors_json, year, venue, arxiv_id, doi, abstract,
+          impact_factor, journal_metrics_json,
           topic, pdf_filename, pdf_size_bytes, pdf_sha256, has_pdf, has_notes,
           has_paper_md, page_count, state, tags_json, marks_count, pdf_mtime_ms,
           notes_mtime_ms, paper_md_mtime_ms, marks_mtime_ms, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(paper_id) DO UPDATE SET
           title = excluded.title,
           authors_json = excluded.authors_json,
@@ -823,6 +857,8 @@ export class VaultEngine {
           arxiv_id = excluded.arxiv_id,
           doi = excluded.doi,
           abstract = excluded.abstract,
+          impact_factor = excluded.impact_factor,
+          journal_metrics_json = excluded.journal_metrics_json,
           topic = excluded.topic,
           pdf_filename = excluded.pdf_filename,
           pdf_size_bytes = excluded.pdf_size_bytes,
@@ -849,6 +885,8 @@ export class VaultEngine {
         arxivId,
         doi,
         abstract,
+        impactFactor,
+        journalMetrics ? JSON.stringify(journalMetrics) : '',
         topic,
         pdfFilename,
         pdfSizeBytes,
@@ -923,6 +961,10 @@ export class VaultEngine {
       arxivId: row.arxiv_id,
       doi: row.doi,
       abstract: row.abstract,
+      impactFactor: typeof row.impact_factor === 'number' ? row.impact_factor : null,
+      journalMetrics: row.journal_metrics_json
+        ? safeJsonParse<JournalMetrics | null>(row.journal_metrics_json, null)
+        : null,
       topic: row.topic,
       pdfFilename: row.pdf_filename,
       pdfAbsPath: row.pdf_filename ? path.join(absDir, row.pdf_filename) : '',
@@ -991,11 +1033,140 @@ export class VaultEngine {
     return row ? this.rowToPaperRecord(row) : null;
   }
 
+  private isPaperDirectory(absDir: string): boolean {
+    try {
+      const entries = fs.readdirSync(absDir, { withFileTypes: true });
+      return entries.some(
+        (e) =>
+          (e.isFile() &&
+            (e.name.toLowerCase().endsWith('.pdf') ||
+              e.name === 'NOTES.md' ||
+              e.name === 'PAPER.md' ||
+              e.name === 'metadata.json')) ||
+          (e.isDirectory() && e.name === 'marks')
+      );
+    } catch {
+      return false;
+    }
+  }
+
   listTopics(): string[] {
+    const set = new Set<string>();
     const rows = this.db
       .prepare("SELECT DISTINCT topic FROM papers WHERE topic != '' ORDER BY topic ASC")
       .all() as Array<{ topic: string }>;
-    return rows.map((r) => r.topic);
+    for (const r of rows) {
+      if (r.topic) set.add(r.topic);
+    }
+
+    // Also include real category folders (including empty folders) under papers/
+    const papersRoot = path.join(this.vaultPath, 'papers');
+    if (fs.existsSync(papersRoot)) {
+      const walk = (absDir: string) => {
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(absDir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const e of entries) {
+          if (!e.isDirectory()) continue;
+          if (
+            e.name.startsWith('.') ||
+            e.name === 'assets' ||
+            e.name === 'attachments' ||
+            e.name === 'source'
+          ) {
+            continue;
+          }
+          const full = path.join(absDir, e.name);
+          if (this.isPaperDirectory(full)) continue;
+          const rel = toPosix(path.relative(papersRoot, full));
+          if (rel) set.add(rel);
+          walk(full);
+        }
+      };
+      walk(papersRoot);
+    }
+
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }
+
+  createFolder(folderPath: string): { topic: string; topics: string[] } {
+    const topic = sanitizeTopicPath(folderPath);
+    if (!topic) {
+      throw new Error('请输入有效的文件夹名称。');
+    }
+    const abs = this.safeResolve(`papers/${topic}`);
+    if (fs.existsSync(abs) && this.isPaperDirectory(abs)) {
+      throw new Error(`路径 papers/${topic} 是一篇论文目录，不能作为分类文件夹。`);
+    }
+    fs.mkdirSync(abs, { recursive: true });
+    return { topic, topics: this.listTopics() };
+  }
+
+  async renameFolder(
+    oldFolderPath: string,
+    newFolderPath: string
+  ): Promise<{ oldTopic: string; newTopic: string; movedPapers: number; topics: string[] }> {
+    const oldTopic = sanitizeTopicPath(oldFolderPath);
+    const newTopic = sanitizeTopicPath(newFolderPath);
+    if (!oldTopic || !newTopic) {
+      throw new Error('文件夹名称不能为空。');
+    }
+    if (oldTopic === newTopic) {
+      return { oldTopic, newTopic, movedPapers: 0, topics: this.listTopics() };
+    }
+    if (newTopic.startsWith(`${oldTopic}/`)) {
+      throw new Error('不能将文件夹移动到自身的子目录中。');
+    }
+    const srcAbs = this.safeResolve(`papers/${oldTopic}`);
+    const dstAbs = this.safeResolve(`papers/${newTopic}`);
+    if (!fs.existsSync(srcAbs) || this.isPaperDirectory(srcAbs)) {
+      throw new Error(`文件夹不存在：${oldTopic}`);
+    }
+    if (fs.existsSync(dstAbs)) {
+      throw new Error(`目标文件夹已存在：${newTopic}`);
+    }
+
+    const affectedPapers = this.listPapers().filter(
+      (p) => p.topic === oldTopic || p.topic.startsWith(`${oldTopic}/`)
+    );
+    fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+    fs.renameSync(srcAbs, dstAbs);
+
+    for (const p of affectedPapers) {
+      this.removePaperFromIndex(p.paperId);
+    }
+    await this.rescan();
+    return {
+      oldTopic,
+      newTopic,
+      movedPapers: affectedPapers.length,
+      topics: this.listTopics(),
+    };
+  }
+
+  deleteFolder(folderPath: string): { deletedTopic: string; topics: string[] } {
+    const topic = sanitizeTopicPath(folderPath);
+    if (!topic) throw new Error('文件夹路径无效。');
+    const abs = this.safeResolve(`papers/${topic}`);
+    if (!fs.existsSync(abs)) {
+      return { deletedTopic: topic, topics: this.listTopics() };
+    }
+    if (this.isPaperDirectory(abs)) {
+      throw new Error(`papers/${topic} 是论文目录，请使用删除论文功能。`);
+    }
+    const children = fs
+      .readdirSync(abs)
+      .filter((name) => name !== '.DS_Store');
+    if (children.length > 0) {
+      throw new Error(
+        `文件夹「${topic}」非空（包含 ${children.length} 个条目），请先移出其中论文或子文件夹后再删除。`
+      );
+    }
+    fs.rmSync(abs, { recursive: true, force: true });
+    return { deletedTopic: topic, topics: this.listTopics() };
   }
 
   listAllTags(): string[] {
@@ -1192,7 +1363,7 @@ export class VaultEngine {
     };
   }
 
-  // ---- Trash / Soft-Delete (.agentero/.trash/) ----
+  // ---- Trash / Soft-Delete (.paperread/.trash/, backward-compatible with .agentero/.trash/) ----
 
   trashPaper(paperId: string, reason?: string): TrashItem {
     const paper = this.getPaper(paperId);
@@ -1264,15 +1435,21 @@ export class VaultEngine {
   }
 
   listTrash(): TrashItem[] {
-    const trashRoot = path.join(this.vaultPath, '.agentero', '.trash');
-    if (!fs.existsSync(trashRoot)) return [];
     const items: TrashItem[] = [];
-    for (const dirName of fs.readdirSync(trashRoot)) {
-      const metaPath = path.join(trashRoot, dirName, 'trash.meta.json');
-      if (!fs.existsSync(metaPath)) continue;
-      const meta = safeJsonParse<TrashItem | null>(fs.readFileSync(metaPath, 'utf8'), null);
-      if (meta && meta.trashId && meta.originalId) {
-        items.push(meta);
+    const seen = new Set<string>();
+    for (const trashRoot of this.getAllTrashRoots()) {
+      if (!fs.existsSync(trashRoot)) continue;
+      for (const dirName of fs.readdirSync(trashRoot)) {
+        const metaPath = path.join(trashRoot, dirName, 'trash.meta.json');
+        if (!fs.existsSync(metaPath)) continue;
+        const meta = safeJsonParse<TrashItem | null>(
+          fs.readFileSync(metaPath, 'utf8'),
+          null
+        );
+        if (meta && meta.trashId && meta.originalId && !seen.has(meta.trashId)) {
+          seen.add(meta.trashId);
+          items.push(meta);
+        }
       }
     }
     return items.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
@@ -1282,11 +1459,18 @@ export class VaultEngine {
     trashId: string
   ): Promise<{ kind: 'paper' | 'note'; restoredId: string; title: string }> {
     const safeId = trashId.replace(/[^a-zA-Z0-9_-]/g, '');
-    const entryDir = path.join(this.getTrashRoot(), safeId);
-    const metaPath = path.join(entryDir, 'trash.meta.json');
-    if (!fs.existsSync(metaPath)) {
+    let entryDir = '';
+    for (const root of this.getAllTrashRoots()) {
+      const candidate = path.join(root, safeId);
+      if (fs.existsSync(path.join(candidate, 'trash.meta.json'))) {
+        entryDir = candidate;
+        break;
+      }
+    }
+    if (!entryDir) {
       throw new Error(`Trash item not found: ${trashId}`);
     }
+    const metaPath = path.join(entryDir, 'trash.meta.json');
     const meta = safeJsonParse<TrashItem | null>(fs.readFileSync(metaPath, 'utf8'), null);
     if (!meta) throw new Error(`Corrupted trash metadata: ${trashId}`);
 
@@ -1320,22 +1504,24 @@ export class VaultEngine {
   }
 
   purgeTrash(trashId?: string): { purgedCount: number } {
-    const trashRoot = path.join(this.vaultPath, '.agentero', '.trash');
-    if (!fs.existsSync(trashRoot)) return { purgedCount: 0 };
-
-    if (trashId) {
-      const safeId = trashId.replace(/[^a-zA-Z0-9_-]/g, '');
-      const entryDir = path.join(trashRoot, safeId);
-      if (!fs.existsSync(entryDir)) return { purgedCount: 0 };
-      fs.rmSync(entryDir, { recursive: true, force: true });
-      return { purgedCount: 1 };
-    }
-
-    const entries = fs.readdirSync(trashRoot);
     let count = 0;
-    for (const name of entries) {
-      fs.rmSync(path.join(trashRoot, name), { recursive: true, force: true });
-      count++;
+    for (const trashRoot of this.getAllTrashRoots()) {
+      if (!fs.existsSync(trashRoot)) continue;
+
+      if (trashId) {
+        const safeId = trashId.replace(/[^a-zA-Z0-9_-]/g, '');
+        const entryDir = path.join(trashRoot, safeId);
+        if (fs.existsSync(entryDir)) {
+          fs.rmSync(entryDir, { recursive: true, force: true });
+          count++;
+        }
+        continue;
+      }
+
+      for (const name of fs.readdirSync(trashRoot)) {
+        fs.rmSync(path.join(trashRoot, name), { recursive: true, force: true });
+        count++;
+      }
     }
     return { purgedCount: count };
   }
@@ -2265,6 +2451,8 @@ export class VaultEngine {
     venue?: string;
     arxivId?: string;
     doi?: string;
+    impactFactor?: number | null;
+    journalMetrics?: JournalMetrics | null;
     tags?: string[];
     state?: ReadingState;
     topic?: string;
@@ -2304,6 +2492,16 @@ export class VaultEngine {
       venue: params.venue ?? existing.venue,
       arxivId: params.arxivId !== undefined ? normalizeArxivId(params.arxivId) : existing.arxivId,
       doi: params.doi !== undefined ? normalizeDoi(params.doi) : existing.doi,
+      impactFactor:
+        params.impactFactor !== undefined
+          ? params.impactFactor
+          : params.journalMetrics?.impactFactor !== undefined
+            ? params.journalMetrics.impactFactor
+            : existing.impactFactor ?? null,
+      journalMetrics:
+        params.journalMetrics !== undefined
+          ? params.journalMetrics
+          : existing.journalMetrics ?? null,
       tags: params.tags ?? existing.tags,
       state: params.state ?? existing.state,
     });

@@ -41,6 +41,9 @@ export function getDefaultSettings(): PluginSettings {
       model: 'PaddleOCR-VL-1.5',
       useChartRecognition: false,
     },
+    easyscholar: {
+      secretKey: process.env.EASYSCHOLAR_SECRET_KEY || '',
+    },
     translationFontSize: 14,
   };
 }
@@ -93,6 +96,12 @@ export class ConfigStore {
                 ? raw.parser.accessToken
                 : defaults.parser.accessToken,
           },
+          easyscholar: {
+            secretKey:
+              typeof raw.easyscholar?.secretKey === 'string'
+                ? raw.easyscholar.secretKey
+                : defaults.easyscholar.secretKey,
+          },
         };
       }
     } catch {
@@ -115,6 +124,7 @@ export class ConfigStore {
     const s = this.settings;
     const key = s.translation.openai.apiKey || '';
     const token = s.parser.accessToken || '';
+    const esKey = s.easyscholar?.secretKey || '';
     return {
       vaultPath: s.vaultPath,
       defaultTopic: s.defaultTopic,
@@ -145,6 +155,10 @@ export class ConfigStore {
         model: s.parser.model,
         useChartRecognition: Boolean(s.parser.useChartRecognition),
       },
+      easyscholar: {
+        secretKeyMasked: maskSecret(esKey),
+        hasSecretKey: esKey.length > 0,
+      },
     };
   }
 
@@ -172,6 +186,9 @@ export class ConfigStore {
       accessToken?: string; // undefined preserves existing; "" clears
       model?: string;
       useChartRecognition?: boolean;
+    };
+    easyscholar?: {
+      secretKey?: string; // undefined preserves existing; "" clears
     };
   }): PluginSettings {
     const cur = this.settings;
@@ -239,6 +256,12 @@ export class ConfigStore {
           patch.parser?.useChartRecognition !== undefined
             ? Boolean(patch.parser.useChartRecognition)
             : cur.parser.useChartRecognition,
+      },
+      easyscholar: {
+        secretKey:
+          patch.easyscholar?.secretKey !== undefined
+            ? patch.easyscholar.secretKey.trim()
+            : cur.easyscholar?.secretKey || '',
       },
     };
     this.settings = next;

@@ -2,13 +2,35 @@
 
 **本地优先的学术论文精读器与 AI 科研知识库（Antigravity MCP App 插件 · 兼容 Agentero Vault）**
 
-> *Local-first academic paper reader and AI research knowledge base built as a native Antigravity MCP App plugin, compatible with Agentero Vault directory conventions.*
+> *Local-first academic paper reader and AI research knowledge base built as a native Antigravity MCP App plugin, with Agentero / Obsidian Vault compatibility.*
+
+<p align="center">
+  <img src="./docs/screenshots/gallery.png" alt="PaperRead PDF 阅读与表图瀑布流展览格" width="100%" />
+</p>
+
+---
+
+## 界面一览 / Screenshots
+
+### 逐句精读 & B 站免费 Index-Translate 底部翻译栏
+悬停柔和灰底预览、单击/划词自动翻译、2B/35B 实时切换、可拖拽高度与字号持久化、4 色防重复荧光笔与两级有界 LRU 翻译缓存：
+
+<p align="center">
+  <img src="./docs/screenshots/reading-dock.png" alt="PaperRead 逐句精读与底部翻译栏" width="100%" />
+</p>
+
+### PDF + `NOTES.md` 双栏实时笔记
+左侧精读论文并随时按页码摘录，右侧 Markdown 编辑器支持编辑/预览/双栏实时同步与 `[[wikilink]]` 知识图谱关联：
+
+<p align="center">
+  <img src="./docs/screenshots/notes-split.png" alt="PaperRead 双栏 PDF 与 NOTES.md 实时预览" width="100%" />
+</p>
 
 ---
 
 ## 核心特性 / Highlights
 
-- **原生嵌入 Antigravity 侧边栏与全局文库**：既可以在对话侧边栏（`aux_pane`）边看 PDF 边与 AI 深度探讨，也可以从左侧栏（`global`）打开全屏论文库统一检索、整理与导入。
+- **原生嵌入 Antigravity 侧边栏与全局文库**：既可以在对话侧边栏（`aux_pane`）边看 PDF 边与 AI 深度探讨，也可以从左侧栏（`global`）打开全屏论文库统一分类、检索与管理。
 - **丝滑 PDF 精读体验**：
   - 触摸板 60fps 两阶段 GPU 双指捏合缩放 + 画布虚拟化渲染。
   - **悬停预览 + 单击直译**：跟随「按句 / 按段」模式，鼠标滑过正文即以柔和灰底平滑预览当前句或整段，单击或拖拽划词统一进入底部固定「逐句精读栏」并自动翻译，正文彻底零弹窗。
@@ -19,28 +41,29 @@
 - **百度 AI Studio PaddleOCR 版面解析与图表展览格**：
   - 一键提交异步版面解析，自动归并多面板 Figure（如 A–P 子图）与跨页题注，识别跨栏/跨页逻辑段落续接，并将结果永久缓存为 `source/layout.json` 与 `PAPER.md`。
   - **瀑布流图表展览格**：`表图` 面板采用 1/2/3 列自适应 Masonry 布局，前端直接从 PDF 渲染高清裁切缩略图并支持点击放大（Lightbox）；文内提到的 `Figure / Table` 跳转按钮收口至底部精读栏，正文零遮挡，跳图后支持一键返回原页。
-- **Agentero Vault 兼容 & 本地知识库**：
-  - 默认工作区位于 `~/PaperRead`，采用纯文本 Markdown + JSON 目录规范，可直接与 Agentero / Obsidian 互通。
-  - 支持 arXiv ID / DOI / URL / 本地 PDF 导入（自动识别 DOI/arXiv 并经 Crossref & OpenAlex 补全元数据）、重复检测与一键合并、安全回收站恢复、SQLite FTS5 中英文全文检索、高亮批注、`[[wikilink]]` 双向笔记及一键挂载对话上下文。
+- **文献分类管理 & EasyScholar 期刊指标**：
+  - **真实文件夹分类**：支持在文库侧边栏新建文件夹（含多级子文件夹）、重命名、删除空文件夹，以及每篇论文一键移动到指定文件夹，直接映射 `papers/<folder>/` 真实目录。
+  - **EasyScholar 期刊元数据**：在设置中填入 EasyScholar SecretKey 后，导入论文或联网重拉元数据时自动补全 **影响因子（IF）、中科院升级版分区、Top、JCR 分区、CCF 等级、核心目录与预警状态**（按期刊名本地缓存 30 天省额度），论文卡片直接展示徽章并支持按影响因子 / 发表年份排序。
+  - 支持 arXiv ID / DOI / URL / 本地 PDF 导入（经 Crossref & OpenAlex 自动补全元数据）、重复检测与一键合并、安全回收站（`.paperread/.trash/`）恢复、SQLite FTS5 中英文全文检索与 `[[wikilink]]` 双向笔记。
 
 ---
 
 ## 目录与数据规范 / Vault Layout
 
-默认论文库路径为 `~/PaperRead`（可在插件设置中切换）：
+默认论文库路径为 `~/PaperRead`（可在插件设置中切换，纯文本 Markdown + JSON 规范，无需依赖任何第三方工具，也兼容现有 Agentero / Obsidian 目录）：
 
 ```text
 ~/PaperRead/
 ├── papers/
-│   └── <topic>/<paper-id>/
+│   └── <folder>/<paper-id>/
 │       ├── *.pdf                  # 原始论文 PDF
-│       ├── NOTES.md               # YAML 元数据 + 个人精读笔记（支持 [[wikilink]] 与页码回跳）
+│       ├── NOTES.md               # YAML 元数据（含 IF/分区）+ 个人精读笔记
 │       ├── PAPER.md               # 版面解析生成的全文 Markdown（可选）
 │       ├── source/layout.json     # 规范化版面结构、图表与段落续接缓存
 │       ├── assets/regions/        # 提取的图表资源
 │       └── marks/*.json           # 高亮、译文与批注坐标
 ├── notes/                         # 跨论文概念/综述笔记
-└── .agentero/.trash/              # 软删除回收站（可一键恢复或彻底清空）
+└── .paperread/.trash/             # 软删除回收站（可一键恢复或彻底清空）
 ```
 
 ---
@@ -69,12 +92,13 @@ npm run deploy
 
 ---
 
-## 翻译与版面解析配置 / Configuration
+## 翻译、版面解析与期刊指标配置 / Configuration
 
 点击插件右上角 **设置（齿轮图标）** 即可配置，所有密钥仅保存在本地插件数据目录（`0600` 权限）：
 
-- **翻译引擎**：默认开箱即用 **Bilibili `Index-Translate`**（免费、免 Key，默认 `Index-Translate-35B-A3B`，阅读栏内可随时切换 `2B` / `35B`）；也可切换为自定义 OpenAI 兼容 API 或本地 Ollama。
-- **版面解析（可选）**：填入百度 AI Studio 飞桨星河社区的 Access Token（[aistudio.baidu.com](https://aistudio.baidu.com/overview)），即可对论文启用 `PaddleOCR-VL-1.5` 异步解析、多面板图表汇总与跨页续接识别。
+- **划词翻译**：默认开箱即用 **Bilibili `Index-Translate`**（免费、免 Key，默认 `Index-Translate-35B-A3B`，阅读栏内可随时切换 `2B` / `35B`）；也可切换为自定义 OpenAI 兼容 API 或本地 Ollama，并可查看/清空本地两级翻译缓存。
+- **百度版面解析（可选）**：填入百度 AI Studio 飞桨星河社区的 Access Token（[aistudio.baidu.com](https://aistudio.baidu.com/overview)），即可启用 `PaddleOCR-VL-1.5` 异步解析、多面板图表汇总与跨页续接识别。
+- **期刊指标（可选）**：填入 [EasyScholar 开放接口](https://www.easyscholar.cc/console/user/open) 的 SecretKey，即可自动补全影响因子、中科院分区、JCR、CCF 等期刊指标。
 
 ---
 

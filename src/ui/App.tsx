@@ -604,6 +604,10 @@ export const App: React.FC = () => {
             onTrashNote={handleTrashNote}
             onRescan={handleRescan}
             onCreateVaultNote={handleCreateVaultNote}
+            onFoldersChanged={async (msg) => {
+              await refreshBootstrap(true);
+              showToast(msg);
+            }}
           />
         ) : view === 'vault_note' && activeNotePath ? (
           <div className="side-pane full-width">

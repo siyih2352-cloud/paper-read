@@ -4,7 +4,7 @@ import {
   detectIdFromFilename,
   extractPdfFromBuffer,
 } from './pdf-extract.js';
-import type { ReadingState } from '../shared/types.js';
+import type { JournalMetrics, ReadingState } from '../shared/types.js';
 
 export interface ImportedPaperMeta {
   slug: string;
@@ -398,6 +398,8 @@ export function buildNotesTemplate(meta: {
   arxivId: string;
   doi: string;
   abstract: string;
+  impactFactor?: number | null;
+  journalMetrics?: JournalMetrics | null;
   tags: string[];
   state: ReadingState;
 }): string {
@@ -411,6 +413,19 @@ export function buildNotesTemplate(meta: {
   if (meta.venue) lines.push(`venue: ${yamlQuote(meta.venue)}`);
   if (meta.arxivId) lines.push(`arxiv: ${yamlQuote(meta.arxivId)}`);
   if (meta.doi) lines.push(`doi: ${yamlQuote(meta.doi)}`);
+  const jm = meta.journalMetrics;
+  const ifVal = meta.impactFactor ?? jm?.impactFactor ?? null;
+  if (typeof ifVal === 'number' && Number.isFinite(ifVal)) {
+    lines.push(`impact_factor: ${ifVal}`);
+  }
+  if (jm?.casZone) lines.push(`cas_zone: ${yamlQuote(jm.casZone)}`);
+  if (jm?.casTop) lines.push(`cas_top: true`);
+  if (jm?.jcrZone) lines.push(`jcr_zone: ${yamlQuote(jm.jcrZone)}`);
+  if (jm?.ccf) lines.push(`ccf: ${yamlQuote(jm.ccf)}`);
+  if (jm?.coreBadges?.length) {
+    lines.push(`core_badges: [${jm.coreBadges.map(yamlQuote).join(', ')}]`);
+  }
+  if (jm?.warning) lines.push(`journal_warning: ${yamlQuote(jm.warning)}`);
   lines.push(`state: ${meta.state}`);
   lines.push(`tags: [${meta.tags.map(yamlQuote).join(', ')}]`);
   lines.push('---', '');
@@ -448,6 +463,8 @@ export interface ParsedFrontmatter {
   venue?: string;
   arxivId?: string;
   doi?: string;
+  impactFactor?: number | null;
+  journalMetrics?: JournalMetrics | null;
   tags?: string[];
   state?: ReadingState;
 }
@@ -518,6 +535,47 @@ export function parseNotesFrontmatter(markdown: string): ParsedFrontmatter {
       result.arxivId = normalizeArxivId(parseYamlStringValue(val));
     } else if (key === 'doi' && val) {
       result.doi = normalizeDoi(parseYamlStringValue(val));
+    } else if (key === 'impact_factor' && val) {
+      const n = Number.parseFloat(parseYamlStringValue(val));
+      if (Number.isFinite(n)) {
+        result.impactFactor = n;
+        result.journalMetrics = { ...(result.journalMetrics || {}), impactFactor: n };
+      }
+    } else if (key === 'impact_factor_5' && val) {
+      const n = Number.parseFloat(parseYamlStringValue(val));
+      if (Number.isFinite(n)) {
+        result.journalMetrics = { ...(result.journalMetrics || {}), impactFactor5: n };
+      }
+    } else if (key === 'cas_zone' && val) {
+      result.journalMetrics = {
+        ...(result.journalMetrics || {}),
+        casZone: parseYamlStringValue(val),
+      };
+    } else if (key === 'cas_top' && val) {
+      const b = /^true$/i.test(parseYamlStringValue(val));
+      if (b) {
+        result.journalMetrics = { ...(result.journalMetrics || {}), casTop: true };
+      }
+    } else if (key === 'jcr_zone' && val) {
+      result.journalMetrics = {
+        ...(result.journalMetrics || {}),
+        jcrZone: parseYamlStringValue(val),
+      };
+    } else if (key === 'ccf' && val) {
+      result.journalMetrics = {
+        ...(result.journalMetrics || {}),
+        ccf: parseYamlStringValue(val),
+      };
+    } else if (key === 'core_badges' && val) {
+      const badges = parseYamlList(val);
+      if (badges.length) {
+        result.journalMetrics = { ...(result.journalMetrics || {}), coreBadges: badges };
+      }
+    } else if (key === 'journal_warning' && val) {
+      result.journalMetrics = {
+        ...(result.journalMetrics || {}),
+        warning: parseYamlStringValue(val),
+      };
     } else if (key === 'tags' && val) {
       result.tags = parseYamlList(val);
     } else if (key === 'state' && val) {
@@ -539,11 +597,22 @@ export function upsertNotesFrontmatter(
     venue: string;
     arxivId: string;
     doi: string;
+    impactFactor: number | null;
+    journalMetrics: JournalMetrics | null;
     tags: string[];
     state: ReadingState;
   }>
 ): string {
   const existing = parseNotesFrontmatter(markdown);
+  const mergedMetrics: JournalMetrics | null =
+    patch.journalMetrics !== undefined
+      ? patch.journalMetrics
+      : existing.journalMetrics ?? null;
+  const mergedIf =
+    patch.impactFactor !== undefined
+      ? patch.impactFactor
+      : mergedMetrics?.impactFactor ?? existing.impactFactor ?? null;
+
   const merged = {
     title: patch.title ?? existing.title ?? '',
     authors: patch.authors ?? existing.authors ?? [],
@@ -551,6 +620,8 @@ export function upsertNotesFrontmatter(
     venue: patch.venue ?? existing.venue ?? '',
     arxivId: patch.arxivId ?? existing.arxivId ?? '',
     doi: patch.doi ?? existing.doi ?? '',
+    impactFactor: mergedIf,
+    journalMetrics: mergedMetrics,
     state: patch.state ?? existing.state ?? 'unread',
     tags: patch.tags ?? existing.tags ?? [],
   };
@@ -563,6 +634,35 @@ export function upsertNotesFrontmatter(
   if (merged.venue) fmLines.push(`venue: ${yamlQuote(merged.venue)}`);
   if (merged.arxivId) fmLines.push(`arxiv: ${yamlQuote(merged.arxivId)}`);
   if (merged.doi) fmLines.push(`doi: ${yamlQuote(merged.doi)}`);
+  if (typeof merged.impactFactor === 'number' && Number.isFinite(merged.impactFactor)) {
+    fmLines.push(`impact_factor: ${merged.impactFactor}`);
+  }
+  if (
+    typeof merged.journalMetrics?.impactFactor5 === 'number' &&
+    Number.isFinite(merged.journalMetrics.impactFactor5)
+  ) {
+    fmLines.push(`impact_factor_5: ${merged.journalMetrics.impactFactor5}`);
+  }
+  if (merged.journalMetrics?.casZone) {
+    fmLines.push(`cas_zone: ${yamlQuote(merged.journalMetrics.casZone)}`);
+  }
+  if (merged.journalMetrics?.casTop) {
+    fmLines.push(`cas_top: true`);
+  }
+  if (merged.journalMetrics?.jcrZone) {
+    fmLines.push(`jcr_zone: ${yamlQuote(merged.journalMetrics.jcrZone)}`);
+  }
+  if (merged.journalMetrics?.ccf) {
+    fmLines.push(`ccf: ${yamlQuote(merged.journalMetrics.ccf)}`);
+  }
+  if (merged.journalMetrics?.coreBadges?.length) {
+    fmLines.push(
+      `core_badges: [${merged.journalMetrics.coreBadges.map(yamlQuote).join(', ')}]`
+    );
+  }
+  if (merged.journalMetrics?.warning) {
+    fmLines.push(`journal_warning: ${yamlQuote(merged.journalMetrics.warning)}`);
+  }
   fmLines.push(`state: ${merged.state}`);
   fmLines.push(`tags: [${merged.tags.map(yamlQuote).join(', ')}]`);
   fmLines.push('---');

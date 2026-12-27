@@ -1,14 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { Folder, Languages, Loader2, ScanText, Trash2, X } from 'lucide-react';
+import { Award, Folder, Languages, Loader2, ScanText, Trash2, X } from 'lucide-react';
 import type {
   BilibiliTranslateModel,
+  JournalMetrics,
   PublicPluginSettings,
   TranslateResult,
   TranslationCacheStats,
 } from '../../shared/types';
 import type { PaperReadHostBridge } from '../lib/mcp';
 
-export type SettingsTab = 'vault' | 'parser' | 'translation';
+export type SettingsTab = 'vault' | 'parser' | 'translation' | 'easyscholar';
 
 interface SettingsModalProps {
   settings: PublicPluginSettings;
@@ -63,6 +64,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     Boolean(settings.parser?.useChartRecognition)
   );
 
+  // EasyScholar journal metrics config
+  const [easyScholarKey, setEasyScholarKey] = useState('');
+  const [clearEasyScholarKey, setClearEasyScholarKey] = useState(false);
+  const [esTestVenue, setEsTestVenue] = useState('Nature');
+  const [esTesting, setEsTesting] = useState(false);
+  const [esTestResult, setEsTestResult] = useState<string | null>(null);
+
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
@@ -79,7 +87,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (!cancelled && res?.stats) setCacheStats(res.stats);
       })
       .catch(() => {});
-    return () => {
+    const handleTestEasyScholar = async () => {
+    setEsTesting(true);
+    setEsTestResult(null);
+    try {
+      const res = await bridge.callTool<{ metrics: JournalMetrics | null; cached: boolean }>(
+        'app_test_easyscholar',
+        {
+          venue: esTestVenue.trim() || 'Nature',
+          ...(easyScholarKey.trim() ? { secret_key: easyScholarKey.trim() } : {}),
+          force_refresh: true,
+        }
+      );
+      if (!res?.metrics) {
+        setEsTestResult(`未在 EasyScholar 收录中找到「${esTestVenue.trim() || 'Nature'}」`);
+      } else {
+        const m = res.metrics;
+        const parts = [
+          typeof m.impactFactor === 'number' ? `IF ${m.impactFactor}` : '',
+          m.casZone || '',
+          m.casTop ? 'Top' : '',
+          m.jcrZone || '',
+          m.ccf || '',
+          ...(m.coreBadges || []),
+        ].filter(Boolean);
+        setEsTestResult(`查询成功：${parts.join(' · ')}`);
+      }
+    } catch (err) {
+      setEsTestResult(`测试失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setEsTesting(false);
+    }
+  };
+
+  return () => {
       cancelled = true;
     };
   }, [activeTab, bridge]);
@@ -125,6 +166,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         parserPatch.accessToken = paddleToken.trim();
       }
 
+      const easyscholarPatch: Record<string, string> = {};
+      if (clearEasyScholarKey) {
+        easyscholarPatch.secretKey = '';
+      } else if (easyScholarKey.trim()) {
+        easyscholarPatch.secretKey = easyScholarKey.trim();
+      }
+
       const res = await bridge.callTool<{ settings: PublicPluginSettings }>(
         'app_update_settings',
         {
@@ -141,6 +189,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             },
           },
           parser: parserPatch,
+          ...(Object.keys(easyscholarPatch).length > 0
+            ? { easyscholar: easyscholarPatch }
+            : {}),
         }
       );
       onSaved(res.settings);
@@ -163,6 +214,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTestResult(`测试失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleTestEasyScholar = async () => {
+    setEsTesting(true);
+    setEsTestResult(null);
+    try {
+      const res = await bridge.callTool<{ metrics: JournalMetrics | null; cached: boolean }>(
+        'app_test_easyscholar',
+        {
+          venue: esTestVenue.trim() || 'Nature',
+          ...(easyScholarKey.trim() ? { secret_key: easyScholarKey.trim() } : {}),
+          force_refresh: true,
+        }
+      );
+      if (!res?.metrics) {
+        setEsTestResult(`未在 EasyScholar 收录中找到「${esTestVenue.trim() || 'Nature'}」`);
+      } else {
+        const m = res.metrics;
+        const parts = [
+          typeof m.impactFactor === 'number' ? `IF ${m.impactFactor}` : '',
+          m.casZone || '',
+          m.casTop ? 'Top' : '',
+          m.jcrZone || '',
+          m.ccf || '',
+          ...(m.coreBadges || []),
+        ].filter(Boolean);
+        setEsTestResult(`查询成功：${parts.join(' · ')}`);
+      }
+    } catch (err) {
+      setEsTestResult(`测试失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setEsTesting(false);
     }
   };
 
@@ -204,6 +288,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             >
               <Languages size={12} /> 划词翻译
             </button>
+            <button
+              type="button"
+              className={activeTab === 'easyscholar' ? 'active' : ''}
+              onClick={() => setActiveTab('easyscholar')}
+            >
+              <Award size={12} /> 期刊指标
+              {settings.easyscholar?.hasSecretKey ? ' ✓' : ''}
+            </button>
           </div>
         </div>
 
@@ -237,6 +329,87 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
               </>
+            )}
+
+            {activeTab === 'easyscholar' && (
+              <div
+                style={{
+                  background: 'var(--bg-2)',
+                  padding: 12,
+                  borderRadius: 8,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                  EasyScholar 开放接口（影响因子 / 中科院分区 / JCR / CCF）
+                </div>
+
+                <div>
+                  <label className="field-label" style={{ fontSize: 11.5 }}>
+                    EasyScholar SecretKey
+                  </label>
+                  <input
+                    className="input"
+                    type="password"
+                    value={easyScholarKey}
+                    onChange={(e) => {
+                      setEasyScholarKey(e.target.value);
+                      setClearEasyScholarKey(false);
+                    }}
+                    placeholder={
+                      settings.easyscholar?.hasSecretKey
+                        ? `已保存 (${settings.easyscholar.secretKeyMasked})，留空不变`
+                        : '在 easyscholar.cc/console/user/open 获取 SecretKey'
+                    }
+                  />
+                  {settings.easyscholar?.hasSecretKey && (
+                    <label
+                      style={{
+                        fontSize: 11.5,
+                        color: 'var(--text-2)',
+                        display: 'flex',
+                        gap: 6,
+                        marginTop: 6,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={clearEasyScholarKey}
+                        onChange={(e) => setClearEasyScholarKey(e.target.checked)}
+                      />
+                      清除已保存的 EasyScholar 密钥
+                    </label>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <input
+                    className="input"
+                    style={{ width: 220 }}
+                    value={esTestVenue}
+                    onChange={(e) => setEsTestVenue(e.target.value)}
+                    placeholder="输入测试期刊名，如 Nature"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={esTesting}
+                    onClick={handleTestEasyScholar}
+                  >
+                    {esTesting ? <Loader2 size={12} className="spin" /> : '测试查询'}
+                  </button>
+                </div>
+
+                {esTestResult && (
+                  <div style={{ fontSize: 11.5, color: 'var(--text-1)' }}>{esTestResult}</div>
+                )}
+
+                <div className="field-hint">
+                  配置后，导入论文或点击「联网重拉元数据」时会自动查询 EasyScholar 并将影响因子、中科院分区、Top、JCR、CCF 等写入 NOTES.md，同时按期刊名本地缓存 30 天节省额度。
+                </div>
+              </div>
             )}
 
             {activeTab === 'parser' && (

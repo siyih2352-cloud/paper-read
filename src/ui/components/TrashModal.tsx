@@ -76,7 +76,7 @@ export const TrashModal: React.FC<TrashModalProps> = ({
         <div className="modal-header">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Trash2 size={15} />
-            回收站（.agentero/.trash/）
+            回收站（.paperread/.trash/）
           </span>
           <button className="btn btn-ghost btn-icon btn-sm" onClick={onClose}>
             <X size={15} />

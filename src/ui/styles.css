@@ -1603,3 +1603,66 @@ html, body, #root {
   line-height: 1.55;
   flex-shrink: 0;
 }
+
+/* EasyScholar journal metrics badges */
+.metric-badge-if {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  font-weight: 600;
+}
+
+.metric-badge-top {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+  border-color: rgba(245, 158, 11, 0.34);
+  font-weight: 600;
+}
+
+[data-theme="dark"] .metric-badge-top {
+  color: #fbbf24;
+}
+
+.metric-badge-rank {
+  background: rgba(16, 185, 129, 0.13);
+  color: #047857;
+  border-color: rgba(16, 185, 129, 0.3);
+  font-weight: 500;
+}
+
+[data-theme="dark"] .metric-badge-rank {
+  color: #34d399;
+}
+
+.metric-badge-warn {
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  font-weight: 600;
+}
+
+/* Folder row actions in Library sidebar */
+.folder-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.folder-row .nav-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.folder-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  flex-shrink: 0;
+}
+
+.folder-row:hover .folder-row-actions,
+.folder-row:focus-within .folder-row-actions {
+  opacity: 1;
+}

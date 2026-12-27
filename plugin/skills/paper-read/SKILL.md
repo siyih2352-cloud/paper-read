@@ -25,4 +25,4 @@ Use the `paper-read` MCP tools whenever the user asks about papers in their libr
    - Call `import_paper` with `arxiv_id`, `doi`, or `local_pdf_path` (plus optional `topic` and `tags`). Duplicate papers without a PDF will automatically have the new PDF attached instead of duplicating.
    - Call `refresh_paper_metadata` or `update_paper_metadata` to fix or enrich title, authors, DOI, arXiv ID, reading state (`unread` / `reading` / `done`), tags, or topic folder.
    - Call `find_duplicates` and `merge_papers(keep_paper_id, duplicate_paper_ids)` to merge duplicate entries while preserving PDFs, notes, marks, and tags.
-   - Call `trash_paper` / `trash_note` to safely soft-delete items into `.agentero/.trash/` (reversible via `list_trash` and `restore_trash_item`).
+   - Call `trash_paper` / `trash_note` to safely soft-delete items into `.paperread/.trash/` (reversible via `list_trash` and `restore_trash_item`).

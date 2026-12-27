@@ -20,10 +20,10 @@ PaperRead is a local-first academic paper reader and AI research knowledge base 
 2. **PDF Buffer Detach Safety (`pdfjs-dist` v5)**:
    - Always pass an isolated copy `new Uint8Array(buf.byteLength)` to `pdfjs.getDocument({ data })` in Node so the caller's `Buffer` is never detached to 0 bytes.
 3. **Agentero Vault Compatibility**:
-   - Default Vault: `~/PaperRead` (`papers/<topic>/<paper-id>/`, `NOTES.md`, `PAPER.md`, `source/layout.json`, `marks/*.json`, `assets/regions/`, `notes/*.md`, `.agentero/.trash/`).
-   - Never mutate `.agentero/catalog.sqlite` — only read it if present; PaperRead stores its own SQLite FTS5 cache under `${PLUGIN_DATA}`.
+   - Default Vault: `~/PaperRead` (`papers/<folder>/<paper-id>/`, `NOTES.md`, `PAPER.md`, `source/layout.json`, `marks/*.json`, `assets/regions/`, `notes/*.md`, `.paperread/.trash/`).
+   - Never mutate `.agentero/catalog.sqlite` — only read it if present; PaperRead stores its own SQLite FTS5 index, L2 translation cache, and EasyScholar 30-day journal cache under `${PLUGIN_DATA}`.
 4. **No Secrets in Git**:
-   - User API keys (PaddleOCR Access Token, OpenAI key) live strictly in `${PLUGIN_DATA}/config.json` (mode `0600`), never in this repo.
+   - User API keys (PaddleOCR Access Token, OpenAI key, EasyScholar SecretKey) live strictly in `${PLUGIN_DATA}/config.json` (mode `0600`), never in this repo.
 
 ## Development Workflow
 

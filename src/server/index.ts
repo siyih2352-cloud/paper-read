@@ -9,6 +9,7 @@ import { z } from 'zod';
 import type {
   BootstrapPayload,
   DuplicateResolutionMode,
+  PaperRecord,
   ParseJobStatus,
   ReadingState,
   RegionKind,
@@ -27,6 +28,7 @@ import {
   buildTranslationCacheKey,
   resolveEffectiveModelKey,
 } from './translation-cache.js';
+import { EasyScholarClient } from './easyscholar.js';
 import { VaultEngine } from './vault.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -95,6 +97,26 @@ export function createPaperReadServer(options?: {
 
   const vault = new VaultEngine(dataDir, configStore.get().vaultPath);
   const translationCache = new TranslationCache(dataDir);
+  const easyScholar = new EasyScholarClient(dataDir);
+
+  const enrichPaperWithEasyScholar = async (
+    paper: PaperRecord,
+    forceRefresh = false
+  ): Promise<PaperRecord> => {
+    const key = configStore.get().easyscholar?.secretKey?.trim();
+    if (!key || !paper.venue?.trim()) return paper;
+    try {
+      const { metrics } = await easyScholar.queryVenue(paper.venue, key, forceRefresh);
+      if (!metrics) return paper;
+      return await vault.updatePaperMetadata({
+        paperId: paper.paperId,
+        impactFactor: metrics.impactFactor ?? null,
+        journalMetrics: metrics,
+      });
+    } catch {
+      return paper;
+    }
+  };
   const uploadSessions = new Map<string, UploadSession>();
   const parseJobs = new Map<string, ParseJobStatus>();
   let initialScanPromise: Promise<void> | null = null;
@@ -293,7 +315,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.7.0',
+    version: '1.8.0',
   });
 
   // ---- UI Resource ----
@@ -690,6 +712,9 @@ export function createPaperReadServer(options?: {
           tags: args.tags,
           onDuplicate: (args.on_duplicate as DuplicateResolutionMode) || 'auto',
         });
+        if (res.paper) {
+          res.paper = await enrichPaperWithEasyScholar(res.paper);
+        }
         return okResult(res.message, res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
@@ -711,6 +736,7 @@ export function createPaperReadServer(options?: {
         venue: z.string().optional(),
         arxiv_id: z.string().optional(),
         doi: z.string().optional(),
+        impact_factor: z.number().nullable().optional(),
         tags: z.array(z.string()).optional(),
         state: z.enum(['unread', 'reading', 'done']).optional(),
         topic: z.string().optional(),
@@ -727,6 +753,7 @@ export function createPaperReadServer(options?: {
           venue: args.venue,
           arxivId: args.arxiv_id,
           doi: args.doi,
+          impactFactor: args.impact_factor,
           tags: args.tags,
           state: args.state,
           topic: args.topic,
@@ -757,11 +784,12 @@ export function createPaperReadServer(options?: {
     async (args) => {
       try {
         await ensureScanned();
-        const paper = await vault.refreshPaperMetadata(args.paper_id, {
+        let paper = await vault.refreshPaperMetadata(args.paper_id, {
           arxivId: args.arxiv_id,
           doi: args.doi,
           title: args.title,
         });
+        paper = await enrichPaperWithEasyScholar(paper, true);
         return okResult(`Refreshed metadata for "${paper.title}" (${paper.paperId}).`, {
           paper,
         });
@@ -776,7 +804,7 @@ export function createPaperReadServer(options?: {
     {
       title: 'Move Paper to Trash',
       description:
-        'Safely soft-delete a paper by moving its folder to .agentero/.trash/ (reversible via restore_trash_item). Never permanently deletes files.',
+        'Safely soft-delete a paper by moving its folder to .paperread/.trash/ (reversible via restore_trash_item). Never permanently deletes files.',
       inputSchema: {
         paper_id: z.string().min(1),
         reason: z.string().optional(),
@@ -801,7 +829,7 @@ export function createPaperReadServer(options?: {
     {
       title: 'Move Vault Note to Trash',
       description:
-        'Safely soft-delete a cross-paper note under notes/ by moving it to .agentero/.trash/.',
+        'Safely soft-delete a cross-paper note under notes/ by moving it to .paperread/.trash/.',
       inputSchema: {
         note_path: z.string().min(1),
         reason: z.string().optional(),
@@ -825,7 +853,7 @@ export function createPaperReadServer(options?: {
     'list_trash',
     {
       title: 'List Trash Items',
-      description: 'List soft-deleted papers and notes currently in .agentero/.trash/.',
+      description: 'List soft-deleted papers and notes currently in .paperread/.trash/.',
       inputSchema: {},
     },
     async () => {
@@ -854,7 +882,7 @@ export function createPaperReadServer(options?: {
     'restore_trash_item',
     {
       title: 'Restore Trash Item',
-      description: 'Restore a soft-deleted paper or note from .agentero/.trash/ back into the Vault.',
+      description: 'Restore a soft-deleted paper or note from .paperread/.trash/ back into the Vault.',
       inputSchema: {
         trash_id: z.string().min(1),
       },
@@ -912,7 +940,7 @@ export function createPaperReadServer(options?: {
     {
       title: 'Merge Duplicate Papers',
       description:
-        'Merge one or more duplicate papers into keep_paper_id (combining PDF, metadata, tags, marks/*.json, and preserving custom NOTES.md content) and move merged duplicates safely to .agentero/.trash/.',
+        'Merge one or more duplicate papers into keep_paper_id (combining PDF, metadata, tags, marks/*.json, and preserving custom NOTES.md content) and move merged duplicates safely to .paperread/.trash/.',
       inputSchema: {
         keep_paper_id: z.string().min(1),
         duplicate_paper_ids: z.array(z.string().min(1)).min(1),
@@ -1557,6 +1585,9 @@ export function createPaperReadServer(options?: {
           tags: args.tags,
           onDuplicate: (args.on_duplicate as DuplicateResolutionMode) || 'auto',
         });
+        if (res.paper) {
+          res.paper = await enrichPaperWithEasyScholar(res.paper);
+        }
 
         // Keep upload session alive on duplicate_conflict so user can click Replace/Force without re-uploading
         if (res.status !== 'duplicate_conflict') {
@@ -1598,6 +1629,9 @@ export function createPaperReadServer(options?: {
           tags: args.tags,
           onDuplicate: (args.on_duplicate as DuplicateResolutionMode) || 'auto',
         });
+        if (res.paper) {
+          res.paper = await enrichPaperWithEasyScholar(res.paper);
+        }
         return okResult(res.message, res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
@@ -1730,6 +1764,11 @@ export function createPaperReadServer(options?: {
             useChartRecognition: z.boolean().optional(),
           })
           .optional(),
+        easyscholar: z
+          .object({
+            secretKey: z.string().optional(),
+          })
+          .optional(),
       },
       _meta: APP_ONLY,
     },
@@ -1743,6 +1782,109 @@ export function createPaperReadServer(options?: {
           await initialScanPromise;
         }
         return okResult('Settings updated.', { settings: configStore.getPublic() });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_manage_folder',
+    {
+      title: 'Manage Library Folder',
+      description:
+        'Create, rename, or delete an empty category folder under papers/ for organizing papers.',
+      inputSchema: {
+        action: z.enum(['create', 'rename', 'delete']),
+        folder_path: z.string().min(1),
+        new_folder_path: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        if (args.action === 'create') {
+          const res = vault.createFolder(args.folder_path);
+          return okResult(`Created folder "${res.topic}".`, res);
+        }
+        if (args.action === 'rename') {
+          if (!args.new_folder_path?.trim()) {
+            return errResult('new_folder_path is required for rename.');
+          }
+          const res = await vault.renameFolder(args.folder_path, args.new_folder_path);
+          return okResult(
+            `Renamed folder "${res.oldTopic}" to "${res.newTopic}" (${res.movedPapers} papers moved).`,
+            res
+          );
+        }
+        const res = vault.deleteFolder(args.folder_path);
+        return okResult(`Deleted empty folder "${res.deletedTopic}".`, res);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_move_paper',
+    {
+      title: 'Move Paper to Folder',
+      description:
+        'Move a paper into another category folder under papers/ (pass empty string to move to root papers/).',
+      inputSchema: {
+        paper_id: z.string().min(1),
+        topic: z.string(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const paper = await vault.updatePaperMetadata({
+          paperId: args.paper_id,
+          topic: args.topic,
+        });
+        return okResult(
+          `Moved "${paper.title}" to ${paper.topic || '根目录'}.`,
+          { paper, topics: vault.listTopics() }
+        );
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_test_easyscholar',
+    {
+      title: 'Query EasyScholar Journal Rank',
+      description:
+        'Query EasyScholar Open API for a journal impact factor and partition ranks (used for testing key or refreshing journal metrics).',
+      inputSchema: {
+        venue: z.string().min(1),
+        secret_key: z.string().optional(),
+        force_refresh: z.boolean().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const key = (args.secret_key || configStore.get().easyscholar?.secretKey || '').trim();
+        if (!key) {
+          return errResult('请先填写或保存 EasyScholar SecretKey。');
+        }
+        const res = await easyScholar.queryVenue(
+          args.venue,
+          key,
+          Boolean(args.force_refresh)
+        );
+        return okResult(
+          res.metrics
+            ? `查询成功：${args.venue}`
+            : `未在 EasyScholar 收录中找到「${args.venue}」。`,
+          res as unknown as Record<string, unknown>
+        );
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }

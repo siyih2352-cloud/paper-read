@@ -93,6 +93,19 @@ export interface ParseJobStatus {
   error?: string;
 }
 
+export interface JournalMetrics {
+  impactFactor?: number | null;
+  impactFactor5?: number | null;
+  jcrZone?: string;
+  casZone?: string;
+  casTop?: boolean;
+  ccf?: string;
+  coreBadges?: string[];
+  warning?: string;
+  source?: string;
+  updatedAt?: string;
+}
+
 export interface PaperRecord {
   paperId: string; // Vault-relative e.g. "papers/llm/1706.03762"
   title: string;
@@ -102,6 +115,8 @@ export interface PaperRecord {
   arxivId: string;
   doi: string;
   abstract: string;
+  impactFactor?: number | null;
+  journalMetrics?: JournalMetrics | null;
   topic: string; // e.g. "" or "llm"
   pdfFilename: string;
   pdfAbsPath: string;
@@ -192,17 +207,23 @@ export interface ParserConfig {
   useChartRecognition: boolean;
 }
 
+export interface EasyScholarConfig {
+  secretKey: string;
+}
+
 export interface PluginSettings {
   vaultPath: string;
   defaultTopic: string;
   translation: TranslationConfig;
   parser: ParserConfig;
+  easyscholar: EasyScholarConfig;
   translationFontSize?: number;
   lastOpenedPaperId?: string;
   lastOpenedPage?: number;
 }
 
-export interface PublicPluginSettings extends Omit<PluginSettings, 'translation' | 'parser'> {
+export interface PublicPluginSettings
+  extends Omit<PluginSettings, 'translation' | 'parser' | 'easyscholar'> {
   translation: Omit<TranslationConfig, 'openai'> & {
     openai: {
       baseUrl: string;
@@ -216,6 +237,10 @@ export interface PublicPluginSettings extends Omit<PluginSettings, 'translation'
     hasAccessToken: boolean;
     model: string;
     useChartRecognition: boolean;
+  };
+  easyscholar: {
+    secretKeyMasked: string;
+    hasSecretKey: boolean;
   };
 }
 

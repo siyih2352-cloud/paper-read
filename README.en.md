@@ -38,7 +38,7 @@ Sentence translation · Figure parsing · Markdown notes · Page-cited AI answer
 | **Smart TOC** | Multi-level outline built from PDF bookmarks and font hierarchy |
 | **Figure gallery** | PaddleOCR layout parsing merges multi-panel figures and cross-page captions into a masonry gallery |
 | **Split-view notes** | Edit `NOTES.md` beside the PDF with `[[wikilinks]]` and page citations |
-| **Library management** | Import via arXiv / DOI / URL / PDF with metadata auto-fill; duplicates, folders, and trash |
+| **Library management** | Import via arXiv / DOI / URL / PDF with metadata auto-fill, `Original / Translated / Bilingual` title display toggle, duplicates, folders, and trash |
 | **Journal metrics** | EasyScholar integration for impact factor, CAS quartile, JCR, and CCF |
 | **Full-text search** | Chinese and English search across PDFs, notes, highlights, and translations |
 

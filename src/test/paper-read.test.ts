@@ -357,12 +357,24 @@ test('VaultEngine: Agentero compatibility, dedup auto-attach, merge, trash/resto
 
     const enrichedPaper = await engine.updatePaperMetadata({
       paperId: 'papers/legacy/1706.03762',
+      titleZh: '注意力就是你所需要的一切',
       impactFactor: parsedMetrics.impactFactor,
       journalMetrics: parsedMetrics,
     });
     assert.equal(enrichedPaper.impactFactor, 13.3);
     assert.equal(enrichedPaper.journalMetrics?.casZone, '中科院1区');
     assert.equal(enrichedPaper.journalMetrics?.casTop, true);
+    assert.equal(enrichedPaper.titleZh, '注意力就是你所需要的一切');
+    assert.equal(engine.listPapers({ query: '注意力就是你' }).length, 1);
+
+    // Re-index from disk NOTES.md and verify title_zh survives rescan
+    const notesContent = fs.readFileSync(enrichedPaper.notesAbsPath, 'utf8');
+    assert.ok(notesContent.includes('title_zh:'));
+    await engine.rescan();
+    assert.equal(
+      engine.getPaper('papers/legacy/1706.03762')?.titleZh,
+      '注意力就是你所需要的一切'
+    );
 
     // Purge remaining merged duplicate in trash
     const purged = engine.purgeTrash();
@@ -411,9 +423,15 @@ test('Live MCP Server over stdio: chunked PDF upload, dedup conflict, trash/rest
     assert.ok(byName.has('find_duplicates'));
     assert.ok(byName.has('merge_papers'));
     assert.ok(byName.has('refresh_paper_metadata'));
+    assert.ok(byName.has('app_translate_paper_title'));
     assert.deepEqual(
       (byName.get('app_purge_trash')?._meta as Record<string, Record<string, unknown>>)?.ui
         ?.visibility,
+      ['app']
+    );
+    assert.deepEqual(
+      (byName.get('app_translate_paper_title')?._meta as Record<string, Record<string, unknown>>)
+        ?.ui?.visibility,
       ['app']
     );
 

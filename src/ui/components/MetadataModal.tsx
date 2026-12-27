@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Loader2, RefreshCw, Upload, X } from 'lucide-react';
+import { Languages, Loader2, RefreshCw, Upload, X } from 'lucide-react';
 import type { PaperRecord, ReadingState } from '../../shared/types';
 import type { PaperReadHostBridge } from '../lib/mcp';
 import { uploadPdfChunked } from '../lib/upload';
@@ -20,6 +20,7 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
   onUpdated,
 }) => {
   const [title, setTitle] = useState(paper.title);
+  const [titleZh, setTitleZh] = useState(paper.titleZh || '');
   const [authorsRaw, setAuthorsRaw] = useState(paper.authors.join(', '));
   const [yearRaw, setYearRaw] = useState(paper.year ? String(paper.year) : '');
   const [venue, setVenue] = useState(paper.venue);
@@ -35,6 +36,7 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
 
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [translatingTitle, setTranslatingTitle] = useState(false);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -64,6 +66,7 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
         {
           paper_id: paper.paperId,
           title: title.trim() || paper.title,
+          title_zh: titleZh.trim(),
           authors,
           year: Number.isNaN(parsedYear as number) ? null : parsedYear,
           venue: venue.trim(),
@@ -110,6 +113,24 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const handleTranslateTitle = async () => {
+    setTranslatingTitle(true);
+    setError(null);
+    try {
+      const res = await bridge.callTool<{ paper: PaperRecord }>(
+        'app_translate_paper_title',
+        { paper_id: paper.paperId, force: true }
+      );
+      if (res?.paper?.titleZh) {
+        setTitleZh(res.paper.titleZh);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTranslatingTitle(false);
     }
   };
 
@@ -211,11 +232,46 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
             </div>
 
             <div>
-              <label className="field-label">论文标题</label>
+              <label className="field-label">论文标题（原文）</label>
               <input
                 className="input"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
+              />
+            </div>
+
+            <div>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 4,
+                }}
+              >
+                <label className="field-label" style={{ marginBottom: 0 }}>
+                  中文标题
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={translatingTitle}
+                  onClick={handleTranslateTitle}
+                  title="使用当前翻译引擎自动翻译标题"
+                >
+                  {translatingTitle ? (
+                    <Loader2 size={11} className="spin" />
+                  ) : (
+                    <Languages size={11} />
+                  )}
+                  {titleZh.trim() ? '重新翻译' : '一键翻译'}
+                </button>
+              </div>
+              <input
+                className="input"
+                value={titleZh}
+                onChange={(e) => setTitleZh(e.target.value)}
+                placeholder="可自动翻译或手动润色中文标题"
               />
             </div>
 

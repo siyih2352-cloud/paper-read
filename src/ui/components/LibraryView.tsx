@@ -13,6 +13,8 @@ import {
   FolderInput,
   FolderPlus,
   Hash,
+  Languages,
+  Loader2,
   Pencil,
   Plus,
   RefreshCw,
@@ -26,6 +28,7 @@ import type {
   PaperRecord,
   ReadingState,
   SearchHit,
+  TitleDisplayMode,
   VaultNoteSummary,
 } from '../../shared/types';
 import type { PaperReadHostBridge } from '../lib/mcp';
@@ -40,7 +43,10 @@ interface LibraryViewProps {
   trashCount: number;
   duplicateGroupCount: number;
   isWide: boolean;
+  titleDisplayMode: TitleDisplayMode;
+  translatingTitleIds: Set<string>;
   bridge: PaperReadHostBridge;
+  onTitleDisplayModeChange: (mode: TitleDisplayMode) => void;
   onOpenPaper: (paperId: string, page?: number, markId?: string) => void;
   onOpenVaultNote: (notePath: string) => void;
   onOpenImport: () => void;
@@ -73,7 +79,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   trashCount,
   duplicateGroupCount,
   isWide,
+  titleDisplayMode,
+  translatingTitleIds,
   bridge,
+  onTitleDisplayModeChange,
   onOpenPaper,
   onOpenVaultNote,
   onOpenImport,
@@ -126,6 +135,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         const q = searchText.trim().toLowerCase();
         return (
           p.title.toLowerCase().includes(q) ||
+          (p.titleZh && p.titleZh.toLowerCase().includes(q)) ||
           p.authors.some((a) => a.toLowerCase().includes(q)) ||
           p.venue.toLowerCase().includes(q) ||
           p.arxivId.toLowerCase().includes(q) ||
@@ -150,11 +160,24 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         return b.updatedAt.localeCompare(a.updatedAt);
       }
       if (sortBy === 'title') {
-        return a.title.localeCompare(b.title);
+        const at =
+          titleDisplayMode !== 'original' && a.titleZh ? a.titleZh : a.title;
+        const bt =
+          titleDisplayMode !== 'original' && b.titleZh ? b.titleZh : b.title;
+        return at.localeCompare(bt);
       }
       return b.updatedAt.localeCompare(a.updatedAt);
     });
-  }, [papers, selectedTopic, selectedState, selectedTag, searchText, ftsHits, sortBy]);
+  }, [
+    papers,
+    selectedTopic,
+    selectedState,
+    selectedTag,
+    searchText,
+    ftsHits,
+    sortBy,
+    titleDisplayMode,
+  ]);
 
   const countPapersInFolder = (folder: string) =>
     papers.filter((p) => p.topic === folder || p.topic.startsWith(`${folder}/`)).length;
@@ -289,7 +312,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   };
 
   return (
-    <div className="library-layout">
+    <div className="library-layout view-enter">
       {isWide && (
         <aside className="library-sidebar">
           <div>
@@ -641,21 +664,60 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           )}
 
           {section === 'papers' && ftsHits === null && (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <ArrowUpDown size={13} style={{ color: 'var(--text-3)' }} />
-              <select
-                className="select"
-                style={{ width: 'auto', height: 28, fontSize: 11.5, padding: '0 8px' }}
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as SortKey)}
-                title="论文排序方式"
+            <>
+              <div
+                className="segmented title-mode-switch"
+                title="切换论文标题显示语言（译文 / 双语会自动后台补齐缺失的中文标题）"
               >
-                <option value="updated">最近更新</option>
-                <option value="impact_factor">影响因子 ↓</option>
-                <option value="year">发表年份 ↓</option>
-                <option value="title">标题 A-Z</option>
-              </select>
-            </div>
+                <button
+                  type="button"
+                  className={titleDisplayMode === 'original' ? 'active' : ''}
+                  onClick={() => onTitleDisplayModeChange('original')}
+                >
+                  原文
+                </button>
+                <button
+                  type="button"
+                  className={titleDisplayMode === 'translated' ? 'active' : ''}
+                  onClick={() => onTitleDisplayModeChange('translated')}
+                >
+                  {titleDisplayMode === 'translated' &&
+                  translatingTitleIds.size > 0 ? (
+                    <Loader2 size={11} className="spin" />
+                  ) : (
+                    <Languages size={11} />
+                  )}
+                  译文
+                </button>
+                <button
+                  type="button"
+                  className={titleDisplayMode === 'bilingual' ? 'active' : ''}
+                  onClick={() => onTitleDisplayModeChange('bilingual')}
+                >
+                  {titleDisplayMode === 'bilingual' &&
+                  translatingTitleIds.size > 0 ? (
+                    <Loader2 size={11} className="spin" />
+                  ) : null}
+                  双语
+                </button>
+              </div>
+
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <ArrowUpDown size={13} style={{ color: 'var(--text-3)' }} />
+                <select
+                  className="select"
+                  style={{ width: 'auto', height: 28, fontSize: 11.5, padding: '0 8px' }}
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as SortKey)}
+                  title="论文排序方式"
+                >
+                  <option value="updated">最近更新</option>
+                  <option value="impact_factor">影响因子 ↓</option>
+                  <option value="year">发表年份 ↓</option>
+                  <option value="title">标题 A-Z</option>
+                </select>
+              </div>
+            </>
           )}
 
           <button className="btn btn-primary" onClick={onOpenImport}>
@@ -971,14 +1033,45 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </div>
           ) : (
             <div className="paper-grid">
-              {filteredPapers.map((p) => (
+              {filteredPapers.map((p) => {
+                const isTranslatingTitle = translatingTitleIds.has(p.paperId);
+                const hasZh = Boolean(p.titleZh && p.titleZh.trim());
+                const primaryTitle =
+                  titleDisplayMode !== 'original' && hasZh ? p.titleZh : p.title;
+                const showBilingualOriginal =
+                  titleDisplayMode === 'bilingual' &&
+                  hasZh &&
+                  p.titleZh.trim() !== p.title.trim();
+
+                return (
                 <div
                   key={p.paperId}
                   className="paper-card"
                   onClick={() => onOpenPaper(p.paperId)}
                 >
                   <div className="paper-card-header">
-                    <div className="paper-card-title">{p.title}</div>
+                    <div className="paper-card-title-wrap">
+                      <div
+                        className="paper-card-title"
+                        title={
+                          titleDisplayMode === 'translated' && hasZh
+                            ? p.title
+                            : undefined
+                        }
+                      >
+                        {primaryTitle}
+                        {titleDisplayMode !== 'original' &&
+                          !hasZh &&
+                          isTranslatingTitle && (
+                            <span className="title-translating-chip">
+                              <Loader2 size={10} className="spin" /> 翻译中
+                            </span>
+                          )}
+                      </div>
+                      {showBilingualOriginal && (
+                        <div className="paper-card-subtitle">{p.title}</div>
+                      )}
+                    </div>
                     <div
                       style={{
                         display: 'flex',
@@ -1116,7 +1209,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -40,8 +40,28 @@ function isShortTerm(text: string): boolean {
   return words.length <= 2 && text.length <= 42;
 }
 
+export function isPredominantlyChinese(text: string): boolean {
+  const stripped = (text || '').replace(/[\s\d\p{P}\p{S}]+/gu, '');
+  if (!stripped) return false;
+  const cjk = stripped.match(/[\u4e00-\u9fff]/g)?.length || 0;
+  return cjk / stripped.length >= 0.4;
+}
+
+function cleanTranslatedTitle(raw: string): string {
+  return raw
+    .replace(/^[\s"'“”「」《》【】]+|[\s"'“”「」《》【】]+$/g, '')
+    .replace(/[。．.]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const TITLE_CONTEXT_MARKER = '__PAPER_TITLE__';
+
 function buildAcademicPrompt(text: string, targetLang: string, context?: string): string {
   const langName = targetLangDisplayName(targetLang);
+  if (context === TITLE_CONTEXT_MARKER) {
+    return `Translate this academic paper title into a crisp, accurate, publication-grade ${langName} title. Preserve well-known model names, acronyms, and gene/protein symbols. Output ONLY the translated title with no quotes, markdown, or trailing period.\n\nTitle:\n${text}`;
+  }
   if (isShortTerm(text) && context?.trim()) {
     return `You are reading an academic paper. Translate ONLY the target word/term into concise, accurate ${langName} as used in the given context (give the most fitting contextual meaning, optionally 1-2 short synonyms separated by " / ", do NOT translate the whole context sentence).\n\nTarget term: ${text}\nContext sentence: ${context.trim().slice(0, 500)}`;
   }
@@ -59,16 +79,19 @@ async function translateBilibiliIndex(
 ): Promise<TranslateResult> {
   const model = overrideModel || config.bilibiliModel || 'Index-Translate-35B-A3B';
   const langName = targetLangDisplayName(config.targetLang);
-  const shortTermMode = isShortTerm(text) && Boolean(context?.trim());
-  const systemMsg = shortTermMode
-    ? `You are a professional academic dictionary/translator. Translate ONLY the user's target word or short term into concise, accurate ${langName} based on its meaning in the provided sentence context. Output ONLY the concise translation of that word/term (e.g. "黏附；锚定"), NEVER translate the whole context sentence. Context: ${context!
-        .trim()
-        .slice(0, 420)}`
-    : context?.trim()
-      ? `You are a professional academic translator. Translate the user input into accurate, concise ${langName}. Preserve technical acronyms, gene/protein names, and mathematical notation. Output ONLY the translation. Context for disambiguation: ${context
+  const titleMode = context === TITLE_CONTEXT_MARKER;
+  const shortTermMode = !titleMode && isShortTerm(text) && Boolean(context?.trim());
+  const systemMsg = titleMode
+    ? `You are a professional academic translator. Translate the user's academic paper title into a crisp, natural, publication-grade ${langName} title. Preserve standard acronyms, model names, and gene/protein symbols. Output ONLY the translated title with no quotes or trailing period.`
+    : shortTermMode
+      ? `You are a professional academic dictionary/translator. Translate ONLY the user's target word or short term into concise, accurate ${langName} based on its meaning in the provided sentence context. Output ONLY the concise translation of that word/term (e.g. "黏附；锚定"), NEVER translate the whole context sentence. Context: ${context!
           .trim()
-          .slice(0, 400)}`
-      : `You are a professional academic translator. Translate the user input into accurate, concise ${langName}. Preserve technical acronyms, gene/protein names, and mathematical notation. Output ONLY the translation.`;
+          .slice(0, 420)}`
+      : context?.trim()
+        ? `You are a professional academic translator. Translate the user input into accurate, concise ${langName}. Preserve technical acronyms, gene/protein names, and mathematical notation. Output ONLY the translation. Context for disambiguation: ${context
+            .trim()
+            .slice(0, 400)}`
+        : `You are a professional academic translator. Translate the user input into accurate, concise ${langName}. Preserve technical acronyms, gene/protein names, and mathematical notation. Output ONLY the translation.`;
 
   const res = await fetchWithTimeout(
     BILIBILI_TRANSLATE_ENDPOINT,
@@ -391,4 +414,32 @@ export async function translateText(
   } catch {
     return translateFree(cleaned, targetLang);
   }
+}
+
+export async function translatePaperTitle(
+  title: string,
+  config: TranslationConfig
+): Promise<TranslateResult> {
+  const cleaned = title.replace(/\s+/g, ' ').trim();
+  if (!cleaned) {
+    throw new Error('Paper title is empty.');
+  }
+  const targetLang = config.targetLang || 'zh-CN';
+  if (targetLang.toLowerCase().startsWith('zh') && isPredominantlyChinese(cleaned)) {
+    return {
+      translation: cleaned,
+      providerUsed: 'native',
+      sourceText: cleaned,
+      targetLang,
+    };
+  }
+  const titleConfig: TranslationConfig = {
+    ...config,
+    targetLang: targetLang.toLowerCase().startsWith('zh') ? targetLang : 'zh-CN',
+  };
+  const res = await translateText(cleaned, titleConfig, TITLE_CONTEXT_MARKER);
+  return {
+    ...res,
+    translation: cleanTranslatedTitle(res.translation) || res.translation,
+  };
 }

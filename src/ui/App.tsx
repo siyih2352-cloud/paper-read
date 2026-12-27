@@ -23,6 +23,7 @@ import type {
   PaperRecord,
   ParseJobStatus,
   PublicPluginSettings,
+  TitleDisplayMode,
   UpdateStatus,
   VaultNoteSummary,
 } from '../shared/types';
@@ -97,6 +98,106 @@ export const App: React.FC = () => {
   const [editingMetaPaper, setEditingMetaPaper] = useState<PaperRecord | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [translatingTitleIds, setTranslatingTitleIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const titleAttemptedRef = useRef<Set<string>>(new Set());
+  const titleQueueRunningRef = useRef(false);
+
+  const titleDisplayMode: TitleDisplayMode =
+    settings?.titleDisplayMode === 'translated' ||
+    settings?.titleDisplayMode === 'bilingual'
+      ? settings.titleDisplayMode
+      : 'original';
+
+  const handleTitleDisplayModeChange = useCallback(
+    (nextMode: TitleDisplayMode) => {
+      setSettings((prev) =>
+        prev ? { ...prev, titleDisplayMode: nextMode } : prev
+      );
+      bridge
+        .callTool('app_update_settings', { titleDisplayMode: nextMode })
+        .catch(() => {});
+    },
+    [bridge]
+  );
+
+  // Silently backfill missing Chinese paper titles in background when user selects translated/bilingual mode
+  useEffect(() => {
+    if (titleDisplayMode === 'original' || papers.length === 0) return;
+    if (titleQueueRunningRef.current) return;
+
+    const isMostlyZh = (text: string) => {
+      const stripped = text.replace(/[\s\d\p{P}\p{S}]+/gu, '');
+      if (!stripped) return false;
+      const cjk = stripped.match(/[\u4e00-\u9fff]/g)?.length || 0;
+      return cjk / stripped.length >= 0.4;
+    };
+
+    const missing = papers.filter(
+      (p) =>
+        !p.titleZh?.trim() &&
+        !isMostlyZh(p.title) &&
+        !titleAttemptedRef.current.has(p.paperId)
+    );
+    if (missing.length === 0) return;
+
+    let cancelled = false;
+    titleQueueRunningRef.current = true;
+
+    const runQueue = async () => {
+      const CONCURRENCY = 2;
+      let cursor = 0;
+
+      const worker = async () => {
+        while (!cancelled) {
+          const idx = cursor++;
+          if (idx >= missing.length) break;
+          const target = missing[idx];
+          if (titleAttemptedRef.current.has(target.paperId)) continue;
+          titleAttemptedRef.current.add(target.paperId);
+
+          setTranslatingTitleIds((prev) => {
+            const next = new Set(prev);
+            next.add(target.paperId);
+            return next;
+          });
+
+          try {
+            const res = await bridge.callTool<{ paper?: PaperRecord }>(
+              'app_translate_paper_title',
+              { paper_id: target.paperId }
+            );
+            if (!cancelled && res?.paper) {
+              setPapers((prev) =>
+                prev.map((p) => (p.paperId === res.paper!.paperId ? res.paper! : p))
+              );
+            }
+          } catch {
+            // Silently skip individual failures; user can retry via MetadataModal
+          } finally {
+            setTranslatingTitleIds((prev) => {
+              if (!prev.has(target.paperId)) return prev;
+              const next = new Set(prev);
+              next.delete(target.paperId);
+              return next;
+            });
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, missing.length) }, () => worker())
+      );
+      titleQueueRunningRef.current = false;
+    };
+
+    void runQueue();
+    return () => {
+      cancelled = true;
+      titleQueueRunningRef.current = false;
+    };
+  }, [titleDisplayMode, papers, bridge]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -457,11 +558,26 @@ export const App: React.FC = () => {
   const showSplit = isWide && splitEnabled;
   const visualsCount = layout ? layout.summary.figures + layout.summary.tables : 0;
 
+  const activePaperCrumbTitle = useMemo(() => {
+    if (!activePaper) return '';
+    if (titleDisplayMode === 'translated' && activePaper.titleZh) {
+      return activePaper.titleZh;
+    }
+    if (
+      titleDisplayMode === 'bilingual' &&
+      activePaper.titleZh &&
+      activePaper.titleZh !== activePaper.title
+    ) {
+      return `${activePaper.titleZh} · ${activePaper.title}`;
+    }
+    return activePaper.title;
+  }, [activePaper, titleDisplayMode]);
+
   return (
     <div ref={shellRef} className="app-shell">
-      <header className="topbar">
-        <div className="topbar-left">
-          {view !== 'library' ? (
+      {view !== 'library' && (
+        <header className="topbar view-fade-in">
+          <div className="topbar-left">
             <button
               className="btn btn-ghost btn-sm"
               onClick={() => {
@@ -473,81 +589,75 @@ export const App: React.FC = () => {
               <ArrowLeft size={14} />
               文库
             </button>
-          ) : (
-            <button
-              className="brand-chip"
-              onClick={() => refreshBootstrap(true)}
-              title="PaperRead"
-            >
-              <BookOpen size={15} style={{ color: 'var(--accent)' }} />
-              <span>PaperRead</span>
-            </button>
-          )}
 
-          {view === 'paper' && activePaper && (
-            <span className="paper-crumb" title={activePaper.title}>
-              {activePaper.title}
-            </span>
-          )}
-          {view === 'vault_note' && activeNotePath && (
-            <span className="paper-crumb" title={activeNotePath}>
-              {activeNotePath}
-            </span>
-          )}
-        </div>
+            {view === 'paper' && activePaper && (
+              <span
+                className="paper-crumb"
+                title={
+                  activePaper.titleZh && activePaper.titleZh !== activePaper.title
+                    ? `${activePaper.titleZh}\n${activePaper.title}`
+                    : activePaper.title
+                }
+              >
+                {activePaperCrumbTitle}
+              </span>
+            )}
+            {view === 'vault_note' && activeNotePath && (
+              <span className="paper-crumb" title={activeNotePath}>
+                {activeNotePath}
+              </span>
+            )}
+          </div>
 
-        <div className="topbar-right">
-          {view === 'paper' && activePaper && (
-            <>
+          <div className="topbar-right">
+            {view === 'paper' && activePaper && (
+              <>
+                <button
+                  className="btn btn-ghost btn-icon btn-sm"
+                  onClick={() => setEditingMetaPaper(activePaper)}
+                  title="编辑元数据 / 中文标题 / 补挂 PDF"
+                >
+                  <Pencil size={13} />
+                </button>
+                <button
+                  className="btn btn-ghost btn-icon btn-sm"
+                  onClick={() => handleTrashPaper(activePaper)}
+                  title="移入回收站"
+                >
+                  <Trash2 size={13} />
+                </button>
+              </>
+            )}
+            {view === 'paper' && isWide && (
               <button
-                className="btn btn-ghost btn-icon btn-sm"
-                onClick={() => setEditingMetaPaper(activePaper)}
-                title="编辑元数据 / 联网重拉 / 补挂 PDF"
+                className={`btn btn-sm ${splitEnabled ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setSplitEnabled((v) => !v)}
+                title="切换 PDF + 侧栏左右双栏"
               >
-                <Pencil size={13} />
+                <Columns2 size={13} />
+                {splitEnabled ? '双栏' : '单栏'}
               </button>
-              <button
-                className="btn btn-ghost btn-icon btn-sm"
-                onClick={() => handleTrashPaper(activePaper)}
-                title="移入回收站"
-              >
-                <Trash2 size={13} />
-              </button>
-            </>
-          )}
-          {view === 'paper' && isWide && (
+            )}
             <button
-              className={`btn btn-sm ${splitEnabled ? 'btn-primary' : 'btn-ghost'}`}
-              onClick={() => setSplitEnabled((v) => !v)}
-              title="切换 PDF + 侧栏左右双栏"
+              className="btn btn-ghost btn-icon btn-sm"
+              onClick={() => setShowImport(true)}
+              title="导入论文"
             >
-              <Columns2 size={13} />
-              {splitEnabled ? '双栏' : '单栏'}
+              <Plus size={14} />
             </button>
-          )}
-          {view !== 'library' && (
-            <>
-              <button
-                className="btn btn-ghost btn-icon btn-sm"
-                onClick={() => setShowImport(true)}
-                title="导入论文"
-              >
-                <Plus size={14} />
-              </button>
-              <button
-                className="btn btn-ghost btn-icon btn-sm"
-                onClick={() => {
-                  setSettingsTab('general');
-                  setShowSettings(true);
-                }}
-                title="设置"
-              >
-                <Settings size={14} />
-              </button>
-            </>
-          )}
-        </div>
-      </header>
+            <button
+              className="btn btn-ghost btn-icon btn-sm"
+              onClick={() => {
+                setSettingsTab('general');
+                setShowSettings(true);
+              }}
+              title="设置"
+            >
+              <Settings size={14} />
+            </button>
+          </div>
+        </header>
+      )}
 
       {/* Subtle dismissible auto-update banner */}
       {!dismissedUpdateBanner &&
@@ -643,8 +753,37 @@ export const App: React.FC = () => {
 
       <main className="main-body">
         {booting ? (
-          <div className="empty-state" style={{ width: '100%' }}>
-            <div>正在连接 PaperRead 论文库...</div>
+          <div className="boot-skeleton" aria-label="正在加载论文库">
+            {width >= 720 && (
+              <aside className="boot-skeleton-sidebar">
+                <div className="skeleton-bar" style={{ width: '48%', height: 10 }} />
+                <div className="skeleton-bar" style={{ width: '100%', height: 28 }} />
+                <div className="skeleton-bar" style={{ width: '88%', height: 28 }} />
+                <div className="skeleton-bar" style={{ width: '92%', height: 28 }} />
+                <div className="skeleton-bar" style={{ width: '56%', height: 10, marginTop: 12 }} />
+                <div className="skeleton-bar" style={{ width: '84%', height: 26 }} />
+                <div className="skeleton-bar" style={{ width: '76%', height: 26 }} />
+              </aside>
+            )}
+            <div className="boot-skeleton-main">
+              <div className="boot-skeleton-toolbar">
+                <div className="skeleton-bar" style={{ flex: 1, height: 30 }} />
+                <div className="skeleton-bar" style={{ width: 120, height: 30 }} />
+                <div className="skeleton-bar" style={{ width: 84, height: 30 }} />
+              </div>
+              <div className="boot-skeleton-list">
+                {[0, 1, 2, 3].map((i) => (
+                  <div key={i} className="skeleton-card">
+                    <div className="skeleton-bar" style={{ width: `${72 - i * 6}%`, height: 15 }} />
+                    <div className="skeleton-bar" style={{ width: '48%', height: 11 }} />
+                    <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+                      <div className="skeleton-bar" style={{ width: 52, height: 18, borderRadius: 999 }} />
+                      <div className="skeleton-bar" style={{ width: 64, height: 18, borderRadius: 999 }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         ) : view === 'library' ? (
           <LibraryView
@@ -657,7 +796,10 @@ export const App: React.FC = () => {
             trashCount={trashCount}
             duplicateGroupCount={duplicateGroupCount}
             isWide={width >= 720}
+            titleDisplayMode={titleDisplayMode}
+            translatingTitleIds={translatingTitleIds}
             bridge={bridge}
+            onTitleDisplayModeChange={handleTitleDisplayModeChange}
             onOpenPaper={openPaper}
             onOpenVaultNote={openVaultNote}
             onOpenImport={() => setShowImport(true)}
@@ -678,7 +820,7 @@ export const App: React.FC = () => {
             }}
           />
         ) : view === 'vault_note' && activeNotePath ? (
-          <div className="side-pane full-width">
+          <div key={activeNotePath} className="side-pane full-width view-enter">
             <NotesPanel
               notePath={activeNotePath}
               bridge={bridge}
@@ -690,7 +832,7 @@ export const App: React.FC = () => {
             />
           </div>
         ) : activePaper ? (
-          <div className="reader-workspace">
+          <div key={activePaper.paperId} className="reader-workspace view-enter">
             {/* Keep PdfReader mounted in narrow mode (display:none when on other tabs) so pdfDoc stays alive for instant tab switching and crisp Figures/Tables canvas crops! */}
             <PdfReader
               paper={activePaper}
@@ -782,71 +924,76 @@ export const App: React.FC = () => {
                   </div>
                 )}
 
-                {(showSplit ? splitRightTab : narrowTab) === 'notes' ? (
-                  <NotesPanel
-                    paper={activePaper}
-                    bridge={bridge}
-                    caps={caps}
-                    externalVersion={noteRefreshVersion}
-                    onJumpToPage={(page, markId) => {
-                      if (!showSplit) setNarrowTab('pdf');
-                      setJumpRequest({
-                        page,
-                        highlightId: markId,
-                        nonce: `${Date.now()}-${Math.random()}`,
-                      });
-                    }}
-                    onOpenPaper={(pid) => openPaper(pid)}
-                    onOpenVaultNote={openVaultNote}
-                    onPaperUpdated={(updated) => {
-                      setPapers((prev) =>
-                        prev.map((p) => (p.paperId === updated.paperId ? updated : p))
-                      );
-                    }}
-                    onToast={showToast}
-                  />
-                ) : (showSplit ? splitRightTab : narrowTab) === 'regions' ? (
-                  <RegionsPanel
-                    paper={activePaper}
-                    pdfDoc={pdfDoc}
-                    layout={layout}
-                    parseJob={parseJob}
-                    bridge={bridge}
-                    caps={caps}
-                    onStartParse={handleStartParse}
-                    onJumpToRegion={(page, regionId) => {
-                      if (!showSplit) setNarrowTab('pdf');
-                      setJumpRequest({
-                        page,
-                        regionId,
-                        nonce: `${Date.now()}-${Math.random()}`,
-                      });
-                    }}
-                    onInsertToNotes={handleInsertToNotes}
-                    onToast={showToast}
-                  />
-                ) : (
-                  <MarksPanel
-                    paper={activePaper}
-                    marks={marks}
-                    bridge={bridge}
-                    caps={caps}
-                    onJumpToMark={(page, markId) => {
-                      if (!showSplit) setNarrowTab('pdf');
-                      setJumpRequest({
-                        page,
-                        highlightId: markId,
-                        nonce: `${Date.now()}-${Math.random()}`,
-                      });
-                    }}
-                    onMarksChanged={() => {
-                      loadMarks(activePaper.paperId);
-                      refreshBootstrap(true);
-                    }}
-                    onInsertToNotes={handleInsertToNotes}
-                    onToast={showToast}
-                  />
-                )}
+                <div
+                  key={showSplit ? splitRightTab : narrowTab}
+                  className="side-pane-tab-body view-fade-in"
+                >
+                  {(showSplit ? splitRightTab : narrowTab) === 'notes' ? (
+                    <NotesPanel
+                      paper={activePaper}
+                      bridge={bridge}
+                      caps={caps}
+                      externalVersion={noteRefreshVersion}
+                      onJumpToPage={(page, markId) => {
+                        if (!showSplit) setNarrowTab('pdf');
+                        setJumpRequest({
+                          page,
+                          highlightId: markId,
+                          nonce: `${Date.now()}-${Math.random()}`,
+                        });
+                      }}
+                      onOpenPaper={(pid) => openPaper(pid)}
+                      onOpenVaultNote={openVaultNote}
+                      onPaperUpdated={(updated) => {
+                        setPapers((prev) =>
+                          prev.map((p) => (p.paperId === updated.paperId ? updated : p))
+                        );
+                      }}
+                      onToast={showToast}
+                    />
+                  ) : (showSplit ? splitRightTab : narrowTab) === 'regions' ? (
+                    <RegionsPanel
+                      paper={activePaper}
+                      pdfDoc={pdfDoc}
+                      layout={layout}
+                      parseJob={parseJob}
+                      bridge={bridge}
+                      caps={caps}
+                      onStartParse={handleStartParse}
+                      onJumpToRegion={(page, regionId) => {
+                        if (!showSplit) setNarrowTab('pdf');
+                        setJumpRequest({
+                          page,
+                          regionId,
+                          nonce: `${Date.now()}-${Math.random()}`,
+                        });
+                      }}
+                      onInsertToNotes={handleInsertToNotes}
+                      onToast={showToast}
+                    />
+                  ) : (
+                    <MarksPanel
+                      paper={activePaper}
+                      marks={marks}
+                      bridge={bridge}
+                      caps={caps}
+                      onJumpToMark={(page, markId) => {
+                        if (!showSplit) setNarrowTab('pdf');
+                        setJumpRequest({
+                          page,
+                          highlightId: markId,
+                          nonce: `${Date.now()}-${Math.random()}`,
+                        });
+                      }}
+                      onMarksChanged={() => {
+                        loadMarks(activePaper.paperId);
+                        refreshBootstrap(true);
+                      }}
+                      onInsertToNotes={handleInsertToNotes}
+                      onToast={showToast}
+                    />
+                  )}
+                </div>
               </aside>
             )}
           </div>

@@ -5,6 +5,17 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.11.0] - 2026-12-27
+
+### 新增 / Added
+- **论文标题翻译与三态切换 / Paper Title Translation & Display Toggle**：文库工具栏新增 `原文 | 译文 | 双语` 三态切换（状态持久化，同步生效于文库卡片与阅读页顶栏）；中文译题以 `title_zh` 持久化保存在 `NOTES.md` Frontmatter 与 SQLite 索引中，支持同时检索中英文标题、元数据弹窗手动润色或一键重译；切换至译文/双语模式及导入新论文时自动后台静默补齐。
+
+### 优化 / Changed
+- **主文库去顶栏 / Cleaner Top-Flush Library Layout**：彻底移除主文库视图顶部的蓝色 `PaperRead` 品牌栏，搜索栏与左侧导航直接顶格对齐，释放更多阅读与列表可视空间；仅在进入论文/笔记阅读页时保留精简单行导航条。
+- **克制微动效与骨架屏 / Restrained Micro-Animations & Boot Skeleton**：引入统一阻尼缓动（`140–200ms`，纯 GPU 合成属性，兼容 `prefers-reduced-motion`）：涵盖文库/阅读器与分栏 Tab 淡入切换、弹窗与灯箱轻毛玻璃缩放入场、Toast 滑入、左侧目录与底部精读栏平滑展开、卡片微抬升与按钮按压反馈，以及首次连接 Shimmer 骨架屏。
+
+---
+
 ## [1.10.0] - 2026-12-27
 
 ### 新增 / Added

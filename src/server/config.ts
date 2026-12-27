@@ -5,6 +5,7 @@ import type {
   BilibiliTranslateModel,
   PluginSettings,
   PublicPluginSettings,
+  TitleDisplayMode,
 } from '../shared/types.js';
 
 export const DEFAULT_VAULT_DIR = path.join(os.homedir(), 'PaperRead');
@@ -49,6 +50,7 @@ export function getDefaultSettings(): PluginSettings {
       githubProxy: '',
     },
     translationFontSize: 14,
+    titleDisplayMode: 'original',
   };
 }
 
@@ -150,6 +152,10 @@ export class ConfigStore {
         typeof s.translationFontSize === 'number'
           ? Math.max(12, Math.min(22, Math.round(s.translationFontSize)))
           : 14,
+      titleDisplayMode:
+        s.titleDisplayMode === 'translated' || s.titleDisplayMode === 'bilingual'
+          ? s.titleDisplayMode
+          : 'original',
       lastOpenedPaperId: s.lastOpenedPaperId,
       lastOpenedPage: s.lastOpenedPage,
       translation: {
@@ -189,6 +195,7 @@ export class ConfigStore {
     vaultPath?: string;
     defaultTopic?: string;
     translationFontSize?: number;
+    titleDisplayMode?: TitleDisplayMode;
     lastOpenedPaperId?: string;
     lastOpenedPage?: number;
     translation?: {
@@ -233,6 +240,12 @@ export class ConfigStore {
         Number.isFinite(patch.translationFontSize)
           ? Math.max(12, Math.min(22, Math.round(patch.translationFontSize)))
           : cur.translationFontSize ?? 14,
+      titleDisplayMode:
+        patch.titleDisplayMode === 'original' ||
+        patch.titleDisplayMode === 'translated' ||
+        patch.titleDisplayMode === 'bilingual'
+          ? patch.titleDisplayMode
+          : cur.titleDisplayMode ?? 'original',
       lastOpenedPaperId:
         patch.lastOpenedPaperId !== undefined
           ? patch.lastOpenedPaperId

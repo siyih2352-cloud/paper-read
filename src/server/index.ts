@@ -22,7 +22,11 @@ import {
   pollPaddleOcrJob,
   submitPaddleOcrJob,
 } from './paddle-parser.js';
-import { translateText } from './translator.js';
+import {
+  isPredominantlyChinese,
+  translatePaperTitle,
+  translateText,
+} from './translator.js';
 import {
   TranslationCache,
   buildTranslationCacheKey,
@@ -121,7 +125,64 @@ export function createPaperReadServer(options?: {
   };
   const uploadSessions = new Map<string, UploadSession>();
   const parseJobs = new Map<string, ParseJobStatus>();
+  const inFlightTitleTranslations = new Map<
+    string,
+    Promise<{ paper: PaperRecord; translated: boolean; providerUsed?: string }>
+  >();
   let initialScanPromise: Promise<void> | null = null;
+
+  const translateAndPersistPaperTitle = async (
+    paperId: string,
+    force = false
+  ): Promise<{ paper: PaperRecord; translated: boolean; providerUsed?: string }> => {
+    await ensureScanned();
+    const existing = vault.getPaper(paperId);
+    if (!existing) {
+      throw new Error(`Paper not found: ${paperId}`);
+    }
+    if (!force && existing.titleZh?.trim()) {
+      return { paper: existing, translated: false };
+    }
+    if (isPredominantlyChinese(existing.title)) {
+      return { paper: existing, translated: false, providerUsed: 'native' };
+    }
+
+    const dedupKey = `${paperId}::${force ? 'force' : 'auto'}`;
+    const pending = inFlightTitleTranslations.get(dedupKey);
+    if (pending) return pending;
+
+    const job = (async () => {
+      const cfg = configStore.get().translation;
+      const modelKey = resolveEffectiveModelKey(cfg);
+      const cacheKey = buildTranslationCacheKey({
+        text: existing.title,
+        targetLang: (cfg.targetLang || 'zh-CN').toLowerCase().startsWith('zh')
+          ? cfg.targetLang || 'zh-CN'
+          : 'zh-CN',
+        modelKey: `title:${modelKey}`,
+      });
+      const res = await translationCache.getOrCompute({
+        cacheKey,
+        modelKey: `title:${modelKey}`,
+        forceRefresh: force,
+        compute: () => translatePaperTitle(existing.title, cfg),
+      });
+      const nextTitleZh = res.translation.trim();
+      if (!nextTitleZh || nextTitleZh === existing.title) {
+        return { paper: existing, translated: false, providerUsed: res.providerUsed };
+      }
+      const updated = await vault.updatePaperMetadata({
+        paperId: existing.paperId,
+        titleZh: nextTitleZh,
+      });
+      return { paper: updated, translated: true, providerUsed: res.providerUsed };
+    })().finally(() => {
+      inFlightTitleTranslations.delete(dedupKey);
+    });
+
+    inFlightTitleTranslations.set(dedupKey, job);
+    return job;
+  };
 
   const startParseJob = async (
     paperId: string,
@@ -318,7 +379,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.10.0',
+    version: '1.11.0',
   });
 
   // ---- UI Resource ----
@@ -717,6 +778,7 @@ export function createPaperReadServer(options?: {
         });
         if (res.paper) {
           res.paper = await enrichPaperWithEasyScholar(res.paper);
+          void translateAndPersistPaperTitle(res.paper.paperId, false).catch(() => {});
         }
         return okResult(res.message, res as unknown as Record<string, unknown>);
       } catch (err) {
@@ -734,6 +796,7 @@ export function createPaperReadServer(options?: {
       inputSchema: {
         paper_id: z.string().min(1),
         title: z.string().optional(),
+        title_zh: z.string().optional(),
         authors: z.array(z.string()).optional(),
         year: z.number().int().nullable().optional(),
         venue: z.string().optional(),
@@ -751,6 +814,7 @@ export function createPaperReadServer(options?: {
         const paper = await vault.updatePaperMetadata({
           paperId: args.paper_id,
           title: args.title,
+          titleZh: args.title_zh,
           authors: args.authors,
           year: args.year,
           venue: args.venue,
@@ -1451,6 +1515,35 @@ export function createPaperReadServer(options?: {
   );
 
   server.registerTool(
+    'app_translate_paper_title',
+    {
+      title: 'Translate Paper Title',
+      description:
+        'Translate a paper title into Chinese using the configured translation engine and persist title_zh in NOTES.md frontmatter and SQLite index.',
+      inputSchema: {
+        paper_id: z.string().min(1),
+        force: z.boolean().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const res = await translateAndPersistPaperTitle(
+          args.paper_id,
+          Boolean(args.force)
+        );
+        return okResult(res.paper.titleZh || res.paper.title, {
+          paper: res.paper,
+          translated: res.translated,
+          providerUsed: res.providerUsed,
+        });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
     'app_get_translation_cache_stats',
     {
       title: 'Get Translation Cache Stats',
@@ -1591,6 +1684,7 @@ export function createPaperReadServer(options?: {
         });
         if (res.paper) {
           res.paper = await enrichPaperWithEasyScholar(res.paper);
+          void translateAndPersistPaperTitle(res.paper.paperId, false).catch(() => {});
         }
 
         // Keep upload session alive on duplicate_conflict so user can click Replace/Force without re-uploading
@@ -1635,6 +1729,7 @@ export function createPaperReadServer(options?: {
         });
         if (res.paper) {
           res.paper = await enrichPaperWithEasyScholar(res.paper);
+          void translateAndPersistPaperTitle(res.paper.paperId, false).catch(() => {});
         }
         return okResult(res.message, res as unknown as Record<string, unknown>);
       } catch (err) {
@@ -1737,6 +1832,7 @@ export function createPaperReadServer(options?: {
         vaultPath: z.string().optional(),
         defaultTopic: z.string().optional(),
         translationFontSize: z.number().int().min(12).max(22).optional(),
+        titleDisplayMode: z.enum(['original', 'translated', 'bilingual']).optional(),
         lastOpenedPaperId: z.string().optional(),
         lastOpenedPage: z.number().int().min(1).optional(),
         translation: z

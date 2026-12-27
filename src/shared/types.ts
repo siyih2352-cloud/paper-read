@@ -1,5 +1,7 @@
 export type ReadingState = 'unread' | 'reading' | 'done';
 
+export type TitleDisplayMode = 'original' | 'translated' | 'bilingual';
+
 export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink';
 
 export type MarkKind = 'highlight' | 'translation' | 'note';
@@ -109,6 +111,7 @@ export interface JournalMetrics {
 export interface PaperRecord {
   paperId: string; // Vault-relative e.g. "papers/llm/1706.03762"
   title: string;
+  titleZh: string;
   authors: string[];
   year: number | null;
   venue: string;
@@ -250,6 +253,7 @@ export interface PluginSettings {
   easyscholar: EasyScholarConfig;
   update: UpdateConfig;
   translationFontSize?: number;
+  titleDisplayMode?: TitleDisplayMode;
   lastOpenedPaperId?: string;
   lastOpenedPage?: number;
 }

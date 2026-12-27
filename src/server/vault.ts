@@ -43,6 +43,7 @@ import { normalizePaperLayout } from './paddle-parser.js';
 interface PaperRow {
   paper_id: string;
   title: string;
+  title_zh: string;
   authors_json: string;
   year: number | null;
   venue: string;
@@ -266,6 +267,7 @@ export class VaultEngine {
       CREATE TABLE IF NOT EXISTS papers (
         paper_id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
+        title_zh TEXT NOT NULL DEFAULT '',
         authors_json TEXT NOT NULL DEFAULT '[]',
         year INTEGER,
         venue TEXT NOT NULL DEFAULT '',
@@ -355,6 +357,9 @@ export class VaultEngine {
       this.db.exec(
         "ALTER TABLE papers ADD COLUMN journal_metrics_json TEXT NOT NULL DEFAULT '';"
       );
+    }
+    if (!cols.has('title_zh')) {
+      this.db.exec("ALTER TABLE papers ADD COLUMN title_zh TEXT NOT NULL DEFAULT '';");
     }
   }
 
@@ -687,6 +692,7 @@ export class VaultEngine {
 
     const nowIso = new Date().toISOString();
     let title = existing?.title || leafName;
+    let titleZh = existing?.title_zh || '';
     let authors = existing ? safeJsonParse<string[]>(existing.authors_json, []) : [];
     let year: number | null = existing?.year ?? null;
     let venue = existing?.venue || '';
@@ -711,6 +717,7 @@ export class VaultEngine {
         {}
       );
       if (typeof m.title === 'string' && m.title.trim()) title = m.title.trim();
+      if (typeof m.titleZh === 'string' && m.titleZh.trim()) titleZh = m.titleZh.trim();
       if (Array.isArray(m.authors)) authors = m.authors.map(String).filter(Boolean);
       if (typeof m.year === 'number') year = m.year;
       if (typeof m.venue === 'string') venue = m.venue;
@@ -792,6 +799,8 @@ export class VaultEngine {
         const md = fs.readFileSync(notesAbs, 'utf8');
         const fm = parseNotesFrontmatter(md);
         if (fm.title) title = fm.title;
+        if (fm.titleZh !== undefined) titleZh = fm.titleZh;
+        else if (existing?.title_zh && !/^title_zh\s*:/mi.test(md)) titleZh = '';
         if (fm.authors && fm.authors.length > 0) authors = fm.authors;
         if (fm.year !== undefined) year = fm.year;
         if (fm.venue !== undefined) venue = fm.venue;
@@ -860,14 +869,15 @@ export class VaultEngine {
     this.db
       .prepare(
         `INSERT INTO papers (
-          paper_id, title, authors_json, year, venue, arxiv_id, doi, abstract,
+          paper_id, title, title_zh, authors_json, year, venue, arxiv_id, doi, abstract,
           impact_factor, journal_metrics_json,
           topic, pdf_filename, pdf_size_bytes, pdf_sha256, has_pdf, has_notes,
           has_paper_md, page_count, state, tags_json, marks_count, pdf_mtime_ms,
           notes_mtime_ms, paper_md_mtime_ms, marks_mtime_ms, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(paper_id) DO UPDATE SET
           title = excluded.title,
+          title_zh = excluded.title_zh,
           authors_json = excluded.authors_json,
           year = excluded.year,
           venue = excluded.venue,
@@ -896,6 +906,7 @@ export class VaultEngine {
       .run(
         paperId,
         title,
+        titleZh,
         JSON.stringify(authors),
         year,
         venue,
@@ -972,6 +983,7 @@ export class VaultEngine {
     return {
       paperId: row.paper_id,
       title: row.title,
+      titleZh: row.title_zh || '',
       authors: safeJsonParse<string[]>(row.authors_json, []),
       year: row.year,
       venue: row.venue,
@@ -1033,6 +1045,7 @@ export class VaultEngine {
       records = records.filter(
         (p) =>
           p.title.toLowerCase().includes(q) ||
+          p.titleZh.toLowerCase().includes(q) ||
           p.authors.some((a) => a.toLowerCase().includes(q)) ||
           p.arxivId.toLowerCase().includes(q) ||
           p.doi.toLowerCase().includes(q) ||
@@ -1702,6 +1715,7 @@ export class VaultEngine {
     const keepLeaf = path.posix.basename(keepPaperId);
 
     let title = keep.title;
+    let titleZh = keep.titleZh || '';
     let authors = [...keep.authors];
     let year = keep.year;
     let venue = keep.venue;
@@ -1736,6 +1750,7 @@ export class VaultEngine {
       if ((title === keepLeaf || title.length < 10) && dup.title && dup.title !== path.posix.basename(dupId)) {
         title = dup.title;
       }
+      if (!titleZh && dup.titleZh) titleZh = dup.titleZh;
       if (authors.length === 0 && dup.authors.length > 0) authors = [...dup.authors];
       if (!year && dup.year) year = dup.year;
       if (!venue && dup.venue) venue = dup.venue;
@@ -1785,6 +1800,7 @@ export class VaultEngine {
       : `# ${title}\n\n`;
     keepMd = upsertNotesFrontmatter(keepMd, {
       title,
+      titleZh,
       authors,
       year,
       venue,
@@ -2463,6 +2479,7 @@ export class VaultEngine {
   async updatePaperMetadata(params: {
     paperId: string;
     title?: string;
+    titleZh?: string;
     authors?: string[];
     year?: number | null;
     venue?: string;
@@ -2504,6 +2521,7 @@ export class VaultEngine {
 
     const updatedMd = upsertNotesFrontmatter(existingMd, {
       title: params.title ?? existing.title,
+      titleZh: params.titleZh !== undefined ? params.titleZh : existing.titleZh,
       authors: params.authors ?? existing.authors,
       year: params.year !== undefined ? params.year : existing.year,
       venue: params.venue ?? existing.venue,

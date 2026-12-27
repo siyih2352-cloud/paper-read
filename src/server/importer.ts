@@ -458,6 +458,7 @@ export function buildNotesTemplate(meta: {
 
 export interface ParsedFrontmatter {
   title?: string;
+  titleZh?: string;
   authors?: string[];
   year?: number | null;
   venue?: string;
@@ -526,6 +527,9 @@ export function parseNotesFrontmatter(markdown: string): ParsedFrontmatter {
     }
 
     if (key === 'title' && val) result.title = parseYamlStringValue(val);
+    else if ((key === 'title_zh' || key === 'titlezh' || key === 'translated_title') && val) {
+      result.titleZh = parseYamlStringValue(val);
+    }
     else if (key === 'authors' && val) result.authors = parseYamlList(val);
     else if (key === 'year' && val) {
       const n = Number.parseInt(parseYamlStringValue(val), 10);
@@ -592,6 +596,7 @@ export function upsertNotesFrontmatter(
   markdown: string,
   patch: Partial<{
     title: string;
+    titleZh: string;
     authors: string[];
     year: number | null;
     venue: string;
@@ -615,6 +620,8 @@ export function upsertNotesFrontmatter(
 
   const merged = {
     title: patch.title ?? existing.title ?? '',
+    titleZh:
+      patch.titleZh !== undefined ? patch.titleZh.trim() : (existing.titleZh ?? ''),
     authors: patch.authors ?? existing.authors ?? [],
     year: patch.year !== undefined ? patch.year : (existing.year ?? null),
     venue: patch.venue ?? existing.venue ?? '',
@@ -629,6 +636,7 @@ export function upsertNotesFrontmatter(
   const yamlQuote = (v: string) => JSON.stringify(v);
   const fmLines = ['---'];
   if (merged.title) fmLines.push(`title: ${yamlQuote(merged.title)}`);
+  if (merged.titleZh) fmLines.push(`title_zh: ${yamlQuote(merged.titleZh)}`);
   if (merged.authors.length) fmLines.push(`authors: [${merged.authors.map(yamlQuote).join(', ')}]`);
   if (merged.year) fmLines.push(`year: ${merged.year}`);
   if (merged.venue) fmLines.push(`venue: ${yamlQuote(merged.venue)}`);

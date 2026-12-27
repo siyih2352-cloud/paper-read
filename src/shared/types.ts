@@ -265,4 +265,13 @@ export interface TranslateResult {
   providerUsed: string;
   sourceText: string;
   targetLang: string;
+  cached?: boolean;
+}
+
+export interface TranslationCacheStats {
+  count: number;
+  approxBytes: number;
+  maxEntries: number;
+  ttlDays: number;
+  totalHits: number;
 }

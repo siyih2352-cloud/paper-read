@@ -10,13 +10,12 @@ import {
   ChevronUp,
   ExternalLink,
   FilePlus2,
-  Highlighter,
   Languages,
   ListTree,
   Loader2,
   Maximize2,
-  MessageSquare,
   Paperclip,
+  RotateCw,
   ScanText,
   Search,
   Sparkles,
@@ -56,6 +55,92 @@ import { clearPdfCropCache } from '../lib/pdfCrop';
 
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 3.0;
+const L1_CACHE_MAX_ENTRIES = 200;
+
+class LruCache<K, V> {
+  private readonly map = new Map<K, V>();
+  constructor(private readonly maxSize: number) {}
+
+  get(key: K): V | undefined {
+    const val = this.map.get(key);
+    if (val === undefined) return undefined;
+    // Refresh recency
+    this.map.delete(key);
+    this.map.set(key, val);
+    return val;
+  }
+
+  set(key: K, val: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    }
+    this.map.set(key, val);
+    while (this.map.size > this.maxSize) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) this.map.delete(oldest);
+      else break;
+    }
+  }
+
+  delete(key: K): void {
+    this.map.delete(key);
+  }
+}
+
+function normalizeForMarkMatch(text: string): string {
+  return (text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+    .trim();
+}
+
+function rectsIoU(a: MarkRect[], b: MarkRect[]): number {
+  const bbox = (rs: MarkRect[]) => {
+    if (!rs || rs.length === 0) return null;
+    let x1 = Infinity;
+    let y1 = Infinity;
+    let x2 = -Infinity;
+    let y2 = -Infinity;
+    for (const r of rs) {
+      x1 = Math.min(x1, r.x);
+      y1 = Math.min(y1, r.y);
+      x2 = Math.max(x2, r.x + r.w);
+      y2 = Math.max(y2, r.y + r.h);
+    }
+    return { x1, y1, x2, y2, area: Math.max(0, x2 - x1) * Math.max(0, y2 - y1) };
+  };
+  const ba = bbox(a);
+  const bb = bbox(b);
+  if (!ba || !bb || ba.area <= 0 || bb.area <= 0) return 0;
+  const ix = Math.max(0, Math.min(ba.x2, bb.x2) - Math.max(ba.x1, bb.x1));
+  const iy = Math.max(0, Math.min(ba.y2, bb.y2) - Math.max(ba.y1, bb.y1));
+  const inter = ix * iy;
+  const union = ba.area + bb.area - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function findMatchingMark(
+  pageMarks: PaperMark[],
+  text: string,
+  rects: MarkRect[]
+): PaperMark | null {
+  const norm = normalizeForMarkMatch(text);
+  for (const m of pageMarks) {
+    const mNorm = normalizeForMarkMatch(m.text);
+    if (norm.length >= 4 && mNorm === norm) return m;
+    if (rects.length > 0 && m.rects.length > 0 && rectsIoU(rects, m.rects) >= 0.72) {
+      return m;
+    }
+  }
+  return null;
+}
+
+const COLOR_LABEL: Record<HighlightColor, string> = {
+  yellow: '黄色',
+  green: '绿色',
+  blue: '蓝色',
+  pink: '粉色',
+};
 
 type ClickSelectMode = 'sentence' | 'paragraph' | 'off';
 
@@ -95,16 +180,6 @@ interface PdfReaderProps {
   onInsertToNotes: (markdownSnippet: string) => Promise<void>;
   onSelectMark?: (mark: PaperMark) => void;
   onToast: (msg: string) => void;
-}
-
-interface PendingSelection {
-  text: string;
-  page: number;
-  rects: MarkRect[];
-  x: number;
-  y: number;
-  region?: PaperRegion;
-  stitchedLabel?: string;
 }
 
 interface DockedReadingState {
@@ -649,13 +724,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [clickMode, setClickMode] = useState<ClickSelectMode>('sentence');
   const [returnPage, setReturnPage] = useState<number | null>(null);
 
-  // Floating toolbar ONLY for manual drag selection & visual blocks (never jumps during sentence-by-sentence reading!)
-  const [selection, setSelection] = useState<PendingSelection | null>(null);
-
-  // Calm fixed bottom reading & translation dock
+  // Calm fixed bottom reading & translation dock (bounded L1 LRU cache + L2 SQLite cache on server)
   const [dockState, setDockState] = useState<DockedReadingState | null>(null);
   const translateSeqRef = useRef(0);
-  const translateCacheRef = useRef<Map<string, TranslateResult>>(new Map());
+  const translateCacheRef = useRef(
+    new LruCache<string, TranslateResult>(L1_CACHE_MAX_ENTRIES)
+  );
 
   const [showFind, setShowFind] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -811,23 +885,37 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     return found.slice(0, 4);
   }, [dockState, refTargetsByKey]);
 
-  // Translate text cleanly into the fixed bottom dock (with in-memory cache + stale-request protection)
+  const activeMark = useMemo(() => {
+    if (!dockState) return null;
+    const pageMarks = marksByPage.get(dockState.page) || [];
+    return findMatchingMark(pageMarks, dockState.text, dockState.rects);
+  }, [dockState, marksByPage]);
+
+  // Translate text cleanly into the fixed bottom dock (L1 bounded LRU + L2 SQLite LRU + stale-request protection)
   const triggerDockTranslation = useCallback(
     async (
       nextDock: Omit<DockedReadingState, 'translating' | 'result' | 'error'>,
-      modelOverride?: BilibiliTranslateModel
+      opts?: { modelOverride?: BilibiliTranslateModel; forceRefresh?: boolean }
     ) => {
+      const modelOverride = opts?.modelOverride;
+      const forceRefresh = Boolean(opts?.forceRefresh);
       const effectiveModel = modelOverride || bilibiliModel;
-      const cacheKey = `${effectiveModel}::${nextDock.text}`;
-      const cached = translateCacheRef.current.get(cacheKey);
-      if (cached) {
-        setDockState({
-          ...nextDock,
-          translating: false,
-          result: cached,
-          error: undefined,
-        });
-        return;
+      const normText = nextDock.text.replace(/\s+/g, ' ').trim();
+      const cacheKey = `${effectiveModel}::${normText}`;
+
+      if (!forceRefresh) {
+        const cached = translateCacheRef.current.get(cacheKey);
+        if (cached) {
+          setDockState({
+            ...nextDock,
+            translating: false,
+            result: { ...cached, cached: true },
+            error: undefined,
+          });
+          return;
+        }
+      } else {
+        translateCacheRef.current.delete(cacheKey);
       }
 
       const seq = ++translateSeqRef.current;
@@ -840,8 +928,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
       try {
         const result = await bridge.callTool<TranslateResult>('app_translate', {
-          text: nextDock.text.slice(0, 3000),
+          text: normText.slice(0, 3000),
           ...(modelOverride ? { bilibili_model: modelOverride } : {}),
+          ...(forceRefresh ? { force_refresh: true } : {}),
         });
         translateCacheRef.current.set(cacheKey, result);
         if (translateSeqRef.current === seq) {
@@ -1052,7 +1141,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       onPdfDocChange?.(null);
       clearPdfCropCache();
       setError(null);
-      setSelection(null);
       setDockState(null);
       setSelectedRegionId(undefined);
       setActiveSentence(null);
@@ -1267,7 +1355,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     });
   }, [currentPage, onPageChange, tocItems, activeTocId]);
 
-  // Manual drag-to-select -> shows compact floating bar (and clicking 翻译 opens calm bottom dock!)
+  // Manual drag-to-select -> opens directly in the calm bottom reading dock with auto-translation (no floating popup)
   const handleMouseUp = useCallback(() => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return;
@@ -1295,13 +1383,16 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       h: Math.min(1, r.height / pageRect.height),
     }));
 
-    const bound = range.getBoundingClientRect();
-    const x = Math.max(8, Math.min(window.innerWidth - 280, bound.left));
-    const y = Math.max(52, Math.min(window.innerHeight - 64, bound.top - 44));
-
+    sel.removeAllRanges();
     setSelectedRegionId(undefined);
-    setSelection({ text, page: pageNum, rects, x, y });
-  }, []);
+    setActiveSentence({ page: pageNum, rects });
+    triggerDockTranslation({
+      text,
+      page: pageNum,
+      rects,
+      isSentence: false,
+    });
+  }, [triggerDockTranslation]);
 
   const selectParagraphIntoDock = useCallback(
     (region: PaperRegion) => {
@@ -1312,7 +1403,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         [region.label, region.caption, region.content].filter(Boolean).join('\n').trim() ||
         `${region.label || KIND_LABEL[region.kind]} (p.${region.page})`;
 
-      setSelection(null);
       setSelectedRegionId(region.id);
       setActiveSentence(null);
       triggerDockTranslation({
@@ -1327,6 +1417,38 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     [regionsById, triggerDockTranslation]
   );
 
+  const handleClickExistingMark = useCallback(
+    (mk: PaperMark) => {
+      setSelectedRegionId(undefined);
+      setActiveSentence({ page: mk.page, rects: mk.rects });
+      if (mk.translation) {
+        setDockState({
+          text: mk.text,
+          page: mk.page,
+          rects: mk.rects,
+          isSentence: false,
+          translating: false,
+          result: {
+            translation: mk.translation,
+            providerUsed: '已存译文',
+            sourceText: mk.text,
+            targetLang: 'zh-CN',
+            cached: true,
+          },
+        });
+      } else {
+        triggerDockTranslation({
+          text: mk.text,
+          page: mk.page,
+          rects: mk.rects,
+          isSentence: false,
+        });
+      }
+      onSelectMark?.(mk);
+    },
+    [triggerDockTranslation, onSelectMark]
+  );
+
   const handleClickPagePoint = useCallback(
     (params: {
       pageEl: HTMLElement;
@@ -1337,7 +1459,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     }) => {
       const { pageEl, pageNum, clientX, clientY, region } = params;
 
-      // Visual Figure/Table/Formula block -> compact floating bar
+      // Visual Figure/Table/Formula block -> opens calmly in the bottom dock
       if (
         region &&
         (region.kind === 'figure' ||
@@ -1350,15 +1472,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           .trim();
         setSelectedRegionId(region.id);
         setActiveSentence(null);
-        const x = Math.max(8, Math.min(window.innerWidth - 280, clientX - 100));
-        const y = Math.max(52, Math.min(window.innerHeight - 64, clientY - 48));
-        setSelection({
+        triggerDockTranslation({
           text: text || `${region.label || KIND_LABEL[region.kind]} (p.${region.page})`,
           page: region.page,
           rects: [region.bbox],
-          x,
-          y,
           region,
+          isSentence: false,
         });
         return;
       }
@@ -1369,7 +1488,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         } else {
           const block = extractClickedParagraphBlock({ pageEl, clientX, clientY });
           if (block) {
-            setSelection(null);
             setSelectedRegionId(undefined);
             setActiveSentence({ page: pageNum, rects: [block.bbox] });
             triggerDockTranslation({
@@ -1383,7 +1501,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         return;
       }
 
-      // clickMode === 'sentence': calm, zero-jump click -> letter-exact highlight + auto-translate in fixed bottom dock!
+      // clickMode === 'sentence': calm, zero-jump click -> gray highlight + auto-translate in fixed bottom dock
       const res = extractClickedSentenceGroup({
         pageEl,
         pageNum,
@@ -1395,7 +1513,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
       if (res) {
         const item = res.group.items[res.activeIndex];
-        setSelection(null);
         setSelectedRegionId(undefined);
         setActiveSentence({ page: pageNum, rects: item.rects });
         triggerDockTranslation({
@@ -1420,7 +1537,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       if (fromPage !== targetPage) {
         setReturnPage(fromPage);
       }
-      setSelection(null);
       setSelectedRegionId(undefined);
       setActiveSentence(null);
       scrollToPage(targetPage, undefined, targetRegionId);
@@ -1428,28 +1544,68 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     [scrollToPage]
   );
 
-  const saveHighlight = async (
+  // Deduplicated highlight toggle & recolor:
+  // - If not marked yet: create highlight in chosen color
+  // - If marked with a different color: recolor existing mark in place (never duplicates!)
+  // - If marked with the SAME color: remove highlight cleanly
+  const handleToggleHighlightColor = async (
     target: { page: number; rects: MarkRect[]; text: string; translation?: string },
-    color: HighlightColor,
-    kind: 'highlight' | 'translation' = 'highlight'
+    color: HighlightColor
   ) => {
+    try {
+      if (activeMark && activeMark.color === color) {
+        await bridge.callTool('app_delete_mark', {
+          paper_id: paper.paperId,
+          mark_id: activeMark.id,
+        });
+        onMarksChanged();
+        onToast(`已取消高亮（p.${target.page}）`);
+        return;
+      }
+
+      await bridge.callTool('app_save_mark', {
+        paper_id: paper.paperId,
+        id: activeMark?.id,
+        kind: activeMark?.kind || (target.translation ? 'translation' : 'highlight'),
+        page: target.page,
+        rects: activeMark?.rects?.length ? activeMark.rects : target.rects,
+        text: target.text.slice(0, 2000),
+        color,
+        translation: target.translation ?? activeMark?.translation,
+      });
+      onMarksChanged();
+      onToast(
+        activeMark
+          ? `已切换为${COLOR_LABEL[color]}高亮（p.${target.page}）`
+          : `已添加${COLOR_LABEL[color]}高亮（p.${target.page}）`
+      );
+    } catch (err) {
+      onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const saveTranslationMark = async (target: {
+    page: number;
+    rects: MarkRect[];
+    text: string;
+    translation?: string;
+  }) => {
     try {
       await bridge.callTool('app_save_mark', {
         paper_id: paper.paperId,
-        kind,
+        id: activeMark?.id,
+        kind: 'translation',
         page: target.page,
-        rects: target.rects,
+        rects: activeMark?.rects?.length ? activeMark.rects : target.rects,
         text: target.text.slice(0, 2000),
-        color,
+        color: activeMark?.color || 'blue',
         translation: target.translation,
       });
-      window.getSelection()?.removeAllRanges();
-      setSelection(null);
       onMarksChanged();
       onToast(
-        kind === 'translation'
-          ? `译文已存为批注（p.${target.page}）`
-          : `已高亮并保存到 marks（p.${target.page}）`
+        activeMark
+          ? `已更新批注译文（p.${target.page}）`
+          : `译文已存为批注（p.${target.page}）`
       );
     } catch (err) {
       onToast(`保存失败：${err instanceof Error ? err.message : String(err)}`);
@@ -1482,8 +1638,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           target.region ? ` (region: ${target.region.id})` : ''
         }\n\n"""\n${target.text}\n"""`,
       });
-      window.getSelection()?.removeAllRanges();
-      setSelection(null);
       onToast(`已挂载到下一条对话上下文（p.${target.page}）`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err));
@@ -1499,8 +1653,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         !target.isSentence && target.region?.label ? ` / ${target.region.label}` : '';
       const msg = `${promptPrefix}\n\n来源：《${paper.title}》（\`${paper.paperId}#p${target.page}\`${tag}）\n> ${target.text}`;
       await bridge.sendMessageToChat(msg);
-      window.getSelection()?.removeAllRanges();
-      setSelection(null);
       onToast('已发送到反重力对话');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err));
@@ -1533,8 +1685,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       lines.push(`- 译文：${translation}`);
     }
     await onInsertToNotes(lines.join('\n'));
-    window.getSelection()?.removeAllRanges();
-    setSelection(null);
     onToast(`已插入到 NOTES.md（p.${target.page}）`);
   };
 
@@ -1557,9 +1707,26 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           sentenceGroup: dockState.sentenceGroup,
           sentenceIndex: dockState.sentenceIndex,
         },
-        nextModel
+        { modelOverride: nextModel }
       );
     }
+  };
+
+  const handleForceRetranslate = () => {
+    if (!dockState) return;
+    triggerDockTranslation(
+      {
+        text: dockState.text,
+        page: dockState.page,
+        rects: dockState.rects,
+        region: dockState.region,
+        isSentence: dockState.isSentence,
+        stitchedLabel: dockState.stitchedLabel,
+        sentenceGroup: dockState.sentenceGroup,
+        sentenceIndex: dockState.sentenceIndex,
+      },
+      { forceRefresh: true }
+    );
   };
 
   const runInPaperSearch = async (e: React.FormEvent) => {
@@ -1956,11 +2123,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           className="pdf-scroll-container"
           onScroll={handleScroll}
           onMouseUp={handleMouseUp}
-          onMouseDown={(e) => {
-            if (!(e.target as HTMLElement).closest('.selection-toolbar')) {
-              setSelection(null);
-            }
-          }}
         >
           {loading && (
             <div className="empty-state">
@@ -2027,7 +2189,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   }
                   pulsingMarkId={pulsingMarkId}
                   pulsingRegionId={pulsingRegionId}
-                  onSelectMark={onSelectMark}
+                  onSelectMark={handleClickExistingMark}
                   onClickPagePoint={handleClickPagePoint}
                 />
               ))}
@@ -2126,9 +2288,19 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 </button>
               </div>
 
+              <button
+                className="btn btn-ghost btn-icon btn-sm"
+                disabled={dockState.translating}
+                onClick={handleForceRetranslate}
+                title="绕过缓存重新翻译"
+              >
+                <RotateCw size={12} className={dockState.translating ? 'spin' : ''} />
+              </button>
+
               {dockState.result && (
                 <span className="badge" style={{ fontSize: 10 }}>
                   {dockState.result.providerUsed}
+                  {dockState.result.cached ? ' · 缓存' : ''}
                 </span>
               )}
               {dockState.stitchedLabel && (
@@ -2151,7 +2323,40 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               ))}
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+              {/* 4-Color Deduplicated Highlighter (click other color to recolor, click active color again to remove) */}
+              <div
+                className="dock-color-group"
+                title={
+                  activeMark
+                    ? `当前${COLOR_LABEL[activeMark.color]}高亮：点击其他颜色原地换色，再点同色取消高亮`
+                    : '选择荧光笔颜色高亮当前内容'
+                }
+              >
+                {(['yellow', 'green', 'blue', 'pink'] as HighlightColor[]).map((c) => {
+                  const isActive = activeMark?.color === c;
+                  return (
+                    <button
+                      key={c}
+                      className={`color-dot ${c}${isActive ? ' active' : ''}`}
+                      title={
+                        isActive
+                          ? `当前为${COLOR_LABEL[c]}高亮（再次点击取消高亮）`
+                          : activeMark
+                            ? `切换为${COLOR_LABEL[c]}高亮`
+                            : `用${COLOR_LABEL[c]}荧光笔高亮`
+                      }
+                      onClick={() =>
+                        handleToggleHighlightColor(
+                          { ...dockState, translation: dockState.result?.translation },
+                          c
+                        )
+                      }
+                    />
+                  );
+                })}
+              </div>
+
               {/* Translation Font Size Stepper (12px–22px, auto-saved) */}
               <div className="font-size-stepper" title="调节译文字号（自动记住设置）">
                 <button
@@ -2180,34 +2385,26 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   <Maximize2 size={12} /> 整段
                 </button>
               )}
-              <button
-                className="btn btn-ghost btn-icon btn-sm"
-                onClick={() => saveHighlight(dockState, 'yellow', 'highlight')}
-                title="黄色高亮本句"
-              >
-                <Highlighter size={13} />
-              </button>
               {dockState.result && (
                 <button
                   className="btn btn-ghost btn-icon btn-sm"
                   onClick={() =>
-                    saveHighlight(
-                      { ...dockState, translation: dockState.result?.translation },
-                      'blue',
-                      'translation'
-                    )
+                    saveTranslationMark({
+                      ...dockState,
+                      translation: dockState.result?.translation,
+                    })
                   }
-                  title="保存原文+译文到批注"
+                  title={activeMark ? '更新当前高亮的译文批注' : '保存原文+译文到批注'}
                 >
                   <BookmarkPlus size={13} />
                 </button>
               )}
               <button
-                className="btn btn-ghost btn-icon btn-sm"
+                className="btn btn-ghost btn-sm"
                 onClick={() => insertToNotes(dockState, dockState.result?.translation)}
-                title="插入 NOTES.md（带回跳页码）"
+                title="附带页码引用与译文插入 NOTES.md"
               >
-                <FilePlus2 size={13} />
+                <FilePlus2 size={12} /> 记笔记
               </button>
               {caps.canUpdateContext && (
                 <button
@@ -2277,80 +2474,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               </div>
             )}
           </div>
-        </div>
-      )}
-
-      {/* Compact Floating Toolbar (ONLY for manual drag-selection or visual Figure/Table/Formula clicks) */}
-      {selection && (
-        <div
-          className="selection-toolbar"
-          style={{ left: selection.x, top: selection.y }}
-          onMouseDown={(e) => e.preventDefault()}
-        >
-          {selection.region && (
-            <>
-              <span className="badge badge-reading" style={{ fontSize: 10.5 }}>
-                {selection.region.label || KIND_LABEL[selection.region.kind]}
-              </span>
-              <div className="toolbar-divider" />
-            </>
-          )}
-
-          {(['yellow', 'green', 'blue', 'pink'] as HighlightColor[]).map((c) => (
-            <button
-              key={c}
-              className={`color-dot ${c}`}
-              title={`高亮 (${c})`}
-              onClick={() => saveHighlight(selection, c, 'highlight')}
-            />
-          ))}
-          <div className="toolbar-divider" />
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={() => {
-              const snap = { ...selection };
-              setSelection(null);
-              triggerDockTranslation({
-                text: snap.text,
-                page: snap.page,
-                rects: snap.rects,
-                region: snap.region,
-                isSentence: false,
-                stitchedLabel: snap.stitchedLabel,
-              });
-            }}
-          >
-            <Languages size={13} />
-            翻译
-          </button>
-          {caps.canUpdateContext && (
-            <button
-              className="btn btn-ghost btn-sm"
-              onClick={() => attachContext(selection)}
-              title="挂载为下一条反重力对话的上下文胶囊"
-            >
-              <Paperclip size={13} />
-              挂上下文
-            </button>
-          )}
-          {caps.canSendMessage && (
-            <button
-              className="btn btn-ghost btn-sm"
-              onClick={() => askAntigravity(selection)}
-              title="直接发给当前反重力对话深度讲解"
-            >
-              <MessageSquare size={13} />
-              问反重力
-            </button>
-          )}
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={() => insertToNotes(selection)}
-            title="附带页码引用插入 NOTES.md"
-          >
-            <FilePlus2 size={13} />
-            记笔记
-          </button>
         </div>
       )}
     </div>

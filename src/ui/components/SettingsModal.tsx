@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
-import { Folder, Languages, Loader2, ScanText, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Folder, Languages, Loader2, ScanText, Trash2, X } from 'lucide-react';
 import type {
   BilibiliTranslateModel,
   PublicPluginSettings,
   TranslateResult,
+  TranslationCacheStats,
 } from '../../shared/types';
 import type { PaperReadHostBridge } from '../lib/mcp';
 
@@ -65,7 +66,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
+  const [cacheStats, setCacheStats] = useState<TranslationCacheStats | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeTab !== 'translation') return;
+    let cancelled = false;
+    bridge
+      .callTool<{ stats: TranslationCacheStats }>('app_get_translation_cache_stats', {})
+      .then((res) => {
+        if (!cancelled && res?.stats) setCacheStats(res.stats);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, bridge]);
+
+  const handleClearTranslationCache = async () => {
+    setClearingCache(true);
+    try {
+      const res = await bridge.callTool<{
+        clearedCount: number;
+        stats: TranslationCacheStats;
+      }>('app_clear_translation_cache', {});
+      if (res?.stats) setCacheStats(res.stats);
+      setTestResult(`已清空 ${res?.clearedCount ?? 0} 条本地翻译缓存`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setClearingCache(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -460,6 +493,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 )}
+
+                {/* L2 SQLite Bounded LRU Translation Cache Status & Clear */}
+                <div
+                  style={{
+                    background: 'var(--bg-2)',
+                    padding: 10,
+                    borderRadius: 8,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <div style={{ fontWeight: 600, fontSize: 12 }}>
+                      本地翻译缓存（两级有界 LRU）
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
+                      {cacheStats
+                        ? `已缓存 ${cacheStats.count} / ${cacheStats.maxEntries} 条 · 约 ${(
+                            cacheStats.approxBytes / 1024
+                          ).toFixed(1)} KB · 复用命中 ${cacheStats.totalHits} 次（${
+                            cacheStats.ttlDays
+                          } 天自动淘汰）`
+                        : '正在读取缓存统计...'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={clearingCache || !cacheStats || cacheStats.count === 0}
+                    onClick={handleClearTranslationCache}
+                  >
+                    {clearingCache ? (
+                      <Loader2 size={12} className="spin" />
+                    ) : (
+                      <Trash2 size={12} />
+                    )}
+                    清空缓存
+                  </button>
+                </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                   <button

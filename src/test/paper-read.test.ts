@@ -11,6 +11,10 @@ import { VaultEngine } from '../server/vault.js';
 import { APP_MIME_TYPE, APP_URI } from '../server/index.js';
 import { detectIdFromFilename, extractPdfFromBuffer } from '../server/pdf-extract.js';
 import {
+  TranslationCache,
+  buildTranslationCacheKey,
+} from '../server/translation-cache.js';
+import {
   buildAndSaveLayoutFromPaddleJsonl,
   extractTextReferences,
   normalizePaperLayout,
@@ -182,6 +186,20 @@ test('VaultEngine: Agentero compatibility, dedup auto-attach, merge, trash/resto
       note: '核心公式见 p.1',
     });
     assert.equal(engine.search({ query: '缩放点积注意力', scope: 'marks' }).length, 1);
+
+    // Duplicate-proof highlight recolor: saving same sentence/rects without id reuses mark id & updates color in place
+    const recolored = await engine.saveMark({
+      paperId: paper.paperId,
+      kind: 'highlight',
+      page: 1,
+      rects: [{ x: 0.1, y: 0.2, w: 0.5, h: 0.04 }],
+      text: 'Scaled Dot-Product Attention',
+      color: 'pink',
+    });
+    assert.equal(recolored.id, mark.id);
+    assert.equal(recolored.color, 'pink');
+    assert.equal(recolored.translation, '缩放点积注意力机制');
+    assert.equal(engine.listMarks(paper.paperId).length, 1);
 
     const noteBefore = engine.readNote({ paperId: paper.paperId });
     const appended = await engine.updateNote({
@@ -686,8 +704,129 @@ test('Live MCP Server over stdio: chunked PDF upload, dedup conflict, trash/rest
     assert.equal(updatedSettings.translation.provider, 'bilibili');
     assert.equal(updatedSettings.translation.bilibiliModel, 'Index-Translate-2B');
     assert.equal(updatedSettings.translationFontSize, 17);
+
+    // Verify v1.7 translation cache MCP tools
+    const cacheStatsRes = await client.callTool({
+      name: 'app_get_translation_cache_stats',
+      arguments: {},
+    });
+    const cacheStats = (
+      cacheStatsRes.structuredContent as { stats: { count: number; maxEntries: number } }
+    ).stats;
+    assert.equal(cacheStats.count, 0);
+    assert.equal(cacheStats.maxEntries, 5000);
+
+    const clearRes = await client.callTool({
+      name: 'app_clear_translation_cache',
+      arguments: {},
+    });
+    assert.equal(
+      (clearRes.structuredContent as { clearedCount: number }).clearedCount,
+      0
+    );
   } finally {
     await client.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('TranslationCache: L2 SQLite bounded LRU eviction, hit tracking, and in-flight deduplication', async () => {
+  const { root, dataDir } = makeTempWorkspace();
+  try {
+    const cache = new TranslationCache(dataDir, { maxEntries: 2 });
+    const k1 = buildTranslationCacheKey({
+      text: 'Sentence one.',
+      targetLang: 'zh-CN',
+      modelKey: 'bilibili:Index-Translate-35B-A3B',
+    });
+    const k2 = buildTranslationCacheKey({
+      text: 'Sentence two.',
+      targetLang: 'zh-CN',
+      modelKey: 'bilibili:Index-Translate-35B-A3B',
+    });
+    const k3 = buildTranslationCacheKey({
+      text: 'Sentence three.',
+      targetLang: 'zh-CN',
+      modelKey: 'bilibili:Index-Translate-35B-A3B',
+    });
+
+    // Concurrent in-flight deduplication: compute runs only once
+    let computeCalls = 0;
+    const [r1a, r1b] = await Promise.all([
+      cache.getOrCompute({
+        cacheKey: k1,
+        modelKey: 'bilibili:Index-Translate-35B-A3B',
+        compute: async () => {
+          computeCalls++;
+          await new Promise((r) => setTimeout(r, 15));
+          return {
+            translation: '第一句。',
+            providerUsed: 'Index-35B',
+            sourceText: 'Sentence one.',
+            targetLang: 'zh-CN',
+          };
+        },
+      }),
+      cache.getOrCompute({
+        cacheKey: k1,
+        modelKey: 'bilibili:Index-Translate-35B-A3B',
+        compute: async () => {
+          computeCalls++;
+          return {
+            translation: '重复调用不应发生',
+            providerUsed: 'Index-35B',
+            sourceText: 'Sentence one.',
+            targetLang: 'zh-CN',
+          };
+        },
+      }),
+    ]);
+    assert.equal(computeCalls, 1);
+    assert.equal(r1a.translation, '第一句。');
+    assert.equal(r1b.translation, '第一句。');
+
+    // Insert k2, then touch k1 so k2 becomes the LRU victim
+    await new Promise((r) => setTimeout(r, 5));
+    cache.set(
+      k2,
+      {
+        translation: '第二句。',
+        providerUsed: 'Index-35B',
+        sourceText: 'Sentence two.',
+        targetLang: 'zh-CN',
+      },
+      'bilibili:Index-Translate-35B-A3B'
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    const hit1 = cache.get(k1);
+    assert.equal(hit1?.cached, true);
+    assert.equal(hit1?.translation, '第一句。');
+
+    // Insert k3 -> capacity is 2, so k2 (oldest accessed) must be evicted while k1 and k3 remain
+    await new Promise((r) => setTimeout(r, 5));
+    cache.set(
+      k3,
+      {
+        translation: '第三句。',
+        providerUsed: 'Index-35B',
+        sourceText: 'Sentence three.',
+        targetLang: 'zh-CN',
+      },
+      'bilibili:Index-Translate-35B-A3B'
+    );
+
+    const stats = cache.getStats();
+    assert.equal(stats.count, 2);
+    assert.equal(stats.totalHits, 1);
+    assert.equal(cache.get(k2), null);
+    assert.equal(cache.get(k1)?.translation, '第一句。');
+    assert.equal(cache.get(k3)?.translation, '第三句。');
+
+    const cleared = cache.clear();
+    assert.equal(cleared.clearedCount, 2);
+    assert.equal(cache.getStats().count, 0);
+    cache.close();
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

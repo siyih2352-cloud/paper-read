@@ -668,11 +668,6 @@ export const App: React.FC = () => {
               }}
               onStartParse={handleStartParse}
               onInsertToNotes={handleInsertToNotes}
-              onSelectMark={(mk) => {
-                if (showSplit) setSplitRightTab('marks');
-                else setNarrowTab('marks');
-                showToast(mk.translation || mk.note || `p.${mk.page} 高亮`);
-              }}
               onToast={showToast}
             />
 

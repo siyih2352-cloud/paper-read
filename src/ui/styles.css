@@ -642,46 +642,40 @@ html, body, #root {
   100% { box-shadow: 0 0 0 10px rgba(37, 99, 235, 0); }
 }
 
-/* Floating Selection Toolbar & Translation Popover */
-.selection-toolbar {
-  position: fixed;
-  z-index: 50;
-  display: flex;
+/* Bottom Dock Highlight Color Dots */
+.dock-color-group {
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 3px;
-  max-width: calc(100vw - 16px);
-  padding: 4px 6px;
-  border-radius: var(--radius-md);
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
   background: var(--bg-1);
   border: 1px solid var(--border-1);
-  box-shadow: var(--shadow-lg);
 }
 
 .color-dot {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   border-radius: 50%;
   border: 1px solid rgba(0, 0, 0, 0.2);
   cursor: pointer;
   padding: 0;
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
 }
 
 .color-dot:hover {
-  transform: scale(1.15);
+  transform: scale(1.16);
+}
+
+.color-dot.active {
+  transform: scale(1.12);
+  box-shadow: 0 0 0 2px var(--bg-1), 0 0 0 3.5px var(--text-1);
 }
 
 .color-dot.yellow { background: #fde047; }
 .color-dot.green  { background: #86efac; }
 .color-dot.blue   { background: #93c5fd; }
 .color-dot.pink   { background: #f9a8d4; }
-
-.toolbar-divider {
-  width: 1px;
-  height: 18px;
-  background: var(--border-1);
-  margin: 0 3px;
-}
 
 .translation-popover {
   position: fixed;
@@ -1117,9 +1111,9 @@ html, body, #root {
 }
 
 .region-box.selected {
-  border-color: rgba(59, 130, 246, 0.45);
-  background: rgba(59, 130, 246, 0.1);
-  box-shadow: 0 0 0 1.5px rgba(59, 130, 246, 0.14);
+  border-color: rgba(100, 116, 139, 0.34);
+  background: rgba(100, 116, 139, 0.17);
+  box-shadow: none;
 }
 
 .region-box.pulsing {
@@ -1278,7 +1272,7 @@ html, body, #root {
   cursor: pointer;
 }
 
-/* Soft, calm active sentence highlight (no harsh jump/flash) */
+/* Calm neutral gray active sentence highlight (consistent with hover, no blue/underline distraction) */
 .active-sentence-layer {
   position: absolute;
   inset: 0;
@@ -1288,9 +1282,8 @@ html, body, #root {
 
 .active-sentence-rect {
   position: absolute;
-  background: rgba(59, 130, 246, 0.14);
-  border-bottom: 1.5px solid rgba(59, 130, 246, 0.45);
-  border-radius: 2px;
+  background: rgba(100, 116, 139, 0.22);
+  border-radius: 3px;
   transition: opacity 0.15s ease, background 0.15s ease;
 }
 

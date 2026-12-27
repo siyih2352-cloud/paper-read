@@ -1,7 +1,7 @@
 {
   "name": "paper-read",
   "displayName": "PaperRead",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Local-first academic paper reader and AI research knowledge base (Agentero Vault compatible) with side-pane PDF reading, highlights, instant translation, notes, and full-text citation search.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

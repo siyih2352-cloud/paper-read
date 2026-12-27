@@ -1698,9 +1698,62 @@ export class VaultEngine {
     const marksDir = path.join(absDir, 'marks');
     fs.mkdirSync(marksDir, { recursive: true });
 
+    const page = Math.max(1, Math.floor(input.page));
+    const normText = (input.text || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+      .trim();
+
+    const boundingBox = (rects: MarkRect[]) => {
+      if (!rects || rects.length === 0) return null;
+      let x1 = Infinity;
+      let y1 = Infinity;
+      let x2 = -Infinity;
+      let y2 = -Infinity;
+      for (const r of rects) {
+        x1 = Math.min(x1, r.x);
+        y1 = Math.min(y1, r.y);
+        x2 = Math.max(x2, r.x + r.w);
+        y2 = Math.max(y2, r.y + r.h);
+      }
+      return { x1, y1, x2, y2, area: Math.max(0, x2 - x1) * Math.max(0, y2 - y1) };
+    };
+
+    const rectsOverlapRatio = (a: MarkRect[], b: MarkRect[]): number => {
+      const ba = boundingBox(a);
+      const bb = boundingBox(b);
+      if (!ba || !bb || ba.area <= 0 || bb.area <= 0) return 0;
+      const ix = Math.max(0, Math.min(ba.x2, bb.x2) - Math.max(ba.x1, bb.x1));
+      const iy = Math.max(0, Math.min(ba.y2, bb.y2) - Math.max(ba.y1, bb.y1));
+      const inter = ix * iy;
+      const union = ba.area + bb.area - inter;
+      return union > 0 ? inter / union : 0;
+    };
+
+    let matchedExistingId: string | undefined = input.id;
+    if (!matchedExistingId) {
+      const pageMarks = this.listMarks(input.paperId).filter((m) => m.page === page);
+      for (const m of pageMarks) {
+        const mNorm = (m.text || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+          .trim();
+        const sameText = normText.length >= 4 && mNorm === normText;
+        const highOverlap =
+          (input.rects?.length || 0) > 0 &&
+          (m.rects?.length || 0) > 0 &&
+          rectsOverlapRatio(input.rects || [], m.rects) >= 0.72;
+        if (sameText || highOverlap) {
+          matchedExistingId = m.id;
+          break;
+        }
+      }
+    }
+
     const now = new Date().toISOString();
     const id =
-      input.id || `mk-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+      matchedExistingId ||
+      `mk-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
     const safeFileId = id.replace(/[^a-zA-Z0-9_-]/g, '');
     const filePath = path.join(marksDir, `${safeFileId}.json`);
 
@@ -1714,9 +1767,10 @@ export class VaultEngine {
       paperId: input.paperId,
       kind:
         input.kind ?? existing.kind ?? (input.translation ? 'translation' : 'highlight'),
-      page: Math.max(1, Math.floor(input.page)),
-      rects: input.rects ?? existing.rects ?? [],
-      text: input.text ?? existing.text ?? '',
+      page,
+      rects:
+        input.rects && input.rects.length > 0 ? input.rects : existing.rects ?? [],
+      text: input.text || existing.text || '',
       color: input.color ?? existing.color ?? 'yellow',
       note: input.note !== undefined ? input.note : existing.note,
       translation:

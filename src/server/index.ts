@@ -22,6 +22,11 @@ import {
   submitPaddleOcrJob,
 } from './paddle-parser.js';
 import { translateText } from './translator.js';
+import {
+  TranslationCache,
+  buildTranslationCacheKey,
+  resolveEffectiveModelKey,
+} from './translation-cache.js';
 import { VaultEngine } from './vault.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -89,6 +94,7 @@ export function createPaperReadServer(options?: {
   }
 
   const vault = new VaultEngine(dataDir, configStore.get().vaultPath);
+  const translationCache = new TranslationCache(dataDir);
   const uploadSessions = new Map<string, UploadSession>();
   const parseJobs = new Map<string, ParseJobStatus>();
   let initialScanPromise: Promise<void> | null = null;
@@ -287,7 +293,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.6.0',
+    version: '1.7.0',
   });
 
   // ---- UI Resource ----
@@ -1377,25 +1383,75 @@ export function createPaperReadServer(options?: {
     'app_translate',
     {
       title: 'Translate Excerpt',
-      description: 'Translate a selected academic excerpt using the configured translation engine.',
+      description:
+        'Translate a selected academic excerpt using the configured translation engine with bounded L2 SQLite LRU caching and in-flight deduplication.',
       inputSchema: {
         text: z.string().min(1),
         context: z.string().optional(),
         bilibili_model: z
           .enum(['Index-Translate-2B', 'Index-Translate-9B', 'Index-Translate-35B-A3B'])
           .optional(),
+        force_refresh: z.boolean().optional(),
       },
       _meta: APP_ONLY,
     },
     async (args) => {
       try {
-        const result = await translateText(
-          args.text,
-          configStore.get().translation,
-          args.context,
-          args.bilibili_model
-        );
+        const cfg = configStore.get().translation;
+        const modelKey = resolveEffectiveModelKey(cfg, args.bilibili_model);
+        const cacheKey = buildTranslationCacheKey({
+          text: args.text,
+          targetLang: cfg.targetLang || 'zh-CN',
+          modelKey,
+        });
+        const result = await translationCache.getOrCompute({
+          cacheKey,
+          modelKey,
+          forceRefresh: Boolean(args.force_refresh),
+          compute: () =>
+            translateText(args.text, cfg, args.context, args.bilibili_model),
+        });
         return okResult(result.translation, result as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_get_translation_cache_stats',
+    {
+      title: 'Get Translation Cache Stats',
+      description: 'Inspect local L2 SQLite translation cache entry count, size, and hit stats.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      try {
+        const stats = translationCache.getStats();
+        return okResult('ok', { stats });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_clear_translation_cache',
+    {
+      title: 'Clear Translation Cache',
+      description: 'Clear all entries in the local L2 SQLite translation cache.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      try {
+        const res = translationCache.clear();
+        const stats = translationCache.getStats();
+        return okResult(`Cleared ${res.clearedCount} cached translation(s).`, {
+          ...res,
+          stats,
+        });
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }

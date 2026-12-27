@@ -29,6 +29,7 @@ import {
   resolveEffectiveModelKey,
 } from './translation-cache.js';
 import { EasyScholarClient } from './easyscholar.js';
+import { PluginUpdater } from './updater.js';
 import { VaultEngine } from './vault.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -98,6 +99,7 @@ export function createPaperReadServer(options?: {
   const vault = new VaultEngine(dataDir, configStore.get().vaultPath);
   const translationCache = new TranslationCache(dataDir);
   const easyScholar = new EasyScholarClient(dataDir);
+  const updater = new PluginUpdater(configStore);
 
   const enrichPaperWithEasyScholar = async (
     paper: PaperRecord,
@@ -309,13 +311,14 @@ export function createPaperReadServer(options?: {
       notes: vault.listVaultNotes(),
       trashCount: trash.length,
       duplicateGroupCount: dupGroups.length,
+      updateStatus: updater.getStatus(),
       activeCommand,
     };
   };
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.8.0',
+    version: '1.9.0',
   });
 
   // ---- UI Resource ----
@@ -1769,6 +1772,12 @@ export function createPaperReadServer(options?: {
             secretKey: z.string().optional(),
           })
           .optional(),
+        update: z
+          .object({
+            autoUpdate: z.boolean().optional(),
+            githubProxy: z.string().optional(),
+          })
+          .optional(),
       },
       _meta: APP_ONLY,
     },
@@ -1892,6 +1901,54 @@ export function createPaperReadServer(options?: {
   );
 
   server.registerTool(
+    'app_get_update_status',
+    {
+      title: 'Get Plugin Update Status',
+      description: 'Return current PaperRead version, auto-update toggle, and latest check status.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      return okResult('ok', { status: updater.getStatus() });
+    }
+  );
+
+  server.registerTool(
+    'app_check_update',
+    {
+      title: 'Check GitHub for PaperRead Updates',
+      description:
+        'Check latest GitHub Release of siyih2352-cloud/paper-read and optionally install automatically.',
+      inputSchema: {
+        auto_install: z.boolean().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      const status = await updater.checkForUpdate({
+        manual: true,
+        autoInstall: Boolean(args?.auto_install),
+      });
+      return okResult(status.message || 'ok', { status });
+    }
+  );
+
+  server.registerTool(
+    'app_install_update',
+    {
+      title: 'Install Latest PaperRead Update',
+      description:
+        'Download, SHA-256 verify, and atomically install the latest GitHub Release bundle into the plugin directory.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      const status = await updater.installLatestUpdate();
+      return okResult(status.message || 'ok', { status });
+    }
+  );
+
+  server.registerTool(
     'app_create_note',
     {
       title: 'Create Vault Note',
@@ -1925,15 +1982,16 @@ export function createPaperReadServer(options?: {
     }
   );
 
-  return { server, vault, configStore };
+  return { server, vault, configStore, updater };
 }
 
 async function main() {
   const cli = parseCliArgs(process.argv.slice(2));
-  const { server } = createPaperReadServer({
+  const { server, updater } = createPaperReadServer({
     dataDir: cli.dataDir,
     vaultPath: cli.vault,
   });
+  updater.startBackgroundScheduler();
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

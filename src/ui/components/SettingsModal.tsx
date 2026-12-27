@@ -1,11 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { Award, Folder, Languages, Loader2, ScanText, Trash2, X } from 'lucide-react';
+import {
+  Award,
+  Download,
+  ExternalLink,
+  Folder,
+  Languages,
+  Loader2,
+  RefreshCw,
+  ScanText,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type {
   BilibiliTranslateModel,
   JournalMetrics,
   PublicPluginSettings,
   TranslateResult,
   TranslationCacheStats,
+  UpdateStatus,
 } from '../../shared/types';
 import type { PaperReadHostBridge } from '../lib/mcp';
 
@@ -17,6 +29,7 @@ interface SettingsModalProps {
   bridge: PaperReadHostBridge;
   onClose: () => void;
   onSaved: (next: PublicPluginSettings) => void;
+  onUpdateStatusChange?: (status: UpdateStatus) => void;
 }
 
 const PRESET_PADDLE_MODELS = [
@@ -32,6 +45,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   bridge,
   onClose,
   onSaved,
+  onUpdateStatusChange,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [vaultPath, setVaultPath] = useState(settings.vaultPath);
@@ -71,12 +85,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [esTesting, setEsTesting] = useState(false);
   const [esTestResult, setEsTestResult] = useState<string | null>(null);
 
+  // Auto-update config & live status
+  const [autoUpdate, setAutoUpdate] = useState(settings.update?.autoUpdate !== false);
+  const [githubProxy, setGithubProxy] = useState(settings.update?.githubProxy || '');
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
   const [cacheStats, setCacheStats] = useState<TranslationCacheStats | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeTab !== 'vault') return;
+    let cancelled = false;
+    bridge
+      .callTool<{ status: UpdateStatus }>('app_get_update_status', {})
+      .then((res) => {
+        if (!cancelled && res?.status) {
+          setUpdateStatus(res.status);
+          onUpdateStatusChange?.(res.status);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, bridge, onUpdateStatusChange]);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setError(null);
+    try {
+      // Persist current proxy/toggle before checking
+      await bridge.callTool('app_update_settings', {
+        update: { autoUpdate, githubProxy: githubProxy.trim() },
+      });
+      const res = await bridge.callTool<{ status: UpdateStatus }>('app_check_update', {
+        auto_install: false,
+      });
+      if (res?.status) {
+        setUpdateStatus(res.status);
+        onUpdateStatusChange?.(res.status);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    setError(null);
+    try {
+      await bridge.callTool('app_update_settings', {
+        update: { autoUpdate, githubProxy: githubProxy.trim() },
+      });
+      const res = await bridge.callTool<{ status: UpdateStatus }>('app_install_update', {});
+      if (res?.status) {
+        setUpdateStatus(res.status);
+        onUpdateStatusChange?.(res.status);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
 
   useEffect(() => {
     if (activeTab !== 'translation') return;
@@ -192,6 +271,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...(Object.keys(easyscholarPatch).length > 0
             ? { easyscholar: easyscholarPatch }
             : {}),
+          update: {
+            autoUpdate,
+            githubProxy: githubProxy.trim(),
+          },
         }
       );
       onSaved(res.settings);
@@ -327,6 +410,138 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="field-hint">
                     例如填写 llm 或 bio/asthma，新导入的论文将默认归档到该子目录下。
                   </div>
+                </div>
+
+                {/* Auto-Update Settings Block */}
+                <div
+                  style={{
+                    background: 'var(--bg-2)',
+                    padding: 12,
+                    borderRadius: 8,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 9,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+                      插件自动更新（GitHub Releases）
+                    </span>
+                    <span className="badge">
+                      当前 v{updateStatus?.currentVersion || '1.9.0'}
+                    </span>
+                  </div>
+
+                  <label
+                    style={{
+                      fontSize: 12,
+                      color: 'var(--text-1)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 7,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={autoUpdate}
+                      onChange={(e) => setAutoUpdate(e.target.checked)}
+                    />
+                    自动检查并后台更新至 GitHub 最新正式版本（关闭后彻底停止自动联网检查）
+                  </label>
+
+                  <div>
+                    <label className="field-label" style={{ fontSize: 11.5 }}>
+                      GitHub 下载代理前缀（可选，留空直连）
+                    </label>
+                    <input
+                      className="input"
+                      value={githubProxy}
+                      onChange={(e) => setGithubProxy(e.target.value)}
+                      placeholder="留空直连，国内可填如 https://ghfast.top"
+                    />
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={checkingUpdate || installingUpdate}
+                      onClick={handleCheckUpdate}
+                    >
+                      {checkingUpdate ? (
+                        <Loader2 size={12} className="spin" />
+                      ) : (
+                        <RefreshCw size={12} />
+                      )}
+                      立即检查更新
+                    </button>
+
+                    {updateStatus?.state === 'available' && updateStatus.bundleUrl && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={installingUpdate || !updateStatus.canSelfUpdate}
+                        onClick={handleInstallUpdate}
+                      >
+                        {installingUpdate ? (
+                          <Loader2 size={12} className="spin" />
+                        ) : (
+                          <Download size={12} />
+                        )}
+                        立即更新至 v{updateStatus.latestVersion}
+                      </button>
+                    )}
+
+                    {updateStatus?.releaseUrl && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => bridge.openExternalLink(updateStatus.releaseUrl!)}
+                      >
+                        <ExternalLink size={12} /> 查看更新说明
+                      </button>
+                    )}
+                  </div>
+
+                  {updateStatus?.message && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color:
+                          updateStatus.state === 'error'
+                            ? 'var(--danger)'
+                            : updateStatus.state === 'updated_pending_reload'
+                              ? 'var(--success)'
+                              : 'var(--text-2)',
+                      }}
+                    >
+                      {updateStatus.message}
+                    </div>
+                  )}
+
+                  {updateStatus?.lastCheckedAt && (
+                    <div className="field-hint" style={{ marginTop: 0 }}>
+                      上次检查：{new Date(updateStatus.lastCheckedAt).toLocaleString()}
+                      {!updateStatus.canSelfUpdate
+                        ? ' · 当前运行在源码目录，请通过 npm run deploy 更新'
+                        : ''}
+                    </div>
+                  )}
                 </div>
               </>
             )}

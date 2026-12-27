@@ -4,6 +4,8 @@ import {
   ArrowLeft,
   BookOpen,
   Columns2,
+  Download,
+  ExternalLink,
   FileText,
   Highlighter,
   Image,
@@ -11,6 +13,7 @@ import {
   Plus,
   Settings,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   BootstrapPayload,
@@ -20,6 +23,7 @@ import type {
   PaperRecord,
   ParseJobStatus,
   PublicPluginSettings,
+  UpdateStatus,
   VaultNoteSummary,
 } from '../shared/types';
 import {
@@ -61,6 +65,9 @@ export const App: React.FC = () => {
   const [trashCount, setTrashCount] = useState(0);
   const [duplicateGroupCount, setDuplicateGroupCount] = useState(0);
   const [agenteroCatalogDetected, setAgenteroCatalogDetected] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [dismissedUpdateBanner, setDismissedUpdateBanner] = useState(false);
+  const [installingFromBanner, setInstallingFromBanner] = useState(false);
   const [booting, setBooting] = useState(true);
 
   // Navigation state
@@ -153,6 +160,9 @@ export const App: React.FC = () => {
     setTrashCount(payload.trashCount || 0);
     setDuplicateGroupCount(payload.duplicateGroupCount || 0);
     setAgenteroCatalogDetected(Boolean(payload.agenteroCatalogDetected));
+    if (payload.updateStatus) {
+      setUpdateStatus(payload.updateStatus);
+    }
     setBooting(false);
   }, []);
 
@@ -539,6 +549,64 @@ export const App: React.FC = () => {
         </div>
       </header>
 
+      {/* Subtle dismissible auto-update banner */}
+      {!dismissedUpdateBanner &&
+        updateStatus &&
+        (updateStatus.state === 'updated_pending_reload' ||
+          (updateStatus.state === 'available' && updateStatus.autoUpdate)) && (
+          <div className="update-banner">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Download size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+              {updateStatus.state === 'updated_pending_reload'
+                ? `PaperRead 已自动更新至 v${updateStatus.installedVersion || updateStatus.latestVersion}，刷新 MCP 服务或重开 Antigravity 后生效`
+                : `发现 PaperRead 新版本 v${updateStatus.latestVersion}`}
+            </span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+              {updateStatus.state === 'available' &&
+                updateStatus.canSelfUpdate &&
+                updateStatus.bundleUrl && (
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={installingFromBanner}
+                    onClick={async () => {
+                      setInstallingFromBanner(true);
+                      try {
+                        const res = await bridge.callTool<{ status: UpdateStatus }>(
+                          'app_install_update',
+                          {}
+                        );
+                        if (res?.status) setUpdateStatus(res.status);
+                      } catch (err) {
+                        showToast(
+                          `更新失败：${err instanceof Error ? err.message : String(err)}`
+                        );
+                      } finally {
+                        setInstallingFromBanner(false);
+                      }
+                    }}
+                  >
+                    {installingFromBanner ? '更新中…' : '立即更新'}
+                  </button>
+                )}
+              {updateStatus.releaseUrl && (
+                <button
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => bridge.openExternalLink(updateStatus.releaseUrl!)}
+                >
+                  <ExternalLink size={11} /> 更新说明
+                </button>
+              )}
+              <button
+                className="btn btn-ghost btn-icon btn-sm"
+                onClick={() => setDismissedUpdateBanner(true)}
+                title="关闭提示"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
+
       {/* Clean second row in narrow side-pane mode so title & tabs never crowd or clip */}
       {view === 'paper' && activePaper && !showSplit && (
         <div className="narrow-subbar">
@@ -813,6 +881,10 @@ export const App: React.FC = () => {
           initialTab={settingsTab}
           bridge={bridge}
           onClose={() => setShowSettings(false)}
+          onUpdateStatusChange={(st) => {
+            setUpdateStatus(st);
+            if (st.state === 'updated_pending_reload') setDismissedUpdateBanner(false);
+          }}
           onSaved={async (next) => {
             setSettings(next);
             setShowSettings(false);

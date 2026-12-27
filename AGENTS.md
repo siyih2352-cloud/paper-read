@@ -34,8 +34,19 @@ npm run typecheck && npm run build && npm test
 # Install updated plugin into ~/.gemini/config/plugins/paper-read
 npm run install:plugin
 
+# Package self-contained release tarball + SHA256SUMS.txt into release-dist/
+npm run package:release
+
 # Full build + test + install in one command
 npm run deploy
 ```
 
 After `npm run install:plugin`, hot-reload the running Antigravity MCP server (`paper-read_paper-read`) via `RefreshMcpServers` (or **MCP Servers** settings) and reopen the PaperRead pane.
+
+## Release & Changelog Convention (Mandatory)
+
+For **every** major/minor release (`vX.Y.0` or `vX.Y.Z`):
+1. Bump `version` in `package.json`, `plugin/plugin.json`, and `src/server/index.ts`.
+2. Add a bilingual (Chinese + English) entry at the top of `CHANGELOG.md` under `## [X.Y.Z] - YYYY-MM-DD` grouped by `Added / Changed / Fixed`.
+3. Run `npm run deploy` and `npm run package:release` to verify tests and generate `release-dist/paper-read-bundle.tar.gz` + `release-dist/SHA256SUMS.txt`.
+4. Push `main` and publish the GitHub Release (`vX.Y.Z`) with the matching bilingual release notes from `CHANGELOG.md` and the attached `paper-read-bundle.tar.gz` + `SHA256SUMS.txt` assets (also automated by `.github/workflows/release.yml` on `v*` tag push) so all installed plugins can auto-update seamlessly.

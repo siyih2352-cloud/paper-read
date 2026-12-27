@@ -16,7 +16,7 @@ Sentence translation · Figure parsing · Markdown notes · Page-cited AI answer
 
 [简体中文](./README.md) | **English**
 
-[Features](#-features) · [AI Collaboration](#-ai-collaboration) · [Quick Start](#-quick-start) · [Configuration](#-configuration) · [FAQ](#-faq)
+[Features](#-features) · [AI Collaboration](#-ai-collaboration) · [Quick Start](#-quick-start) · [Configuration](#-configuration) · [Changelog](./CHANGELOG.md) · [FAQ](#-faq)
 
 <img src="./docs/screenshots/gallery.png" width="100%" alt="PaperRead reader with figure gallery" />
 
@@ -108,6 +108,7 @@ Enable extras as needed in the plugin's Settings:
 | OpenAI-compatible API / Ollama | Your own endpoint and key |
 | Layout parsing (PaddleOCR-VL-1.5) | [Baidu AI Studio](https://aistudio.baidu.com/overview) Access Token |
 | Journal metrics | [EasyScholar](https://www.easyscholar.cc/console/user/open) SecretKey |
+| Auto-update | Enabled by default via GitHub Releases (toggleable, optional proxy) |
 
 ## 🗂 Library Structure
 

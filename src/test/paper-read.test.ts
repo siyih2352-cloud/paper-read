@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,6 +16,13 @@ import {
   buildTranslationCacheKey,
 } from '../server/translation-cache.js';
 import { parseEasyScholarResponse } from '../server/easyscholar.js';
+import { ConfigStore } from '../server/config.js';
+import {
+  PluginUpdater,
+  applyGithubProxy,
+  compareSemver,
+  parseSha256Sums,
+} from '../server/updater.js';
 import {
   buildAndSaveLayoutFromPaddleJsonl,
   extractTextReferences,
@@ -771,6 +779,28 @@ test('Live MCP Server over stdio: chunked PDF upload, dedup conflict, trash/rest
       (clearRes.structuredContent as { clearedCount: number }).clearedCount,
       0
     );
+
+    // Verify v1.9 auto-update toggle & proxy persistence via MCP tools
+    await client.callTool({
+      name: 'app_update_settings',
+      arguments: {
+        update: {
+          autoUpdate: false,
+          githubProxy: 'https://ghfast.top',
+        },
+      },
+    });
+    const updStatusRes = await client.callTool({
+      name: 'app_get_update_status',
+      arguments: {},
+    });
+    const updStatus = (
+      updStatusRes.structuredContent as {
+        status: { autoUpdate: boolean; githubProxy: string };
+      }
+    ).status;
+    assert.equal(updStatus.autoUpdate, false);
+    assert.equal(updStatus.githubProxy, 'https://ghfast.top');
   } finally {
     await client.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -873,6 +903,95 @@ test('TranslationCache: L2 SQLite bounded LRU eviction, hit tracking, and in-fli
     assert.equal(cleared.clearedCount, 2);
     assert.equal(cache.getStats().count, 0);
     cache.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('PluginUpdater: semver, checksum verification, atomic tarball install, and symlink safety', () => {
+  assert.equal(compareSemver('v1.9.0', '1.8.0'), 1);
+  assert.equal(compareSemver('1.9.0', 'v1.9.0'), 0);
+  assert.equal(compareSemver('1.8.9', '1.9.0'), -1);
+  assert.equal(
+    applyGithubProxy(
+      'https://github.com/siyih2352-cloud/paper-read/releases/download/v1.9.0/paper-read-bundle.tar.gz',
+      'https://ghfast.top/'
+    ),
+    'https://ghfast.top/https://github.com/siyih2352-cloud/paper-read/releases/download/v1.9.0/paper-read-bundle.tar.gz'
+  );
+  assert.equal(
+    parseSha256Sums(
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  paper-read-bundle.tar.gz\n'
+    ),
+    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  );
+
+  const { root, dataDir } = makeTempWorkspace();
+  try {
+    const installedDir = path.join(root, 'installed-plugin');
+    const externalNm = path.join(root, 'dev-node-modules');
+    fs.mkdirSync(path.join(installedDir, 'dist', 'server'), { recursive: true });
+    fs.mkdirSync(path.join(installedDir, 'dist', 'ui'), { recursive: true });
+    fs.mkdirSync(externalNm, { recursive: true });
+    fs.writeFileSync(path.join(externalNm, 'keep.txt'), 'must-not-be-deleted');
+    fs.symlinkSync(externalNm, path.join(installedDir, 'node_modules'), 'dir');
+    fs.writeFileSync(
+      path.join(installedDir, 'plugin.json'),
+      JSON.stringify({ name: 'paper-read', version: '1.8.0' })
+    );
+    fs.writeFileSync(path.join(installedDir, 'mcp_config.json'), '{}');
+    fs.writeFileSync(path.join(installedDir, 'dist', 'server', 'index.js'), '// v1.8.0');
+    fs.writeFileSync(path.join(installedDir, 'dist', 'ui', 'index.html'), '<html>v1.8.0</html>');
+
+    // Create a valid v1.9.0 update bundle tarball
+    const srcBundle = path.join(root, 'bundle-src');
+    fs.mkdirSync(path.join(srcBundle, 'dist', 'server'), { recursive: true });
+    fs.mkdirSync(path.join(srcBundle, 'dist', 'ui'), { recursive: true });
+    fs.mkdirSync(path.join(srcBundle, 'node_modules', 'dummy'), { recursive: true });
+    fs.writeFileSync(
+      path.join(srcBundle, 'plugin.json'),
+      JSON.stringify({ name: 'paper-read', version: '1.9.0' })
+    );
+    fs.writeFileSync(path.join(srcBundle, 'mcp_config.json'), '{"v":"1.9.0"}');
+    fs.writeFileSync(path.join(srcBundle, 'dist', 'server', 'index.js'), '// v1.9.0');
+    fs.writeFileSync(path.join(srcBundle, 'dist', 'ui', 'index.html'), '<html>v1.9.0</html>');
+    fs.writeFileSync(path.join(srcBundle, 'node_modules', 'dummy', 'index.js'), 'export {};');
+
+    const tarPath = path.join(root, 'paper-read-bundle.tar.gz');
+    execFileSync('tar', ['-czf', tarPath, '-C', srcBundle, '.']);
+    const tarBuf = fs.readFileSync(tarPath);
+    const validSha = crypto.createHash('sha256').update(tarBuf).digest('hex');
+
+    const cfgStore = new ConfigStore(dataDir);
+    const updater = new PluginUpdater(cfgStore, { pluginRoot: installedDir });
+    assert.equal(updater.getStatus().canSelfUpdate, true);
+    assert.equal(updater.getStatus().currentVersion, '1.8.0');
+
+    // 1. Tampered SHA-256 must abort BEFORE modifying installed files
+    assert.throws(
+      () => updater.installFromTarballBuffer(tarBuf, '0'.repeat(64)),
+      /SHA-256/
+    );
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(installedDir, 'plugin.json'), 'utf8')).version,
+      '1.8.0'
+    );
+
+    // 2. Valid SHA-256 installs atomically & preserves original symlink target
+    const nextVer = updater.installFromTarballBuffer(tarBuf, validSha);
+    assert.equal(nextVer, '1.9.0');
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(installedDir, 'plugin.json'), 'utf8')).version,
+      '1.9.0'
+    );
+    assert.equal(
+      fs.readFileSync(path.join(installedDir, 'dist', 'ui', 'index.html'), 'utf8'),
+      '<html>v1.9.0</html>'
+    );
+    assert.equal(
+      fs.readFileSync(path.join(externalNm, 'keep.txt'), 'utf8'),
+      'must-not-be-deleted'
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

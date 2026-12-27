@@ -211,12 +211,44 @@ export interface EasyScholarConfig {
   secretKey: string;
 }
 
+export interface UpdateConfig {
+  autoUpdate: boolean;
+  githubProxy: string;
+  lastCheckedAt?: string;
+}
+
+export interface UpdateStatus {
+  currentVersion: string;
+  autoUpdate: boolean;
+  githubProxy: string;
+  state:
+    | 'idle'
+    | 'checking'
+    | 'up_to_date'
+    | 'available'
+    | 'downloading'
+    | 'updated_pending_reload'
+    | 'error';
+  latestVersion?: string;
+  releaseUrl?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  bundleUrl?: string;
+  checksumUrl?: string;
+  lastCheckedAt?: string;
+  installedVersion?: string;
+  canSelfUpdate: boolean;
+  message?: string;
+  error?: string;
+}
+
 export interface PluginSettings {
   vaultPath: string;
   defaultTopic: string;
   translation: TranslationConfig;
   parser: ParserConfig;
   easyscholar: EasyScholarConfig;
+  update: UpdateConfig;
   translationFontSize?: number;
   lastOpenedPaperId?: string;
   lastOpenedPage?: number;
@@ -273,6 +305,7 @@ export interface BootstrapPayload {
   notes: VaultNoteSummary[];
   trashCount: number;
   duplicateGroupCount: number;
+  updateStatus?: UpdateStatus;
   activeCommand?: {
     paperId?: string;
     notePath?: string;

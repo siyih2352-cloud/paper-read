@@ -1,0 +1,75 @@
+name: Release PaperRead
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag name to package and release (e.g. v1.9.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (22.x with node:sqlite)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.14.0'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck, build, and test
+        run: npm run typecheck && npm run build && npm test
+
+      - name: Package self-contained plugin release bundle
+        run: npm run package:release
+
+      - name: Extract version release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          node -e "
+            const fs = require('fs');
+            const ver = process.argv[1];
+            const md = fs.existsSync('CHANGELOG.md') ? fs.readFileSync('CHANGELOG.md', 'utf8') : '';
+            const escaped = ver.replace(/[.*+?^$\{\}()|[\]\\\]/g, '\\\\$&');
+            const re = new RegExp('^## \\\\[' + escaped + '\\\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\\\[|\\Z)', 'm');
+            const m = md.match(re);
+            const body = m && m[1].trim()
+              ? m[1].trim()
+              : 'Release ' + ver + '. See CHANGELOG.md for details.';
+            fs.writeFileSync('release-dist/RELEASE_NOTES.md', body + '\\n', 'utf8');
+          " "$VER"
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.notes.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "PaperRead ${TAG}" --notes-file release-dist/RELEASE_NOTES.md
+            gh release upload "$TAG" release-dist/paper-read-bundle.tar.gz release-dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              --title "PaperRead ${TAG}" \
+              --notes-file release-dist/RELEASE_NOTES.md \
+              release-dist/paper-read-bundle.tar.gz \
+              release-dist/SHA256SUMS.txt
+          fi

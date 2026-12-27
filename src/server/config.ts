@@ -44,6 +44,10 @@ export function getDefaultSettings(): PluginSettings {
     easyscholar: {
       secretKey: process.env.EASYSCHOLAR_SECRET_KEY || '',
     },
+    update: {
+      autoUpdate: true,
+      githubProxy: '',
+    },
     translationFontSize: 14,
   };
 }
@@ -102,6 +106,20 @@ export class ConfigStore {
                 ? raw.easyscholar.secretKey
                 : defaults.easyscholar.secretKey,
           },
+          update: {
+            autoUpdate:
+              typeof raw.update?.autoUpdate === 'boolean'
+                ? raw.update.autoUpdate
+                : defaults.update.autoUpdate,
+            githubProxy:
+              typeof raw.update?.githubProxy === 'string'
+                ? raw.update.githubProxy.trim()
+                : defaults.update.githubProxy,
+            lastCheckedAt:
+              typeof raw.update?.lastCheckedAt === 'string'
+                ? raw.update.lastCheckedAt
+                : undefined,
+          },
         };
       }
     } catch {
@@ -159,6 +177,11 @@ export class ConfigStore {
         secretKeyMasked: maskSecret(esKey),
         hasSecretKey: esKey.length > 0,
       },
+      update: {
+        autoUpdate: s.update?.autoUpdate !== false,
+        githubProxy: s.update?.githubProxy || '',
+        lastCheckedAt: s.update?.lastCheckedAt,
+      },
     };
   }
 
@@ -189,6 +212,11 @@ export class ConfigStore {
     };
     easyscholar?: {
       secretKey?: string; // undefined preserves existing; "" clears
+    };
+    update?: {
+      autoUpdate?: boolean;
+      githubProxy?: string;
+      lastCheckedAt?: string;
     };
   }): PluginSettings {
     const cur = this.settings;
@@ -262,6 +290,20 @@ export class ConfigStore {
           patch.easyscholar?.secretKey !== undefined
             ? patch.easyscholar.secretKey.trim()
             : cur.easyscholar?.secretKey || '',
+      },
+      update: {
+        autoUpdate:
+          patch.update?.autoUpdate !== undefined
+            ? Boolean(patch.update.autoUpdate)
+            : cur.update?.autoUpdate !== false,
+        githubProxy:
+          patch.update?.githubProxy !== undefined
+            ? patch.update.githubProxy.trim()
+            : cur.update?.githubProxy || '',
+        lastCheckedAt:
+          patch.update?.lastCheckedAt !== undefined
+            ? patch.update.lastCheckedAt
+            : cur.update?.lastCheckedAt,
       },
     };
     this.settings = next;

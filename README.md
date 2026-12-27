@@ -16,7 +16,7 @@
 
 **简体中文** | [English](./README.en.md)
 
-[功能](#-功能) · [AI 协作](#-ai-协作) · [快速开始](#-快速开始) · [配置](#-配置) · [常见问题](#-常见问题)
+[功能](#-功能) · [AI 协作](#-ai-协作) · [快速开始](#-快速开始) · [配置](#-配置) · [更新日志](./CHANGELOG.md) · [常见问题](#-常见问题)
 
 <img src="./docs/screenshots/gallery.png" width="100%" alt="PaperRead 论文阅读与图表展览格" />
 
@@ -108,6 +108,7 @@ npm run deploy
 | OpenAI 兼容接口 / Ollama | 自备服务地址与 Key |
 | 版面解析（PaddleOCR-VL-1.5） | [百度 AI Studio](https://aistudio.baidu.com/overview) Access Token |
 | 期刊指标 | [EasyScholar](https://www.easyscholar.cc/console/user/open) SecretKey |
+| 自动更新 | 默认开启（跟踪 GitHub Releases，可关闭并支持代理前缀） |
 
 ## 🗂 文献库结构
 

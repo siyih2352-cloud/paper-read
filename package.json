@@ -1,6 +1,6 @@
 {
   "name": "paper-read",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -17,6 +17,7 @@
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
     "test": "node --test dist/test/*.test.js",
     "install:plugin": "node scripts/install-plugin.mjs",
+    "package:release": "node scripts/package-release.mjs",
     "deploy": "npm run typecheck && npm run build && npm test && npm run install:plugin"
   },
   "dependencies": {

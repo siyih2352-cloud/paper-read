@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to **PaperRead** are documented in this file.  
+所有重要版本更新均记录在此文件中（格式遵循 [Keep a Changelog](https://keepachangelog.com/) 与 [SemVer](https://semver.org/)）。
+
+---
+
+## [1.9.0] - 2026-12-27
+
+### 新增 / Added
+- **GitHub 自动更新系统 / Auto-Update from GitHub Releases**：插件支持后台静默检测并自动更新至 GitHub 最新正式 Release（启动延迟 15 秒检查，之后每 6 小时检查一次），下载后经 `SHA256SUMS.txt` 校验并原子替换插件文件（绝不触碰 `~/PaperRead` 文献库与本地配置，失败自动回滚）。
+- **设置页更新控制 / Update Controls in Settings**：可在「设置 → Vault 通用」中一键关闭或开启自动更新、配置可选 GitHub 下载代理前缀（适配国内网络加速），并随时点击「立即检查更新 / 立即更新」及查看更新日志。
+- **顶部轻提示条 / Dismissible Update Banner**：后台自动更新完成后在界面顶部给出轻提示，提醒刷新 MCP 服务或重开 Antigravity 生效。
+- **自动化发布流水线与更新日志 / Release Pipeline & Changelog**：新增 `scripts/package-release.mjs`、`.github/workflows/release.yml`（打 `v*` 标签时自动编译测试、打包 `paper-read-bundle.tar.gz` 与 `SHA256SUMS.txt` 并从 `CHANGELOG.md` 提取中英双语更新说明发布 GitHub Release）以及本 `CHANGELOG.md`。
+
+---
+
+## [1.8.0] - 2026-12-27
+
+### 新增 / Added
+- **真实文件夹分类管理 / Folder Classification CRUD**：文库侧边栏与窄屏筛选条支持新建文件夹（含嵌套子路径如 `bio/asthma`）、重命名、删除空文件夹，以及每篇论文一键移动到指定文件夹，直接映射 `papers/<folder>/` 真实目录。
+- **EasyScholar 期刊指标集成 / EasyScholar Journal Metrics**：在「设置 → 期刊指标」中支持配置 EasyScholar SecretKey（附测试查询与按期刊名 30 天本地 SQLite 缓存）；导入论文或联网重拉元数据时自动补全影响因子（IF）、中科院分区、Top、JCR、CCF、核心目录与预警状态，写入 `NOTES.md` 并在论文卡片展示徽章，新增按影响因子 / 发表年份 / 标题排序。
+- **GitHub 主页截图与英文文档 / Showcase Screenshots & English README**：新增裁剪优化后的三张核心界面截图与独立英文主页 `README.en.md`。
+
+### 变更 / Changed
+- **独立回收站目录 / Standalone Trash Path**：软删除目录由 `.agentero/.trash/` 迁移至 `.paperread/.trash/`，同时保持对旧 `.agentero/.trash/` 残留条目的向后兼容读取与恢复。
+
+---
+
+## [1.7.0] - 2026-12-27
+
+### 新增 / Added
+- **两级有界 LRU 翻译缓存 / Two-Tier Bounded LRU Translation Cache**：前端内存 200 条 LRU + 后端 SQLite 持久化 5,000 条（30 天 TTL 自动淘汰）+ 并发请求合并；底部栏新增「重译」按钮，设置页展示缓存条数/体积/命中率并支持一键清空。
+- **防重复高亮与原地换色 / Deduplicated Highlighting**：`saveMark` 按归一化文本与坐标 IoU（≥ 0.72）自动去重，底部精读栏 4 色荧光笔支持点异色原地换色、再次点击同色取消高亮。
+
+### 优化 / Changed
+- **柔和灰底选中与零弹窗交互 / Calm Gray Selection & Zero Floating Popups**：移除选中句/段的蓝色底色与下划线，彻底删除正文悬浮工具条；按句单击、按段单击、拖拽划词与点击图表全部统一进入底部精读栏。
+
+---
+
+## [1.6.0] - 2026-12-27
+
+### 新增 / Added
+- **开源项目化首版发布 / Initial Open-Source Release**：独立工程化并开源至 GitHub（MIT 协议），涵盖原生 Antigravity MCP App 侧边栏阅读器、Bilibili Index-Translate（2B / 9B / 35B）免费翻译、百度 PaddleOCR 多面板图表瀑布流展览格、左侧可折叠多级目录、触摸板 60fps 双指缩放与 Agentero Vault 兼容知识库。
+- **极简单色侧边栏图标 / Minimal Monochrome Sidebar Icon**：更换为自适应深浅色主题的翻开书页线条 SVG 图标。
+- **无遮挡图表跳转 / Non-Obstructive Figure Jumps**：移除正文上的悬浮 Figure 标签，将当前句/段提及的图表跳转收口至底部精读栏。

@@ -32,7 +32,7 @@ Sentence translation · Figure parsing · Markdown notes · Page-cited AI answer
 
 | Feature | Description |
 |---|---|
-| **Sentence reading** | Preview by sentence or paragraph; click or select to translate in the bottom dock, step through sentences, extend across pages |
+| **Sentence reading** | Preview by word, sentence, or paragraph (double-click any word in sentence mode); use `+ Append` or `Shift+click` to stitch split fragments across columns/pages |
 | **Highlighter** | Four colors; click to switch or remove |
 | **Translation engines** | Index-Translate by default (2B / 9B / 35B), or any OpenAI-compatible API or Ollama |
 | **Smart TOC** | Multi-level outline built from PDF bookmarks and font hierarchy |

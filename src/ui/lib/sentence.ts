@@ -693,3 +693,166 @@ export function extractClickedParagraphBlock(params: {
     },
   };
 }
+
+export interface ClickedWordResult {
+  word: string;
+  rects: MarkRect[];
+  context?: string;
+}
+
+const LATIN_WORD_CHAR_RE = /[A-Za-z0-9'\u2019\u2013-]/;
+const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf]/;
+
+export function findWordSpanAtOffset(
+  text: string,
+  offset: number
+): { word: string; start: number; end: number } | null {
+  if (!text) return null;
+  let pos = Math.max(0, Math.min(text.length - 1, offset));
+  // If caret landed right after a word (e.g. on space/punctuation), nudge 1 char left
+  if (
+    !LATIN_WORD_CHAR_RE.test(text[pos]) &&
+    !CJK_CHAR_RE.test(text[pos]) &&
+    pos > 0 &&
+    (LATIN_WORD_CHAR_RE.test(text[pos - 1]) || CJK_CHAR_RE.test(text[pos - 1]))
+  ) {
+    pos = pos - 1;
+  }
+
+  const ch = text[pos];
+  if (!ch) return null;
+
+  if (LATIN_WORD_CHAR_RE.test(ch)) {
+    let start = pos;
+    let end = pos + 1;
+    while (start > 0 && LATIN_WORD_CHAR_RE.test(text[start - 1])) start--;
+    while (end < text.length && LATIN_WORD_CHAR_RE.test(text[end])) end++;
+    // Trim dangling hyphens or apostrophes at word edges
+    while (start < end && /['\u2019\u2013-]/.test(text[start])) start++;
+    while (end > start && /['\u2019\u2013-]/.test(text[end - 1])) end--;
+    if (end <= start) return null;
+    const word = text.slice(start, end);
+    if (!/[A-Za-z0-9]/.test(word)) return null;
+    return { word, start, end };
+  }
+
+  if (CJK_CHAR_RE.test(ch)) {
+    const SegCtor = (
+      Intl as unknown as {
+        Segmenter?: new (
+          locale: string,
+          opts: { granularity: string }
+        ) => { segment: (s: string) => Iterable<{ segment: string; index: number }> };
+      }
+    ).Segmenter;
+    if (SegCtor) {
+      try {
+        const seg = new SegCtor('zh', { granularity: 'word' });
+        for (const part of seg.segment(text)) {
+          const s = part.index;
+          const e = s + part.segment.length;
+          if (pos >= s && pos < e) {
+            const w = part.segment.trim();
+            if (w) return { word: w, start: s, end: e };
+          }
+        }
+      } catch {
+        // fall through to single-char fallback
+      }
+    }
+    return { word: ch, start: pos, end: pos + 1 };
+  }
+
+  return null;
+}
+
+/**
+ * Locate the exact word under (clientX, clientY) inside a PDF.js .textLayer
+ * using caretRangeFromPoint, returning tight character-level rects and optional
+ * surrounding sentence context for accurate academic term translation.
+ */
+export function extractClickedWord(params: {
+  pageEl: HTMLElement;
+  pageNum: number;
+  clientX: number;
+  clientY: number;
+  region?: PaperRegion;
+  regionsById?: Map<string, PaperRegion>;
+  includeContext?: boolean;
+}): ClickedWordResult | null {
+  const { pageEl, pageNum, clientX, clientY, region, regionsById, includeContext } = params;
+  const textLayer = pageEl.querySelector<HTMLElement>('.textLayer');
+  if (!textLayer) return null;
+
+  const caret = getCaretPositionFromPoint(clientX, clientY);
+  if (!caret) return null;
+
+  let textNode: Text | null = null;
+  let offset = caret.offset;
+  if (caret.node.nodeType === Node.TEXT_NODE) {
+    textNode = caret.node as Text;
+  } else if (caret.node instanceof HTMLElement && textLayer.contains(caret.node)) {
+    const child = caret.node.firstChild;
+    if (child && child.nodeType === Node.TEXT_NODE) {
+      textNode = child as Text;
+      offset = Math.min(offset, (textNode.nodeValue || '').length);
+    }
+  }
+  if (!textNode || !textLayer.contains(textNode)) return null;
+
+  const raw = textNode.nodeValue || '';
+  const span = findWordSpanAtOffset(raw, offset);
+  if (!span) return null;
+
+  const pageRect = pageEl.getBoundingClientRect();
+  if (pageRect.width <= 0 || pageRect.height <= 0) return null;
+
+  let rects: MarkRect[] = [];
+  try {
+    const range = document.createRange();
+    range.setStart(textNode, span.start);
+    range.setEnd(textNode, span.end);
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 1 && r.height > 1
+    );
+    // Reject hits when cursor is far away from the word's actual bounding box (e.g. blank margin)
+    const nearCursor = clientRects.some(
+      (r) =>
+        clientX >= r.left - 8 &&
+        clientX <= r.right + 8 &&
+        clientY >= r.top - 6 &&
+        clientY <= r.bottom + 6
+    );
+    if (!nearCursor) return null;
+
+    rects = mergeLineRects(
+      clientRects.map((r) => ({
+        x: Math.max(0, (r.left - pageRect.left) / pageRect.width),
+        y: Math.max(0, (r.top - pageRect.top) / pageRect.height),
+        w: Math.min(1, r.width / pageRect.width),
+        h: Math.min(1, r.height / pageRect.height),
+      }))
+    );
+  } catch {
+    return null;
+  }
+
+  if (rects.length === 0) return null;
+
+  let context: string | undefined;
+  if (includeContext && regionsById) {
+    const sentRes = extractClickedSentenceGroup({
+      pageEl,
+      pageNum,
+      clientX,
+      clientY,
+      region,
+      regionsById,
+    });
+    if (sentRes) {
+      context = sentRes.group.items[sentRes.activeIndex]?.text;
+    }
+  }
+
+  return { word: span.word, rects, context };
+}

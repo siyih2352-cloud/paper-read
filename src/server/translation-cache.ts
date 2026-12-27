@@ -44,11 +44,17 @@ export function buildTranslationCacheKey(params: {
   text: string;
   targetLang: string;
   modelKey: string;
+  context?: string;
 }): string {
   const norm = normalizeTextForCache(params.text);
+  const wordCount = norm.split(/\s+/).filter(Boolean).length;
+  const ctxKey =
+    wordCount <= 2 && params.context?.trim()
+      ? `::ctx:${normalizeTextForCache(params.context).slice(0, 100)}`
+      : '';
   return crypto
     .createHash('sha256')
-    .update(`${params.targetLang || 'zh-CN'}::${params.modelKey}::${norm}`)
+    .update(`${params.targetLang || 'zh-CN'}::${params.modelKey}::${norm}${ctxKey}`)
     .digest('hex');
 }
 

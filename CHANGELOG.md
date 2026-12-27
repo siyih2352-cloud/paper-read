@@ -5,6 +5,20 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.10.0] - 2026-12-27
+
+### 新增 / Added
+- **「按词」语境查词模式 / Contextual Word-Lookup Mode**：顶部点选粒度栏升级为 `按词 | 按句 | 按段 | 关`；按词模式下悬停单字灰底预览、单击即带入当前所在句作为上下文语境精准直译专业术语（缓存键按短词+语境隔离），同时在「按句」模式下双击任意单词也可直接查词。
+- **手动「+ 拼接」叠加翻译 / Manual Append-and-Translate (`+ 拼接` & `Shift + Click`)**：底部精读栏新增「`+ 拼接`」开关，同时支持按住 `Shift` 点击任意句子或跨栏/跨页半句直接追加到当前原文后合并翻译（自动修复断行连字符，支持跨页连续追加与一键「撤销」）。
+
+### 优化 / Changed
+- **设置界面极简重构 / Streamlined Settings UI**：精简为「常规 / 翻译 / 扩展服务」3 个清晰标签页，将百度 PaddleOCR 与 EasyScholar 收拢为带 `已配置 / 未配置` 徽章与「获取 Key ↗」直达入口的紧凑服务卡片，统一替换为原生滑动开关并移除冗余长段提示文案。
+
+### 修复 / Fixed
+- **更新检查免限流 / Rate-Limit-Free Update Checks**：将 GitHub 自动更新检查主通道改为无限流的 `github.com/.../releases/latest` 端点（保留 `api.github.com` 回退），彻底避免共享出口 IP 下的 `HTTP 403` 限流错误；同时修复 `node:sqlite` 无 FTS5 模块时的自动降级兼容。
+
+---
+
 ## [1.9.0] - 2026-12-27
 
 ### 新增 / Added

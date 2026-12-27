@@ -15,6 +15,7 @@ import {
   Loader2,
   Maximize2,
   Paperclip,
+  Plus,
   RotateCw,
   ScanText,
   Search,
@@ -44,6 +45,8 @@ import {
   collectLogicalParagraphChain,
   extractClickedParagraphBlock,
   extractClickedSentenceGroup,
+  extractClickedWord,
+  joinContinuedText,
   type SentenceNavigationGroup,
 } from '../lib/sentence';
 import { extractPaperToc, type TocItem } from '../lib/toc';
@@ -142,7 +145,7 @@ const COLOR_LABEL: Record<HighlightColor, string> = {
   pink: '粉色',
 };
 
-type ClickSelectMode = 'sentence' | 'paragraph' | 'off';
+type ClickSelectMode = 'word' | 'sentence' | 'paragraph' | 'off';
 
 const KIND_LABEL: Record<PaperRegion['kind'], string> = {
   paragraph: '段落',
@@ -182,12 +185,21 @@ interface PdfReaderProps {
   onToast: (msg: string) => void;
 }
 
+interface DockSegment {
+  text: string;
+  page: number;
+  rects: MarkRect[];
+}
+
 interface DockedReadingState {
   text: string;
   page: number;
   rects: MarkRect[];
   region?: PaperRegion;
   isSentence: boolean;
+  isWord?: boolean;
+  context?: string;
+  segments?: DockSegment[];
   stitchedLabel?: string;
   sentenceGroup?: SentenceNavigationGroup;
   sentenceIndex?: number;
@@ -210,6 +222,14 @@ interface PdfPageCardProps {
   pulsingRegionId?: string;
   onSelectMark?: (mark: PaperMark) => void;
   onClickPagePoint: (params: {
+    pageEl: HTMLElement;
+    pageNum: number;
+    clientX: number;
+    clientY: number;
+    region: PaperRegion | null;
+    shiftKey: boolean;
+  }) => void;
+  onDoubleClickWord: (params: {
     pageEl: HTMLElement;
     pageNum: number;
     clientX: number;
@@ -256,6 +276,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     pulsingRegionId,
     onSelectMark,
     onClickPagePoint,
+    onDoubleClickWord,
   }) => {
     const containerRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -460,6 +481,32 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
           return;
         }
 
+        if (clickMode === 'word') {
+          setHoveredRegionId(null);
+          const curRects = hoverPreviewRectsRef.current;
+          if (
+            curRects.length > 0 &&
+            curRects.some(
+              (r) =>
+                nx >= r.x - 0.002 &&
+                nx <= r.x + r.w + 0.002 &&
+                ny >= r.y - 0.002 &&
+                ny <= r.y + r.h + 0.002
+            )
+          ) {
+            return;
+          }
+          const wordHit = extractClickedWord({
+            pageEl,
+            pageNum,
+            clientX: coords.x,
+            clientY: coords.y,
+            includeContext: false,
+          });
+          setHoverPreviewRects(wordHit ? wordHit.rects : []);
+          return;
+        }
+
         // clickMode === 'sentence'
         setHoveredRegionId(null);
         const curRects = hoverPreviewRectsRef.current;
@@ -527,6 +574,25 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         clientX: e.clientX,
         clientY: e.clientY,
         region: hit,
+        shiftKey: e.shiftKey,
+      });
+    };
+
+    const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (clickMode !== 'sentence') return;
+      const pageEl = containerRef.current;
+      if (!pageEl) return;
+      const rect = pageEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = (e.clientX - rect.left) / rect.width;
+      const ny = (e.clientY - rect.top) / rect.height;
+      const hit = regions.length > 0 ? hitTestRegion(regions, nx, ny) : null;
+      onDoubleClickWord({
+        pageEl,
+        pageNum,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        region: hit,
       });
     };
 
@@ -543,6 +609,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         onMouseLeave={handleMouseLeave}
         onMouseDown={handleMouseDown}
         onClick={handleClick}
+        onDoubleClick={handleDoubleClick}
       >
         <div className="pdf-page-number-badge">p.{pageNum}</div>
         <canvas ref={canvasRef} />
@@ -716,12 +783,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [pulsingMarkId, setPulsingMarkId] = useState<string | undefined>();
   const [pulsingRegionId, setPulsingRegionId] = useState<string | undefined>();
   const [selectedRegionId, setSelectedRegionId] = useState<string | undefined>();
-  const [activeSentence, setActiveSentence] = useState<{
-    page: number;
-    rects: MarkRect[];
-  } | null>(null);
+  const [activeHighlights, setActiveHighlights] = useState<
+    Array<{ page: number; rects: MarkRect[] }>
+  >([]);
 
   const [clickMode, setClickMode] = useState<ClickSelectMode>('sentence');
+  const [appendMode, setAppendMode] = useState(false);
   const [returnPage, setReturnPage] = useState<number | null>(null);
 
   // Calm fixed bottom reading & translation dock (bounded L1 LRU cache + L2 SQLite cache on server)
@@ -901,7 +968,11 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       const forceRefresh = Boolean(opts?.forceRefresh);
       const effectiveModel = modelOverride || bilibiliModel;
       const normText = nextDock.text.replace(/\s+/g, ' ').trim();
-      const cacheKey = `${effectiveModel}::${normText}`;
+      const ctxTag =
+        nextDock.isWord && nextDock.context
+          ? `::ctx:${nextDock.context.replace(/\s+/g, ' ').trim().slice(0, 100)}`
+          : '';
+      const cacheKey = `${effectiveModel}::${normText}${ctxTag}`;
 
       if (!forceRefresh) {
         const cached = translateCacheRef.current.get(cacheKey);
@@ -929,6 +1000,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       try {
         const result = await bridge.callTool<TranslateResult>('app_translate', {
           text: normText.slice(0, 3000),
+          ...(nextDock.context ? { context: nextDock.context.slice(0, 500) } : {}),
           ...(modelOverride ? { bilibili_model: modelOverride } : {}),
           ...(forceRefresh ? { force_refresh: true } : {}),
         });
@@ -1075,13 +1147,20 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       const items = dockState.sentenceGroup.items;
       if (nextIdx < 0 || nextIdx >= items.length) return;
       const nextItem = items[nextIdx];
-      setActiveSentence({ page: dockState.sentenceGroup.page, rects: nextItem.rects });
+      setActiveHighlights([{ page: dockState.sentenceGroup.page, rects: nextItem.rects }]);
       triggerDockTranslation({
         text: nextItem.text,
         page: dockState.sentenceGroup.page,
         rects: nextItem.rects,
         region: dockState.sentenceGroup.region,
         isSentence: true,
+        segments: [
+          {
+            text: nextItem.text,
+            page: dockState.sentenceGroup.page,
+            rects: nextItem.rects,
+          },
+        ],
         stitchedLabel: nextItem.stitchedLabel,
         sentenceGroup: dockState.sentenceGroup,
         sentenceIndex: nextIdx,
@@ -1123,7 +1202,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           stepSentence(-1);
         } else if (e.key === 'Escape') {
           setDockState(null);
-          setActiveSentence(null);
+          setActiveHighlights([]);
+          setAppendMode(false);
         }
       }
     };
@@ -1142,8 +1222,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       clearPdfCropCache();
       setError(null);
       setDockState(null);
+      setAppendMode(false);
       setSelectedRegionId(undefined);
-      setActiveSentence(null);
+      setActiveHighlights([]);
       setReturnPage(null);
 
       if (!paper.hasPdf) {
@@ -1355,7 +1436,72 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     });
   }, [currentPage, onPageChange, tocItems, activeTocId]);
 
-  // Manual drag-to-select -> opens directly in the calm bottom reading dock with auto-translation (no floating popup)
+  // Append a new fragment to the existing dock segments (heals line-break hyphens & supports cross-column/page stitching)
+  const appendSegmentIntoDock = useCallback(
+    (incoming: DockSegment) => {
+      if (!dockState) {
+        setSelectedRegionId(undefined);
+        setActiveHighlights([{ page: incoming.page, rects: incoming.rects }]);
+        triggerDockTranslation({
+          text: incoming.text,
+          page: incoming.page,
+          rects: incoming.rects,
+          isSentence: false,
+          segments: [incoming],
+        });
+        return;
+      }
+
+      const prevSegments: DockSegment[] =
+        dockState.segments && dockState.segments.length > 0
+          ? dockState.segments
+          : [{ text: dockState.text, page: dockState.page, rects: dockState.rects }];
+      const nextSegments = [...prevSegments, incoming];
+      let combinedText = '';
+      for (const seg of nextSegments) {
+        combinedText = joinContinuedText(combinedText, seg.text);
+      }
+      const pages = Array.from(new Set(nextSegments.map((s) => s.page)));
+      const pageTag =
+        pages.length > 1 ? ` · p.${pages[0]}→p.${pages[pages.length - 1]}` : '';
+
+      setSelectedRegionId(undefined);
+      setActiveHighlights(nextSegments.map((s) => ({ page: s.page, rects: s.rects })));
+      triggerDockTranslation({
+        text: combinedText,
+        page: nextSegments[0].page,
+        rects: nextSegments[0].rects,
+        isSentence: false,
+        segments: nextSegments,
+        stitchedLabel: `已拼接 ${nextSegments.length} 段${pageTag}`,
+      });
+    },
+    [dockState, triggerDockTranslation]
+  );
+
+  const handleUndoAppend = useCallback(() => {
+    if (!dockState?.segments || dockState.segments.length <= 1) return;
+    const nextSegments = dockState.segments.slice(0, -1);
+    let combinedText = '';
+    for (const seg of nextSegments) {
+      combinedText = joinContinuedText(combinedText, seg.text);
+    }
+    const pages = Array.from(new Set(nextSegments.map((s) => s.page)));
+    const pageTag =
+      pages.length > 1 ? ` · p.${pages[0]}→p.${pages[pages.length - 1]}` : '';
+    setActiveHighlights(nextSegments.map((s) => ({ page: s.page, rects: s.rects })));
+    triggerDockTranslation({
+      text: combinedText,
+      page: nextSegments[0].page,
+      rects: nextSegments[0].rects,
+      isSentence: false,
+      segments: nextSegments,
+      stitchedLabel:
+        nextSegments.length > 1 ? `已拼接 ${nextSegments.length} 段${pageTag}` : undefined,
+    });
+  }, [dockState, triggerDockTranslation]);
+
+  // Manual drag-to-select -> opens directly in the calm bottom reading dock (or appends when +拼接 is active)
   const handleMouseUp = useCallback(() => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return;
@@ -1384,18 +1530,24 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     }));
 
     sel.removeAllRanges();
+    if (appendMode && dockState) {
+      appendSegmentIntoDock({ text, page: pageNum, rects });
+      return;
+    }
+
     setSelectedRegionId(undefined);
-    setActiveSentence({ page: pageNum, rects });
+    setActiveHighlights([{ page: pageNum, rects }]);
     triggerDockTranslation({
       text,
       page: pageNum,
       rects,
       isSentence: false,
+      segments: [{ text, page: pageNum, rects }],
     });
-  }, [triggerDockTranslation]);
+  }, [appendMode, dockState, appendSegmentIntoDock, triggerDockTranslation]);
 
   const selectParagraphIntoDock = useCallback(
-    (region: PaperRegion) => {
+    (region: PaperRegion, shouldAppend = false) => {
       const chain = collectLogicalParagraphChain(region, regionsById);
       const { text, pagesLabel, isStitched } = buildStitchedParagraphText(chain);
       const finalText =
@@ -1403,30 +1555,37 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         [region.label, region.caption, region.content].filter(Boolean).join('\n').trim() ||
         `${region.label || KIND_LABEL[region.kind]} (p.${region.page})`;
 
+      if (shouldAppend && dockState) {
+        appendSegmentIntoDock({ text: finalText, page: region.page, rects: [region.bbox] });
+        return;
+      }
+
       setSelectedRegionId(region.id);
-      setActiveSentence(null);
+      setActiveHighlights([]);
       triggerDockTranslation({
         text: finalText,
         page: region.page,
         rects: [region.bbox],
         region,
         isSentence: false,
+        segments: [{ text: finalText, page: region.page, rects: [region.bbox] }],
         stitchedLabel: isStitched ? `已拼接完整段 (${pagesLabel})` : undefined,
       });
     },
-    [regionsById, triggerDockTranslation]
+    [regionsById, dockState, appendSegmentIntoDock, triggerDockTranslation]
   );
 
   const handleClickExistingMark = useCallback(
     (mk: PaperMark) => {
       setSelectedRegionId(undefined);
-      setActiveSentence({ page: mk.page, rects: mk.rects });
+      setActiveHighlights([{ page: mk.page, rects: mk.rects }]);
       if (mk.translation) {
         setDockState({
           text: mk.text,
           page: mk.page,
           rects: mk.rects,
           isSentence: false,
+          segments: [{ text: mk.text, page: mk.page, rects: mk.rects }],
           translating: false,
           result: {
             translation: mk.translation,
@@ -1442,11 +1601,47 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           page: mk.page,
           rects: mk.rects,
           isSentence: false,
+          segments: [{ text: mk.text, page: mk.page, rects: mk.rects }],
         });
       }
       onSelectMark?.(mk);
     },
     [triggerDockTranslation, onSelectMark]
+  );
+
+  const handleDoubleClickWord = useCallback(
+    (params: {
+      pageEl: HTMLElement;
+      pageNum: number;
+      clientX: number;
+      clientY: number;
+      region: PaperRegion | null;
+    }) => {
+      const wordRes = extractClickedWord({
+        pageEl: params.pageEl,
+        pageNum: params.pageNum,
+        clientX: params.clientX,
+        clientY: params.clientY,
+        region: params.region || undefined,
+        regionsById,
+        includeContext: true,
+      });
+      if (!wordRes) return;
+      window.getSelection()?.removeAllRanges();
+      setSelectedRegionId(undefined);
+      setActiveHighlights([{ page: params.pageNum, rects: wordRes.rects }]);
+      triggerDockTranslation({
+        text: wordRes.word,
+        page: params.pageNum,
+        rects: wordRes.rects,
+        region: params.region || undefined,
+        isSentence: false,
+        isWord: true,
+        context: wordRes.context,
+        segments: [{ text: wordRes.word, page: params.pageNum, rects: wordRes.rects }],
+      });
+    },
+    [regionsById, triggerDockTranslation]
   );
 
   const handleClickPagePoint = useCallback(
@@ -1456,8 +1651,10 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       clientX: number;
       clientY: number;
       region: PaperRegion | null;
+      shiftKey: boolean;
     }) => {
-      const { pageEl, pageNum, clientX, clientY, region } = params;
+      const { pageEl, pageNum, clientX, clientY, region, shiftKey } = params;
+      const shouldAppend = Boolean((appendMode || shiftKey) && dockState);
 
       // Visual Figure/Table/Formula block -> opens calmly in the bottom dock
       if (
@@ -1471,7 +1668,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           .join('\n')
           .trim();
         setSelectedRegionId(region.id);
-        setActiveSentence(null);
+        setActiveHighlights([]);
         triggerDockTranslation({
           text: text || `${region.label || KIND_LABEL[region.kind]} (p.${region.page})`,
           page: region.page,
@@ -1482,19 +1679,54 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         return;
       }
 
+      if (clickMode === 'word') {
+        const wordRes = extractClickedWord({
+          pageEl,
+          pageNum,
+          clientX,
+          clientY,
+          region: region || undefined,
+          regionsById,
+          includeContext: !shouldAppend,
+        });
+        if (!wordRes) return;
+        if (shouldAppend) {
+          appendSegmentIntoDock({ text: wordRes.word, page: pageNum, rects: wordRes.rects });
+          return;
+        }
+        setSelectedRegionId(undefined);
+        setActiveHighlights([{ page: pageNum, rects: wordRes.rects }]);
+        triggerDockTranslation({
+          text: wordRes.word,
+          page: pageNum,
+          rects: wordRes.rects,
+          region: region || undefined,
+          isSentence: false,
+          isWord: true,
+          context: wordRes.context,
+          segments: [{ text: wordRes.word, page: pageNum, rects: wordRes.rects }],
+        });
+        return;
+      }
+
       if (clickMode === 'paragraph') {
         if (region) {
-          selectParagraphIntoDock(region);
+          selectParagraphIntoDock(region, shouldAppend);
         } else {
           const block = extractClickedParagraphBlock({ pageEl, clientX, clientY });
           if (block) {
+            if (shouldAppend) {
+              appendSegmentIntoDock({ text: block.text, page: pageNum, rects: [block.bbox] });
+              return;
+            }
             setSelectedRegionId(undefined);
-            setActiveSentence({ page: pageNum, rects: [block.bbox] });
+            setActiveHighlights([{ page: pageNum, rects: [block.bbox] }]);
             triggerDockTranslation({
               text: block.text,
               page: pageNum,
               rects: [block.bbox],
               isSentence: false,
+              segments: [{ text: block.text, page: pageNum, rects: [block.bbox] }],
             });
           }
         }
@@ -1513,23 +1745,36 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
       if (res) {
         const item = res.group.items[res.activeIndex];
+        if (shouldAppend) {
+          appendSegmentIntoDock({ text: item.text, page: pageNum, rects: item.rects });
+          return;
+        }
         setSelectedRegionId(undefined);
-        setActiveSentence({ page: pageNum, rects: item.rects });
+        setActiveHighlights([{ page: pageNum, rects: item.rects }]);
         triggerDockTranslation({
           text: item.text,
           page: pageNum,
           rects: item.rects,
           region: region || undefined,
           isSentence: true,
+          segments: [{ text: item.text, page: pageNum, rects: item.rects }],
           stitchedLabel: item.stitchedLabel,
           sentenceGroup: res.group,
           sentenceIndex: res.activeIndex,
         });
       } else if (region) {
-        selectParagraphIntoDock(region);
+        selectParagraphIntoDock(region, shouldAppend);
       }
     },
-    [clickMode, regionsById, selectParagraphIntoDock, triggerDockTranslation]
+    [
+      clickMode,
+      appendMode,
+      dockState,
+      regionsById,
+      appendSegmentIntoDock,
+      selectParagraphIntoDock,
+      triggerDockTranslation,
+    ]
   );
 
   const handleJumpToRef = useCallback(
@@ -1538,7 +1783,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         setReturnPage(fromPage);
       }
       setSelectedRegionId(undefined);
-      setActiveSentence(null);
+      setActiveHighlights([]);
       scrollToPage(targetPage, undefined, targetRegionId);
     },
     [scrollToPage]
@@ -1886,8 +2131,17 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
           <div
             className="segmented"
-            title="点选直译粒度：按句（单击任意句自动在底部栏翻译）/ 按段（整段）/ 关（仅自由拖选）"
+            title="点选直译粒度：按词 / 按句（双击可临时查词）/ 按段 / 关（按住 Shift 点击可叠加拼接）"
           >
+            <button
+              className={clickMode === 'word' ? 'active' : ''}
+              onClick={() => {
+                setClickMode('word');
+                setSelectedRegionId(undefined);
+              }}
+            >
+              按词
+            </button>
             <button
               className={clickMode === 'sentence' ? 'active' : ''}
               onClick={() => {
@@ -1901,7 +2155,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               className={clickMode === 'paragraph' ? 'active' : ''}
               onClick={() => {
                 setClickMode('paragraph');
-                setActiveSentence(null);
+                setActiveHighlights([]);
               }}
             >
               按段
@@ -1911,7 +2165,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               onClick={() => {
                 setClickMode('off');
                 setSelectedRegionId(undefined);
-                setActiveSentence(null);
+                setActiveHighlights([]);
               }}
             >
               关
@@ -2182,15 +2436,17 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   regionsById={regionsById}
                   clickMode={clickMode}
                   selectedRegionId={selectedRegionId}
-                  activeSentenceRects={
-                    activeSentence && activeSentence.page === pageNum
-                      ? activeSentence.rects
-                      : undefined
-                  }
+                  activeSentenceRects={(() => {
+                    const rects = activeHighlights
+                      .filter((h) => h.page === pageNum)
+                      .flatMap((h) => h.rects);
+                    return rects.length > 0 ? rects : undefined;
+                  })()}
                   pulsingMarkId={pulsingMarkId}
                   pulsingRegionId={pulsingRegionId}
                   onSelectMark={handleClickExistingMark}
                   onClickPagePoint={handleClickPagePoint}
+                  onDoubleClickWord={handleDoubleClickWord}
                 />
               ))}
             </div>
@@ -2297,6 +2553,34 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 <RotateCw size={12} className={dockState.translating ? 'spin' : ''} />
               </button>
 
+              <button
+                className={`btn btn-sm ${appendMode ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setAppendMode((v) => !v)}
+                title={
+                  appendMode
+                    ? '拼接模式已开启：点击下一句/跨页半句将追加到当前原文合并翻译（再次点击关闭）'
+                    : '开启拼接模式（或按住 Shift 直接点击下一句追加拼接翻译）'
+                }
+              >
+                <Plus size={12} /> 拼接
+              </button>
+
+              {dockState.segments && dockState.segments.length > 1 && (
+                <button
+                  className="btn btn-ghost btn-sm"
+                  onClick={handleUndoAppend}
+                  title="撤销上一次追加拼接的片段"
+                >
+                  <Undo2 size={11} /> 撤销
+                </button>
+              )}
+
+              {dockState.isWord && (
+                <span className="badge" style={{ fontSize: 10 }}>
+                  语境查词
+                </span>
+              )}
+
               {dockState.result && (
                 <span className="badge" style={{ fontSize: 10 }}>
                   {dockState.result.providerUsed}
@@ -2385,6 +2669,34 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   <Maximize2 size={12} /> 整段
                 </button>
               )}
+              <button
+                className={`btn btn-sm ${appendMode ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setAppendMode((v) => !v)}
+                title={
+                  appendMode
+                    ? '拼接模式已开启：点击下一句/跨页半句将追加到当前原文合并翻译（再次点击关闭）'
+                    : '开启拼接模式（或按住 Shift 直接点击下一句追加拼接翻译）'
+                }
+              >
+                <Plus size={12} /> 拼接
+              </button>
+
+              {dockState.segments && dockState.segments.length > 1 && (
+                <button
+                  className="btn btn-ghost btn-sm"
+                  onClick={handleUndoAppend}
+                  title="撤销上一次追加拼接的片段"
+                >
+                  <Undo2 size={11} /> 撤销
+                </button>
+              )}
+
+              {dockState.isWord && (
+                <span className="badge" style={{ fontSize: 10 }}>
+                  语境查词
+                </span>
+              )}
+
               {dockState.result && (
                 <button
                   className="btn btn-ghost btn-icon btn-sm"
@@ -2433,8 +2745,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 className="btn btn-ghost btn-icon btn-sm"
                 onClick={() => {
                   setDockState(null);
-                  setActiveSentence(null);
+                  setActiveHighlights([]);
                   setSelectedRegionId(undefined);
+                  setAppendMode(false);
                 }}
                 title="关闭逐句栏 (Esc)"
               >

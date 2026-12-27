@@ -91,7 +91,7 @@ export const App: React.FC = () => {
   // Modals & toast
   const [showImport, setShowImport] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('vault');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [showTrash, setShowTrash] = useState(false);
   const [showDuplicates, setShowDuplicates] = useState(false);
   const [editingMetaPaper, setEditingMetaPaper] = useState<PaperRecord | null>(null);
@@ -311,7 +311,7 @@ export const App: React.FC = () => {
     async (force = false) => {
       if (!activePaperId) return;
       if (!settings?.parser?.hasAccessToken) {
-        setSettingsTab('parser');
+        setSettingsTab('services');
         setShowSettings(true);
         showToast('请先在「百度版面解析」标签页填入 AI Studio Access Token');
         return;
@@ -537,7 +537,7 @@ export const App: React.FC = () => {
               <button
                 className="btn btn-ghost btn-icon btn-sm"
                 onClick={() => {
-                  setSettingsTab('vault');
+                  setSettingsTab('general');
                   setShowSettings(true);
                 }}
                 title="设置"
@@ -662,7 +662,7 @@ export const App: React.FC = () => {
             onOpenVaultNote={openVaultNote}
             onOpenImport={() => setShowImport(true)}
             onOpenSettings={() => {
-              setSettingsTab('vault');
+              setSettingsTab('general');
               setShowSettings(true);
             }}
             onOpenTrash={() => setShowTrash(true)}

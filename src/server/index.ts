@@ -318,7 +318,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.9.0',
+    version: '1.10.0',
   });
 
   // ---- UI Resource ----
@@ -1434,6 +1434,7 @@ export function createPaperReadServer(options?: {
           text: args.text,
           targetLang: cfg.targetLang || 'zh-CN',
           modelKey,
+          context: args.context,
         });
         const result = await translationCache.getOrCompute({
           cacheKey,

@@ -35,8 +35,16 @@ function cleanModelOutput(raw: string): string {
   return raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 }
 
+function isShortTerm(text: string): boolean {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  return words.length <= 2 && text.length <= 42;
+}
+
 function buildAcademicPrompt(text: string, targetLang: string, context?: string): string {
   const langName = targetLangDisplayName(targetLang);
+  if (isShortTerm(text) && context?.trim()) {
+    return `You are reading an academic paper. Translate ONLY the target word/term into concise, accurate ${langName} as used in the given context (give the most fitting contextual meaning, optionally 1-2 short synonyms separated by " / ", do NOT translate the whole context sentence).\n\nTarget term: ${text}\nContext sentence: ${context.trim().slice(0, 500)}`;
+  }
   const ctxBlock = context?.trim()
     ? `\n\nContext around the excerpt (for terminology disambiguation only, do not translate context):\n"""${context.trim().slice(0, 600)}"""`
     : '';
@@ -51,11 +59,16 @@ async function translateBilibiliIndex(
 ): Promise<TranslateResult> {
   const model = overrideModel || config.bilibiliModel || 'Index-Translate-35B-A3B';
   const langName = targetLangDisplayName(config.targetLang);
-  const systemMsg = context?.trim()
-    ? `You are a professional academic translator. Translate the user input into accurate, concise ${langName}. Preserve technical acronyms, gene/protein names, and mathematical notation. Output ONLY the translation. Context for disambiguation: ${context
+  const shortTermMode = isShortTerm(text) && Boolean(context?.trim());
+  const systemMsg = shortTermMode
+    ? `You are a professional academic dictionary/translator. Translate ONLY the user's target word or short term into concise, accurate ${langName} based on its meaning in the provided sentence context. Output ONLY the concise translation of that word/term (e.g. "黏附；锚定"), NEVER translate the whole context sentence. Context: ${context!
         .trim()
-        .slice(0, 400)}`
-    : `You are a professional academic translator. Translate the user input into accurate, concise ${langName}. Preserve technical acronyms, gene/protein names, and mathematical notation. Output ONLY the translation.`;
+        .slice(0, 420)}`
+    : context?.trim()
+      ? `You are a professional academic translator. Translate the user input into accurate, concise ${langName}. Preserve technical acronyms, gene/protein names, and mathematical notation. Output ONLY the translation. Context for disambiguation: ${context
+          .trim()
+          .slice(0, 400)}`
+      : `You are a professional academic translator. Translate the user input into accurate, concise ${langName}. Preserve technical acronyms, gene/protein names, and mathematical notation. Output ONLY the translation.`;
 
   const res = await fetchWithTimeout(
     BILIBILI_TRANSLATE_ENDPOINT,

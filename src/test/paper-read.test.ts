@@ -902,6 +902,22 @@ test('TranslationCache: L2 SQLite bounded LRU eviction, hit tracking, and in-fli
     const cleared = cache.clear();
     assert.equal(cleared.clearedCount, 2);
     assert.equal(cache.getStats().count, 0);
+
+    // Short-term contextual cache key isolation: same word in different contexts gets distinct cache keys
+    const ctxKeyA = buildTranslationCacheKey({
+      text: 'plug',
+      targetLang: 'zh-CN',
+      modelKey: 'bilibili:Index-Translate-35B-A3B',
+      context: 'Airway mucus plugs obstruct fatal asthma bronchi.',
+    });
+    const ctxKeyB = buildTranslationCacheKey({
+      text: 'plug',
+      targetLang: 'zh-CN',
+      modelKey: 'bilibili:Index-Translate-35B-A3B',
+      context: 'Insert the power plug into the wall outlet.',
+    });
+    assert.notEqual(ctxKeyA, ctxKeyB);
+
     cache.close();
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

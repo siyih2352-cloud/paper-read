@@ -522,15 +522,21 @@ async function runCliProvider(params: {
     return res.stdout;
   }
 
-  // Antigravity CLI (agy)
-  const args: string[] = [];
+  // Antigravity CLI (agy): `-p <prompt>` takes the full prompt argument directly and does NOT
+  // merge piped stdin when a prompt argument is provided. Always pass the complete context via `-p`
+  // with `--disable-slash-commands` so `/grill-me` or `/...` tokens in prompts never trigger expansion.
+  const agyPrompt =
+    combinedInput.length > 108_000
+      ? `${combinedInput.slice(0, 107_800)}\n\n[Truncated to fit CLI argument limit]`
+      : combinedInput;
+  const args: string[] = ['--disable-slash-commands', '--output-format', 'text'];
   if (params.model) args.push('--model', params.model);
-  args.push('-p', params.shortDirective);
+  args.push('-p', agyPrompt);
 
   const res = await runSubprocessWithStdin({
     binPath: params.binPath,
     args,
-    stdinText: combinedInput,
+    stdinText: '',
     timeoutMs: params.timeoutMs,
     signal: params.signal,
   });

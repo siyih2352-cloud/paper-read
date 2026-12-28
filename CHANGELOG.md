@@ -5,6 +5,13 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.17.1] - 2026-12-28
+
+### 修复 / Fixed
+- **修复 Antigravity CLI (`agy`) 调用未读取管道 `stdin` 上下文的问题 / Fix `agy -p` Context Passing**：`agy -p <prompt>` 在传入参数时不会自动拼接管道 `stdin`，导致随读「AI 对话」、技能执行与自动打标仅收到短指令而提示「未收到论文上下文」。现改为直接通过 `--disable-slash-commands --output-format text -p <完整上下文与问题>` 传递（并做 108 KB 参数长度保护与禁斜杠展开），同时保留 `claude` / `codex` / `gemini` 的原有适配。
+
+---
+
 ## [1.17.0] - 2026-12-28
 
 ### 新增 / Added

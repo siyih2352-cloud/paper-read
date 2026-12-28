@@ -1385,13 +1385,17 @@ if (args.includes('--version')) {
   process.exit(0);
 }
 const promptIdx = args.indexOf('-p');
-const directive = promptIdx >= 0 ? (args[promptIdx + 1] || '') : '';
+const promptArg = promptIdx >= 0 ? (args[promptIdx + 1] || '') : '';
 const stdin = fs.readFileSync(0, 'utf8');
-if (directive.includes('PaperRead AI Engine OK')) {
+if (!args.includes('--disable-slash-commands')) {
+  console.error('Missing --disable-slash-commands flag');
+  process.exit(2);
+}
+if (promptArg.includes('PaperRead AI Engine OK')) {
   console.log('PaperRead AI Engine OK');
   process.exit(0);
 }
-if (directive.includes('strict JSON')) {
+if (promptArg.includes('STRICT JSON') || promptArg.includes('strict JSON')) {
   console.log(JSON.stringify({
     questions: [
       {
@@ -1414,7 +1418,7 @@ if (directive.includes('strict JSON')) {
 }
 const sleepMs = Number(process.env.MOCK_SLEEP_MS || '0');
 setTimeout(() => {
-  const hasPage1 = stdin.includes('#p1');
+  const hasPage1 = promptArg.includes('#p1');
   console.log([
     '\`\`\`markdown',
     '# Attention 深度精读讲义',

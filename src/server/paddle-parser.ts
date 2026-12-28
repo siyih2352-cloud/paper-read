@@ -7,6 +7,7 @@ import type {
   ParserConfig,
   RegionKind,
 } from '../shared/types.js';
+import { looksLikeTextContinuation } from '../shared/layout-analysis.js';
 
 export const BAIDU_PADDLE_JOBS_URL = 'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs';
 
@@ -485,50 +486,13 @@ function isShortPanelLetter(text: string): boolean {
   return /^[A-Za-z0-9]{1,2}$/.test(t) || /^\([A-Za-z]\)$/.test(t);
 }
 
-function stripTrailingCitationMarkers(text: string): string {
-  return text
-    .trim()
-    .replace(/\s*\$\s*\^\{[^}]+\}\s*\$\s*$/g, '')
-    .replace(/\s*\[\d+(?:\s*[-–,]\s*\d+)*\]\s*$/g, '')
-    .replace(/\s*\(\d+(?:\s*[-–,]\s*\d+)*\)\s*$/g, '')
-    .replace(/["'”’\)\]]+$/g, '')
-    .trim();
-}
-
 function looksLikeParagraphContinuation(prev: PaperRegion, next: PaperRegion): boolean {
-  const prevRaw = prev.content.trim();
-  const nextRaw = next.content.trim();
-  if (prevRaw.length < 20 || nextRaw.length < 15) return false;
   // Never merge references or captions
   if (prev.rawLabel === 'reference_content' || next.rawLabel === 'reference_content') {
     return false;
   }
-  if (parseCanonicalRefLabel(nextRaw) !== null) return false;
-
-  // Case 1: prev ends with hyphenated word split
-  if (/[a-zA-Z]-$/.test(prevRaw) && /^[a-z]/.test(nextRaw)) {
-    return true;
-  }
-
-  const prevClean = stripTrailingCitationMarkers(prevRaw);
-  const endsWithSentencePunct = /[.!?。！？:]$/.test(prevClean);
-  if (endsWithSentencePunct) return false;
-
-  // Next starts with lowercase letter, continuation punctuation, or Greek/math symbol
-  const startsContinuation =
-    /^[a-z,;)\]]/.test(nextRaw) ||
-    /^(?:and|or|but|that|which|where|with|from|to|in|of|for|by|as|than|were|was|is|are|had|have|has)\b/i.test(
-      nextRaw
-    );
-  if (startsContinuation) return true;
-
-  // Also handle uppercase acronym/proper-noun continuation mid-sentence when prev ends with
-  // a clear preposition/conjunction/article/comma (e.g. "observed in" + "COPD patients")
-  if (/(?:,|\b(?:in|of|for|with|and|or|to|from|by|as|at|the|a|an|that|which|between|among|including|such as))$/i.test(prevClean)) {
-    return true;
-  }
-
-  return false;
+  if (parseCanonicalRefLabel(next.content.trim()) !== null) return false;
+  return looksLikeTextContinuation(prev.content, next.content);
 }
 
 /**
@@ -923,23 +887,39 @@ export async function buildAndSaveLayoutFromPaddleJsonl(params: {
     let pageW = Number(pageResult.prunedResult?.width || 0);
     let pageH = Number(pageResult.prunedResult?.height || 0);
     if (pageW <= 0 || pageH <= 0) {
+      let minX = Infinity;
+      let minY = Infinity;
       let maxX = 0;
       let maxY = 0;
       for (const b of blocks) {
         if (Array.isArray(b.block_bbox) && b.block_bbox.length >= 4) {
+          if (b.block_bbox[0] < minX) minX = b.block_bbox[0];
+          if (b.block_bbox[1] < minY) minY = b.block_bbox[1];
           if (b.block_bbox[2] > maxX) maxX = b.block_bbox[2];
           if (b.block_bbox[3] > maxY) maxY = b.block_bbox[3];
         }
       }
       const pdfDim = params.pageDimensions?.[pageNum - 1];
+      // Use symmetric left/top margins (maxX + minX) when sensible; much more accurate than fixed 1.06x
+      const symW =
+        Number.isFinite(minX) && minX > 0 && minX < maxX * 0.35
+          ? maxX + minX
+          : maxX * 1.06;
+      const symH =
+        Number.isFinite(minY) && minY > 0 && minY < maxY * 0.35
+          ? maxY + minY
+          : maxY * 1.06;
+
       if (pdfDim && pdfDim.width > 0 && pdfDim.height > 0 && maxX > 0) {
         const aspect = pdfDim.height / pdfDim.width;
-        // Pad ~5% margins if exact image size wasn't reported
-        pageW = Math.max(maxX * 1.06, pdfDim.width);
-        pageH = Math.max(maxY * 1.06, pageW * aspect);
+        const estW = Math.max(symW, pdfDim.width);
+        const estH = Math.max(symH, estW * aspect);
+        // Keep exact PDF page aspect ratio so normalized x/y align tightly with PDF.js TextLayer
+        pageW = Math.max(estW, estH / aspect);
+        pageH = pageW * aspect;
       } else {
-        pageW = Math.max(maxX * 1.06, 1000);
-        pageH = Math.max(maxY * 1.06, 1414);
+        pageW = Math.max(symW, 1000);
+        pageH = Math.max(symH, 1414);
       }
     }
 

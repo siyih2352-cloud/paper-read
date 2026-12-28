@@ -41,6 +41,7 @@ import {
   pollPaddleOcrJob,
   submitPaddleOcrJob,
 } from './paddle-parser.js';
+import { getPdfPageDimensions } from './pdf-extract.js';
 import {
   isPredominantlyChinese,
   translatePaperTitle,
@@ -362,11 +363,17 @@ export function createPaperReadServer(options?: {
 
       try {
         const jsonlText = await downloadPaddleJsonl(polled.jsonlUrl);
+        const paperRec = vault.getPaper(paperId);
+        const pageDimensions =
+          paperRec?.pdfAbsPath
+            ? await getPdfPageDimensions(paperRec.pdfAbsPath).catch(() => undefined)
+            : undefined;
         const { layout } = await buildAndSaveLayoutFromPaddleJsonl({
           paperId,
           paperAbsDir: vault.getPaperAbsDir(paperId),
           model: cur.model || configStore.get().parser.model,
           jsonlText,
+          pageDimensions,
         });
         await vault.indexSinglePaper(paperId);
         const doneStatus: ParseJobStatus = {

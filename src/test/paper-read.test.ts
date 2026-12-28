@@ -59,6 +59,15 @@ import {
   getSkillProtocolTemplate,
   validateSkillMarkdown,
 } from '../server/skill-store.js';
+import {
+  analyzeLocalPageLayout,
+  cleanSentenceText,
+  clusterSpansIntoLines,
+  detectPageColumns,
+  looksLikeTextContinuation,
+  splitAcademicSentences,
+  type NormalizedTextSpan,
+} from '../shared/layout-analysis.js';
 
 function createSampleTwoPagePdf(
   page1Content: string,
@@ -1876,6 +1885,195 @@ Focus heavily on ablation tables and failure modes. Always cite pages as [Short,
     const reset = store.deleteOrResetSkill('paper-deep-read');
     assert.equal(reset.action, 'reset');
     assert.equal(store.getSkill('paper-deep-read')?.source, 'builtin');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Layout analysis & academic sentence precision: superscript clustering, 1/2/3-col XY-Cut, cross-column continuation & medical abbreviations', async () => {
+  // 1. Academic & biomedical sentence splitting precision
+  const bioPara =
+    'Chemerin-CMKLR1 signaling was evaluated in group A. Patients in group B received 5 mg/kg i.v. daily (p < 0.001, Fig. 2A) as reported by J. Smith et al. Here, we demonstrate ﬁbroblast activation [1-3]. 这是第一句中文总结。第二句紧随其后[4]！';
+  const sents = splitAcademicSentences(bioPara);
+  assert.equal(sents.length, 5);
+  assert.equal(sents[0].text, 'Chemerin-CMKLR1 signaling was evaluated in group A.');
+  assert.match(sents[1].text, /^Patients in group B received 5 mg\/kg i\.v\. daily.*et al\.$/);
+  assert.match(sents[2].text, /^Here, we demonstrate/);
+  assert.equal(cleanSentenceText(sents[2].text), 'Here, we demonstrate fibroblast activation [1-3].');
+  assert.equal(sents[3].text, '这是第一句中文总结。');
+  assert.equal(sents[4].text, '第二句紧随其后[4]！');
+
+  // Author initials must NOT split prematurely
+  const authorText = 'As shown by A. B. Chen and Dr. J. Doe (e.g. Table 1), results converged.';
+  assert.equal(splitAcademicSentences(authorText).length, 1);
+
+  // 2. Superscript citation guard: superscript sits slightly above Line 2 and must stay on Line 2
+  const supSpans: NormalizedTextSpan[] = [
+    { id: 0, text: 'Previous line discusses airway remodeling thoroughly.', x: 0.08, y: 0.20, w: 0.40, h: 0.013 },
+    { id: 1, text: 'Mucus plugs persist in severe asthma', x: 0.08, y: 0.222, w: 0.30, h: 0.013 },
+    // Tiny superscript citation sitting slightly above Line 2 top edge, right after "asthma"
+    { id: 2, text: '12,13', x: 0.381, y: 0.217, w: 0.022, h: 0.0065 },
+    { id: 3, text: '.', x: 0.404, y: 0.222, w: 0.004, h: 0.013 },
+  ];
+  const supLines = clusterSpansIntoLines(supSpans);
+  assert.equal(supLines.length, 2);
+  assert.equal(supLines[0].text, 'Previous line discusses airway remodeling thoroughly.');
+  assert.match(supLines[1].text, /severe asthma\s*12,13\./);
+
+  // 3. Single-column regression: short last line on left must NOT be split into a second column
+  const singleColSpans: NormalizedTextSpan[] = [];
+  for (let i = 0; i < 10; i++) {
+    singleColSpans.push({
+      id: i,
+      text: `This is line ${i + 1} spanning across the full single-column academic manuscript width cleanly.`,
+      x: 0.1,
+      y: 0.12 + i * 0.022,
+      w: 0.8,
+      h: 0.013,
+    });
+  }
+  // Short last line sitting entirely on the left half (< 0.48 width)
+  singleColSpans.push({
+    id: 10,
+    text: 'Final short concluding clause.',
+    x: 0.1,
+    y: 0.12 + 10 * 0.022,
+    w: 0.26,
+    h: 0.013,
+  });
+  const singleGeom = analyzeLocalPageLayout(singleColSpans, 'p1');
+  assert.equal(singleGeom.isMultiColumn, false);
+  assert.equal(singleGeom.columns.length, 1);
+  assert.equal(singleGeom.blocks.length, 1);
+  assert.match(singleGeom.blocks[0].text, /Final short concluding clause\.$/);
+
+  // 4. Two-column + spanning title + cross-column hyphenated paragraph continuation
+  const twoColSpans: NormalizedTextSpan[] = [
+    { id: 0, text: 'Cardiovascular Remodeling Under Pressure Overload', x: 0.12, y: 0.08, w: 0.76, h: 0.022 },
+  ];
+  let sid = 1;
+  // Left column (10 lines, ending mid-word with hyphen)
+  for (let i = 0; i < 9; i++) {
+    twoColSpans.push({
+      id: sid++,
+      text: `Left column body sentence fragment line ${i + 1} with steady content`,
+      x: 0.07,
+      y: 0.16 + i * 0.022,
+      w: 0.40,
+      h: 0.013,
+    });
+  }
+  twoColSpans.push({
+    id: sid++,
+    text: 'which modulates the underlying inflammatory mech-',
+    x: 0.07,
+    y: 0.16 + 9 * 0.022,
+    w: 0.40,
+    h: 0.013,
+  });
+  // Right column (10 lines, continuing the hyphenated word)
+  twoColSpans.push({
+    id: sid++,
+    text: 'anism observed in pediatric cohorts across centers.',
+    x: 0.53,
+    y: 0.16,
+    w: 0.40,
+    h: 0.013,
+  });
+  for (let i = 1; i < 10; i++) {
+    twoColSpans.push({
+      id: sid++,
+      text: `Right column continuation line ${i + 1} discussing clinical outcomes`,
+      x: 0.53,
+      y: 0.16 + i * 0.022,
+      w: 0.40,
+      h: 0.013,
+    });
+  }
+  const twoGeom = analyzeLocalPageLayout(twoColSpans, 'p2');
+  assert.equal(twoGeom.isMultiColumn, true);
+  assert.equal(twoGeom.columns.length, 2);
+  const leftPara = twoGeom.blocks.find((b) => b.columnIndex === 0 && !b.isSpanning)!;
+  const rightPara = twoGeom.blocks.find((b) => b.columnIndex === 1 && !b.isSpanning)!;
+  assert.ok(leftPara && rightPara);
+  assert.equal(leftPara.continuedTo, rightPara.id);
+  assert.equal(rightPara.continuedFrom, leftPara.id);
+  assert.equal(looksLikeTextContinuation('本文进一步探讨了冠状动脉瘤的', '临床进展与炎症机制。'), true);
+  assert.equal(looksLikeTextContinuation('Complete sentence here.', 'Next paragraph starts here.'), false);
+
+  // 5. Three-column XY-Cut detection
+  const threeColSpans: NormalizedTextSpan[] = [];
+  let tid = 0;
+  const colXs = [0.05, 0.37, 0.69];
+  for (const cx of colXs) {
+    for (let r = 0; r < 6; r++) {
+      threeColSpans.push({
+        id: tid++,
+        text: `Col text line ${r + 1} content`,
+        x: cx,
+        y: 0.15 + r * 0.024,
+        w: 0.25,
+        h: 0.012,
+      });
+    }
+  }
+  const threeCols = detectPageColumns(clusterSpansIntoLines(threeColSpans).flatMap((l) =>
+    // Split spans into individual column segments for direct detectPageColumns check
+    l.items.map((it) => ({
+      items: [it],
+      x1: it.x,
+      y1: it.y,
+      x2: it.x + it.w,
+      y2: it.y + it.h,
+      centerY: it.y + it.h / 2,
+      avgH: it.h,
+      text: it.text,
+    }))
+  ));
+  assert.equal(threeCols.length, 3);
+
+  // 6. PDF pageDimensions returned by extractPdfFromBuffer & symmetric-margin PaddleOCR bbox alignment
+  const samplePdf = createSampleTwoPagePdf('Page one body.', 'Page two body.');
+  const extracted = await extractPdfFromBuffer(samplePdf);
+  assert.equal(extracted.pageDimensions.length, 2);
+  assert.equal(Math.round(extracted.pageDimensions[0].width), 612);
+  assert.equal(Math.round(extracted.pageDimensions[0].height), 792);
+
+  const { root } = makeTempWorkspace();
+  try {
+    const mockNoDimJsonl = JSON.stringify({
+      result: {
+        layoutParsingResults: [
+          {
+            prunedResult: {
+              page_index: 0,
+              // Intentionally omit width/height to verify symmetric margin + PDF aspect alignment
+              parsing_res_list: [
+                {
+                  block_id: 0,
+                  block_order: 1,
+                  block_label: 'text',
+                  block_bbox: [100, 120, 900, 1180],
+                  block_content: 'Sample paragraph with symmetric 10% margins.',
+                },
+              ],
+            },
+            markdown: { text: 'Sample paragraph with symmetric 10% margins.', images: {} },
+          },
+        ],
+      },
+    });
+    const { layout } = await buildAndSaveLayoutFromPaddleJsonl({
+      paperId: 'papers/test-aspect',
+      paperAbsDir: root,
+      model: 'PaddleOCR-VL-1.5',
+      jsonlText: mockNoDimJsonl,
+      pageDimensions: [{ width: 612, height: 792 }],
+    });
+    const blk = layout.regions[0];
+    // Symmetric width est ~ 1000, aspect = 792/612 => ~1.294 => normalized x should be close to 0.10 (not skewed by 1.06)
+    assert.ok(blk.bbox.x >= 0.09 && blk.bbox.x <= 0.11, `expected x near 0.10, got ${blk.bbox.x}`);
+    assert.ok(blk.bbox.w >= 0.75 && blk.bbox.w <= 0.85, `expected w near 0.80, got ${blk.bbox.w}`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

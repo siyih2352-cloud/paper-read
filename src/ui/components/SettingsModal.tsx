@@ -43,6 +43,7 @@ interface SettingsModalProps {
   onSaved: (next: PublicPluginSettings, engineSummary?: AiEngineSummary) => void;
   onThemePresetChange?: (preset: ThemePreset) => void;
   onTitleDisplayModeChange?: (mode: TitleDisplayMode) => void;
+  onUiFontSizeChange?: (size: number) => void;
   onTranslationFontSizeChange?: (size: number) => void;
   onUpdateStatusChange?: (status: UpdateStatus) => void;
 }
@@ -79,6 +80,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSaved,
   onThemePresetChange,
   onTitleDisplayModeChange,
+  onUiFontSizeChange,
   onTranslationFontSizeChange,
   onUpdateStatusChange,
 }) => {
@@ -95,6 +97,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [titleDisplayMode, setTitleDisplayMode] = useState<TitleDisplayMode>(
     settings.titleDisplayMode || 'original'
+  );
+  const [uiFontSize, setUiFontSize] = useState<number>(
+    settings.uiFontSize ?? 14
   );
   const [translationFontSize, setTranslationFontSize] = useState<number>(
     settings.translationFontSize ?? 14
@@ -515,6 +520,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         autoTagOnImport,
         themePreset,
         titleDisplayMode,
+        uiFontSize,
         translationFontSize,
         translation: {
           provider,
@@ -645,7 +651,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="settings-card">
                   <div className="settings-card-head">
                     <span>自动更新</span>
-                    <span className="badge">v{updateStatus?.currentVersion || '1.15.1'}</span>
+                    <span className="badge">v{updateStatus?.currentVersion || '1.16.0'}</span>
                   </div>
 
                   <div className="settings-switch-row">
@@ -842,6 +848,58 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </button>
                       );
                     })}
+                  </div>
+                </div>
+
+                <div className="settings-card">
+                  <div className="settings-card-head">
+                    <span>界面字号</span>
+                    <span className="badge">{uiFontSize}px</span>
+                  </div>
+
+                  <div className="settings-switch-row">
+                    <span>快捷档位</span>
+                    <div className="segmented">
+                      {(
+                        [
+                          [12, '小'],
+                          [14, '标准'],
+                          [16, '大'],
+                          [18, '特大'],
+                        ] as const
+                      ).map(([sz, label]) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          className={uiFontSize === sz ? 'active' : ''}
+                          onClick={() => {
+                            setUiFontSize(sz);
+                            onUiFontSizeChange?.(sz);
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="ui-font-slider-row">
+                    <span style={{ fontSize: 12, color: 'var(--text-3)' }}>A</span>
+                    <input
+                      type="range"
+                      min={12}
+                      max={18}
+                      step={1}
+                      value={uiFontSize}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        setUiFontSize(next);
+                        onUiFontSizeChange?.(next);
+                      }}
+                      className="ui-font-slider"
+                      aria-label="界面字体大小"
+                    />
+                    <span style={{ fontSize: 17, fontWeight: 600, color: 'var(--text-2)' }}>A</span>
                   </div>
                 </div>
 

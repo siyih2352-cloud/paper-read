@@ -1,4 +1,9 @@
-import type { NoteKind, PaperRecord, ResearchSkillId } from './types.js';
+import type {
+  CustomSkillRecord,
+  NoteKind,
+  PaperRecord,
+  ResearchSkillId,
+} from './types.js';
 
 export interface ResearchSkillSpec {
   id: ResearchSkillId;
@@ -12,10 +17,12 @@ export interface ResearchSkillSpec {
   scope: 'single' | 'multi' | 'any';
   minPapers: number;
   maxPapers?: number;
+  grillEnabled?: boolean;
   grillRoundsHintZh: string;
   inputLabelZh: string;
   inputPlaceholderZh: string;
   quickPresetsZh: string[];
+  source?: 'builtin' | 'builtin-overridden' | 'custom';
 }
 
 export const NOTE_KIND_META: Record<
@@ -210,7 +217,14 @@ export const RESEARCH_SKILLS: ResearchSkillSpec[] = [
   },
 ];
 
-export function getSkillSpec(id: ResearchSkillId): ResearchSkillSpec {
+export function getSkillSpec(
+  id: ResearchSkillId,
+  catalog?: Array<ResearchSkillSpec | CustomSkillRecord>
+): ResearchSkillSpec {
+  if (catalog && catalog.length > 0) {
+    const customFound = catalog.find((s) => s.id === id);
+    if (customFound) return customFound;
+  }
   const found = RESEARCH_SKILLS.find((s) => s.id === id);
   return found || RESEARCH_SKILLS[0];
 }

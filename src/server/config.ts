@@ -5,6 +5,7 @@ import type {
   AiEngineProvider,
   BilibiliTranslateModel,
   CliEngineKind,
+  LibraryViewMode,
   PluginSettings,
   PublicPluginSettings,
   ThemePreset,
@@ -99,6 +100,8 @@ export function getDefaultSettings(): PluginSettings {
       githubProxy: '',
     },
     translationFontSize: 14,
+    uiFontSize: 14,
+    libraryViewMode: 'cards',
     titleDisplayMode: 'original',
     themePreset: 'default',
     autoTagOnImport: true,
@@ -236,6 +239,11 @@ export class ConfigStore {
         typeof s.translationFontSize === 'number'
           ? Math.max(12, Math.min(22, Math.round(s.translationFontSize)))
           : 14,
+      uiFontSize:
+        typeof s.uiFontSize === 'number'
+          ? Math.max(12, Math.min(18, Math.round(s.uiFontSize)))
+          : 14,
+      libraryViewMode: s.libraryViewMode === 'table' ? 'table' : 'cards',
       titleDisplayMode:
         s.titleDisplayMode === 'translated' || s.titleDisplayMode === 'bilingual'
           ? s.titleDisplayMode
@@ -299,6 +307,8 @@ export class ConfigStore {
     vaultPath?: string;
     defaultTopic?: string;
     translationFontSize?: number;
+    uiFontSize?: number;
+    libraryViewMode?: LibraryViewMode;
     titleDisplayMode?: TitleDisplayMode;
     themePreset?: ThemePreset;
     autoTagOnImport?: boolean;
@@ -363,6 +373,16 @@ export class ConfigStore {
         Number.isFinite(patch.translationFontSize)
           ? Math.max(12, Math.min(22, Math.round(patch.translationFontSize)))
           : cur.translationFontSize ?? 14,
+      uiFontSize:
+        typeof patch.uiFontSize === 'number' && Number.isFinite(patch.uiFontSize)
+          ? Math.max(12, Math.min(18, Math.round(patch.uiFontSize)))
+          : cur.uiFontSize ?? 14,
+      libraryViewMode:
+        patch.libraryViewMode === 'table' || patch.libraryViewMode === 'cards'
+          ? patch.libraryViewMode
+          : cur.libraryViewMode === 'table'
+            ? 'table'
+            : 'cards',
       titleDisplayMode:
         patch.titleDisplayMode === 'original' ||
         patch.titleDisplayMode === 'translated' ||

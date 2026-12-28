@@ -54,6 +54,11 @@ import {
   parseInterviewQuestionsJson,
   prepareSkillInterview,
 } from '../server/skill-runner.js';
+import {
+  SkillStore,
+  getSkillProtocolTemplate,
+  validateSkillMarkdown,
+} from '../server/skill-store.js';
 
 function createSampleTwoPagePdf(
   page1Content: string,
@@ -1652,6 +1657,225 @@ test('Auto-tagger: keyword extraction, Vault tag alignment, AI tier & zero-cost 
     assert.ok(metaRes.tags.includes('Speculative Decoding'));
 
     engine.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.16.0 UI preferences (uiFontSize, libraryViewMode) & disk-cached PDF thumbnails', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  const serverEntry = path.resolve(process.cwd(), 'dist/server/index.js');
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverEntry, '--data-dir', dataDir, '--vault', vaultPath],
+    env: {
+      ...process.env,
+      PAPERREAD_VAULT: vaultPath,
+      PAPERREAD_DATA_DIR: dataDir,
+    },
+  });
+  const client = new Client({ name: 'v116-test', version: '1.0.0' });
+
+  try {
+    await client.connect(transport);
+
+    // 1. Default settings check
+    const initRes = await client.callTool({ name: 'app_get_settings', arguments: {} });
+    const initSettings = (
+      initRes.structuredContent as {
+        settings: { uiFontSize: number; libraryViewMode: string };
+      }
+    ).settings;
+    assert.equal(initSettings.uiFontSize, 14);
+    assert.equal(initSettings.libraryViewMode, 'cards');
+
+    // 2. Persist uiFontSize (16) and libraryViewMode ('table')
+    const updRes = await client.callTool({
+      name: 'app_update_settings',
+      arguments: { uiFontSize: 16, libraryViewMode: 'table' },
+    });
+    const updSettings = (
+      updRes.structuredContent as {
+        settings: { uiFontSize: number; libraryViewMode: string };
+      }
+    ).settings;
+    assert.equal(updSettings.uiFontSize, 16);
+    assert.equal(updSettings.libraryViewMode, 'table');
+
+    // 3. Upload a PDF and roundtrip save/fetch thumbnail cache
+    const pdfBuf = createSampleTwoPagePdf(
+      'Thumb Cover Test Paper',
+      'Second page'
+    );
+    const upRes = await client.callTool({
+      name: 'app_upload_pdf',
+      arguments: {
+        filename: 'thumb-test.pdf',
+        pdf_base64: pdfBuf.toString('base64'),
+        topic: 'group-meeting',
+      },
+    });
+    const paperId = (
+      upRes.structuredContent as { paper: { paperId: string } }
+    ).paper.paperId;
+
+    // Initially no cached thumbnail
+    const emptyThumb = await client.callTool({
+      name: 'app_get_paper_thumbnails',
+      arguments: { paper_ids: [paperId] },
+    });
+    assert.deepEqual(
+      (emptyThumb.structuredContent as { thumbnails: Record<string, string> }).thumbnails,
+      {}
+    );
+
+    // Save a tiny valid JPEG data URL and read it back
+    const tinyJpegB64 = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9,
+    ]).toString('base64');
+    const dataUrl = `data:image/jpeg;base64,${tinyJpegB64}`;
+    const saveRes = await client.callTool({
+      name: 'app_save_paper_thumbnail',
+      arguments: { paper_id: paperId, data_url: dataUrl },
+    });
+    assert.equal((saveRes.structuredContent as { saved: boolean }).saved, true);
+
+    const hitThumb = await client.callTool({
+      name: 'app_get_paper_thumbnails',
+      arguments: { paper_ids: [paperId] },
+    });
+    assert.equal(
+      (hitThumb.structuredContent as { thumbnails: Record<string, string> }).thumbnails[
+        paperId
+      ],
+      dataUrl
+    );
+
+    // 4. Batch move papers via app_move_papers_batch (drag-and-drop backend)
+    const moveRes = await client.callTool({
+      name: 'app_move_papers_batch',
+      arguments: { paper_ids: [paperId], topic: 'bio/asthma' },
+    });
+    assert.equal(
+      (moveRes.structuredContent as { movedCount: number; topic: string }).movedCount,
+      1
+    );
+    assert.equal(
+      (moveRes.structuredContent as { topic: string }).topic,
+      'bio/asthma'
+    );
+
+    // 5. Skill Protocol validation + CRUD via MCP tools
+    const badVal = await client.callTool({
+      name: 'app_validate_skill',
+      arguments: { raw_markdown: 'No frontmatter at all' },
+    });
+    assert.equal(
+      (badVal.structuredContent as { validation: { valid: boolean } }).validation.valid,
+      false
+    );
+
+    const customSkillMd = [
+      '---',
+      'protocol: paperread-skill/v1',
+      'name: clinical-endpoint-audit',
+      'title_zh: 临床终点核查',
+      'subtitle_zh: 提取入排标准、样本量与主要终点',
+      'description: 针对临床试验论文核查研究设计与主要终点指标。',
+      'note_kind: critique',
+      'min_papers: 1',
+      'max_papers: 2',
+      'grill_enabled: true',
+      '---',
+      '',
+      'Extract inclusion/exclusion criteria, sample sizes, primary endpoints, effect sizes, and p-values.',
+      'Cite every claim inline with [ShortName, p.N](paperread://jump?paper=<paper_id>&page=N).',
+    ].join('\n');
+
+    const saveSkillRes = await client.callTool({
+      name: 'app_save_skill',
+      arguments: { raw_markdown: customSkillMd },
+    });
+    const savedList = (
+      saveSkillRes.structuredContent as { skills: Array<{ id: string; source: string }> }
+    ).skills;
+    assert.ok(
+      savedList.some((s) => s.id === 'clinical-endpoint-audit' && s.source === 'custom')
+    );
+
+    const delSkillRes = await client.callTool({
+      name: 'app_delete_skill',
+      arguments: { skill_id: 'clinical-endpoint-audit' },
+    });
+    assert.equal(
+      (delSkillRes.structuredContent as { action: string }).action,
+      'deleted'
+    );
+  } finally {
+    await client.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Skill Protocol v1 validator & SkillStore override/reset lifecycle', () => {
+  // 1. Default template must pass with zero errors and zero warnings
+  const tplVal = validateSkillMarkdown(getSkillProtocolTemplate());
+  assert.equal(tplVal.valid, true);
+  assert.equal(tplVal.diagnostics.length, 0);
+
+  // 2. Hard errors: destructive shell & binary output
+  const unsafeVal = validateSkillMarkdown(`---
+name: bad-skill
+title_zh: 危险技能
+note_kind: general
+---
+Run rm -rf /tmp/foo and output_format: pdf for every paper with page citations.
+`);
+  assert.equal(unsafeVal.valid, false);
+  assert.ok(unsafeVal.diagnostics.some((d) => d.code === 'UNSAFE_SHELL_COMMAND'));
+  assert.ok(unsafeVal.diagnostics.some((d) => d.code === 'NON_MARKDOWN_OUTPUT'));
+
+  // 3. Warnings (valid=true, warns on foreign tool + missing grounding)
+  const warnVal = validateSkillMarkdown(`---
+name: ext-imported
+title_zh: 外部导入测试
+subtitle_zh: 测试外部工具告警
+description: 测试外部工具告警
+note_kind: general
+---
+Use python3 and browser_subagent to analyze the document carefully and summarize key findings in Chinese Markdown.
+`);
+  assert.equal(warnVal.valid, true);
+  assert.ok(warnVal.diagnostics.some((d) => d.code === 'FOREIGN_TOOL_DEPENDENCY'));
+  assert.ok(warnVal.diagnostics.some((d) => d.code === 'MISSING_GROUNDING_RULE'));
+
+  // 4. Built-in override + reset back to default
+  const { root, vaultPath } = makeTempWorkspace();
+  try {
+    const store = new SkillStore(vaultPath);
+    const initial = store.listAllSkills();
+    assert.equal(initial.length, 7);
+    assert.equal(initial.find((s) => s.id === 'paper-deep-read')?.source, 'builtin');
+
+    store.saveSkill(`---
+protocol: paperread-skill/v1
+name: paper-deep-read
+title_zh: 精读定制版
+subtitle_zh: 我改写过的深度精读
+description: 个人定制的精读流程。
+note_kind: deep-read
+min_papers: 1
+max_papers: 1
+---
+Focus heavily on ablation tables and failure modes. Always cite pages as [Short, p.N].
+`);
+    const overridden = store.getSkill('paper-deep-read')!;
+    assert.equal(overridden.source, 'builtin-overridden');
+    assert.equal(overridden.titleZh, '精读定制版');
+
+    const reset = store.deleteOrResetSkill('paper-deep-read');
+    assert.equal(reset.action, 'reset');
+    assert.equal(store.getSkill('paper-deep-read')?.source, 'builtin');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

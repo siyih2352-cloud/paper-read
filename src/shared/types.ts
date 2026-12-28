@@ -10,7 +10,7 @@ export type NoteKind =
   | 'qa'
   | 'general';
 
-export type ResearchSkillId =
+export type BuiltinResearchSkillId =
   | 'paper-deep-read'
   | 'paper-critique'
   | 'paper-compare'
@@ -19,7 +19,49 @@ export type ResearchSkillId =
   | 'academic-writing'
   | 'paper-qa';
 
+export type ResearchSkillId = BuiltinResearchSkillId | (string & {});
+
+export type SkillSourceKind = 'builtin' | 'builtin-overridden' | 'custom';
+
+export interface SkillValidationDiagnostic {
+  severity: 'error' | 'warning';
+  code: string;
+  message: string;
+  field?: string;
+}
+
+export interface CustomSkillRecord {
+  id: ResearchSkillId;
+  skillName: string;
+  titleZh: string;
+  shortLabelZh: string;
+  subtitleZh: string;
+  descriptionZh: string;
+  noteKind: NoteKind;
+  outputDir: string;
+  scope: 'single' | 'multi' | 'any';
+  minPapers: number;
+  maxPapers?: number;
+  grillEnabled: boolean;
+  grillRoundsHintZh: string;
+  inputLabelZh: string;
+  inputPlaceholderZh: string;
+  quickPresetsZh: string[];
+  source: SkillSourceKind;
+  rawMarkdown: string;
+  body: string;
+  updatedAt?: string;
+}
+
+export interface SkillValidationResult {
+  valid: boolean;
+  diagnostics: SkillValidationDiagnostic[];
+  parsedSpec?: CustomSkillRecord;
+}
+
 export type TitleDisplayMode = 'original' | 'translated' | 'bilingual';
+
+export type LibraryViewMode = 'cards' | 'table';
 
 export type ThemePreset = 'default' | 'claude' | 'codex' | 'linear';
 
@@ -363,6 +405,8 @@ export interface PluginSettings {
   easyscholar: EasyScholarConfig;
   update: UpdateConfig;
   translationFontSize?: number;
+  uiFontSize?: number;
+  libraryViewMode?: LibraryViewMode;
   titleDisplayMode?: TitleDisplayMode;
   themePreset?: ThemePreset;
   autoTagOnImport?: boolean;
@@ -441,6 +485,7 @@ export interface BootstrapPayload {
   duplicateGroupCount: number;
   updateStatus?: UpdateStatus;
   aiEngineSummary?: AiEngineSummary;
+  skills?: CustomSkillRecord[];
   activeCommand?: {
     paperId?: string;
     notePath?: string;

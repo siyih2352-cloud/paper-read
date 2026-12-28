@@ -26,6 +26,8 @@ import {
 import type {
   AiEngineSummary,
   BootstrapPayload,
+  CustomSkillRecord,
+  LibraryViewMode,
   NoteDocument,
   NoteKind,
   PaperLayout,
@@ -57,6 +59,8 @@ import { TrashModal } from './components/TrashModal';
 import { DuplicatesModal } from './components/DuplicatesModal';
 import { MetadataModal } from './components/MetadataModal';
 import { SkillLauncherModal } from './components/SkillLauncherModal';
+import { SkillEditorModal } from './components/SkillEditorModal';
+import { RESEARCH_SKILLS } from '../shared/skills';
 
 export const App: React.FC = () => {
   const bridge = useMemo(() => new PaperReadHostBridge(), []);
@@ -83,6 +87,7 @@ export const App: React.FC = () => {
   const [agenteroCatalogDetected, setAgenteroCatalogDetected] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [aiEngineSummary, setAiEngineSummary] = useState<AiEngineSummary | null>(null);
+  const [skills, setSkills] = useState<CustomSkillRecord[]>([]);
   const [skillJobs, setSkillJobs] = useState<SkillJobStatus[]>([]);
   const [dismissedJobIds, setDismissedJobIds] = useState<Set<string>>(() => new Set());
   const handledDoneJobsRef = useRef<Set<string>>(new Set());
@@ -120,6 +125,10 @@ export const App: React.FC = () => {
     skillId: ResearchSkillId;
     papers: PaperRecord[];
   } | null>(null);
+  const [skillEditorModal, setSkillEditorModal] = useState<{
+    open: boolean;
+    skill?: CustomSkillRecord | null;
+  }>({ open: false, skill: null });
   const [showReaderSkillsMenu, setShowReaderSkillsMenu] = useState(false);
   const [readerSkillsMenuPos, setReaderSkillsMenuPos] = useState<{ top: number; right: number }>({ top: 46, right: 10 });
   const readerSkillsMenuRef = useRef<HTMLDivElement>(null);
@@ -142,6 +151,14 @@ export const App: React.FC = () => {
       ? settings.titleDisplayMode
       : 'original';
 
+  const libraryViewMode: LibraryViewMode =
+    settings?.libraryViewMode === 'table' ? 'table' : 'cards';
+
+  const uiFontSize: number =
+    typeof settings?.uiFontSize === 'number'
+      ? Math.max(12, Math.min(18, Math.round(settings.uiFontSize)))
+      : 14;
+
   const handleTitleDisplayModeChange = useCallback(
     (nextMode: TitleDisplayMode) => {
       setSettings((prev) =>
@@ -149,6 +166,32 @@ export const App: React.FC = () => {
       );
       bridge
         .callTool('app_update_settings', { titleDisplayMode: nextMode })
+        .catch(() => {});
+    },
+    [bridge]
+  );
+
+  const handleLibraryViewModeChange = useCallback(
+    (nextMode: LibraryViewMode) => {
+      setSettings((prev) =>
+        prev ? { ...prev, libraryViewMode: nextMode } : prev
+      );
+      bridge
+        .callTool('app_update_settings', { libraryViewMode: nextMode })
+        .catch(() => {});
+    },
+    [bridge]
+  );
+
+  const handleUiFontSizeChange = useCallback(
+    (nextSize: number) => {
+      const clamped = Math.max(12, Math.min(18, Math.round(nextSize)));
+      document.documentElement.style.setProperty('--ui-font-size', `${clamped}px`);
+      setSettings((prev) =>
+        prev ? { ...prev, uiFontSize: clamped } : prev
+      );
+      bridge
+        .callTool('app_update_settings', { uiFontSize: clamped })
         .catch(() => {});
     },
     [bridge]
@@ -180,10 +223,14 @@ export const App: React.FC = () => {
     [bridge]
   );
 
-  // Sync preset theme attribute whenever settings load or change
+  // Sync preset theme attribute & UI font size whenever settings load or change
   useEffect(() => {
     applyThemePreset(settings?.themePreset);
   }, [settings?.themePreset]);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--ui-font-size', `${uiFontSize}px`);
+  }, [uiFontSize]);
 
   // Silently backfill missing Chinese paper titles in background when user selects translated/bilingual mode
   useEffect(() => {
@@ -329,6 +376,9 @@ export const App: React.FC = () => {
     }
     if (payload.aiEngineSummary) {
       setAiEngineSummary(payload.aiEngineSummary);
+    }
+    if (Array.isArray(payload.skills)) {
+      setSkills(payload.skills);
     }
     setBooting(false);
   }, []);
@@ -916,18 +966,18 @@ export const App: React.FC = () => {
                 {isWide ? (
                   <>
                     <button
-                      className="btn btn-ghost btn-icon btn-sm"
+                      className="btn btn-ghost btn-sm"
                       onClick={() => setEditingMetaPaper(activePaper)}
                       title="编辑元数据 / 标签 / 补挂 PDF"
                     >
-                      <Pencil size={13} />
+                      <Pencil size={13} /> 编辑
                     </button>
                     <button
-                      className="btn btn-ghost btn-icon btn-sm"
+                      className="btn btn-ghost btn-sm"
                       onClick={() => handleTrashPaper(activePaper)}
                       title="移入回收站"
                     >
-                      <Trash2 size={13} />
+                      <Trash2 size={13} /> 删除
                     </button>
                     <button
                       className={`btn btn-sm ${splitEnabled ? 'btn-primary' : 'btn-ghost'}`}
@@ -938,11 +988,11 @@ export const App: React.FC = () => {
                       {splitEnabled ? '双栏' : '单栏'}
                     </button>
                     <button
-                      className="btn btn-ghost btn-icon btn-sm"
+                      className="btn btn-ghost btn-sm"
                       onClick={() => setShowImport(true)}
                       title="导入论文"
                     >
-                      <Plus size={14} />
+                      <Plus size={14} /> 导入
                     </button>
                   </>
                 ) : (
@@ -973,15 +1023,16 @@ export const App: React.FC = () => {
             )}
             {view !== 'paper' && (
               <button
-                className="btn btn-ghost btn-icon btn-sm"
+                className={`btn btn-ghost btn-sm${isWide ? '' : ' btn-icon'}`}
                 onClick={() => setShowImport(true)}
                 title="导入论文"
               >
                 <Plus size={14} />
+                {isWide && '导入'}
               </button>
             )}
             <button
-              className="btn btn-ghost btn-icon btn-sm"
+              className={`btn btn-ghost btn-sm${isWide ? '' : ' btn-icon'}`}
               onClick={() => {
                 setShowReaderSkillsMenu(false);
                 setShowTopbarMoreMenu(false);
@@ -991,6 +1042,7 @@ export const App: React.FC = () => {
               title="设置"
             >
               <Settings size={14} />
+              {isWide && '设置'}
             </button>
           </div>
         </header>
@@ -1131,16 +1183,21 @@ export const App: React.FC = () => {
             topics={topics}
             allTags={allTags}
             notes={notes}
+            skills={skills}
             vaultPath={settings?.vaultPath || '~/PaperRead'}
             agenteroCatalogDetected={agenteroCatalogDetected}
             trashCount={trashCount}
             duplicateGroupCount={duplicateGroupCount}
             isWide={width >= 720}
             titleDisplayMode={titleDisplayMode}
+            libraryViewMode={libraryViewMode}
+            uiFontSize={uiFontSize}
             translatingTitleIds={translatingTitleIds}
             bridge={bridge}
             caps={caps}
             onTitleDisplayModeChange={handleTitleDisplayModeChange}
+            onLibraryViewModeChange={handleLibraryViewModeChange}
+            onUiFontSizeChange={handleUiFontSizeChange}
             onOpenPaper={openPaper}
             onOpenVaultNote={openVaultNote}
             onOpenImport={() => setShowImport(true)}
@@ -1156,6 +1213,8 @@ export const App: React.FC = () => {
             onRescan={handleRescan}
             onCreateVaultNote={handleCreateVaultNote}
             onLaunchSkill={handleLaunchSkill}
+            onCreateSkill={() => setSkillEditorModal({ open: true, skill: null })}
+            onEditSkill={(sk) => setSkillEditorModal({ open: true, skill: sk })}
             onAttachPapersContext={handleAttachPapersContext}
             onFoldersChanged={async (msg) => {
               await refreshBootstrap(true);
@@ -1387,6 +1446,7 @@ export const App: React.FC = () => {
           onClose={() => setShowSettings(false)}
           onThemePresetChange={handleThemePresetChange}
           onTitleDisplayModeChange={handleTitleDisplayModeChange}
+          onUiFontSizeChange={handleUiFontSizeChange}
           onTranslationFontSizeChange={handleTranslationFontSizeChange}
           onUpdateStatusChange={(st) => {
             setUpdateStatus(st);
@@ -1448,6 +1508,7 @@ export const App: React.FC = () => {
           initialSkillId={skillModal.skillId}
           initialPapers={skillModal.papers}
           allPapers={papers}
+          skills={skills}
           aiEngineSummary={aiEngineSummary}
           hasParserToken={Boolean(settings?.parser?.hasAccessToken)}
           activeSkillJobs={skillJobs}
@@ -1469,6 +1530,24 @@ export const App: React.FC = () => {
           onPapersRefreshed={() => refreshBootstrap(true)}
           onClose={() => setSkillModal(null)}
           onToast={showToast}
+        />
+      )}
+
+      {skillEditorModal.open && (
+        <SkillEditorModal
+          editingSkill={skillEditorModal.skill}
+          aiEngineSummary={aiEngineSummary}
+          bridge={bridge}
+          onSkillsChanged={(nextSkills, msg) => {
+            setSkills(nextSkills);
+            showToast(msg);
+          }}
+          onOpenAiEngineSettings={() => {
+            setSkillEditorModal({ open: false, skill: null });
+            setSettingsTab('ai_engine');
+            setShowSettings(true);
+          }}
+          onClose={() => setSkillEditorModal({ open: false, skill: null })}
         />
       )}
 
@@ -1547,54 +1626,24 @@ export const App: React.FC = () => {
             right: readerSkillsMenuPos.right,
           }}
         >
-          <button
-            type="button"
-            className="reader-skills-menu-item"
-            onClick={() => handleLaunchSkill('paper-deep-read', [activePaper])}
-          >
-            <span className="reader-skills-menu-title">精读讲义</span>
-            <span className="reader-skills-menu-sub">核心方法、主图与实验拆解</span>
-          </button>
-          <button
-            type="button"
-            className="reader-skills-menu-item"
-            onClick={() => handleLaunchSkill('paper-critique', [activePaper])}
-          >
-            <span className="reader-skills-menu-title">批判审稿</span>
-            <span className="reader-skills-menu-sub">假设漏洞、实验偏差与复现风险</span>
-          </button>
-          <button
-            type="button"
-            className="reader-skills-menu-item"
-            onClick={() => handleLaunchSkill('paper-qa', [activePaper])}
-          >
-            <span className="reader-skills-menu-title">原文问答</span>
-            <span className="reader-skills-menu-sub">按页码核验并沉淀问答</span>
-          </button>
-          <button
-            type="button"
-            className="reader-skills-menu-item"
-            onClick={() => handleLaunchSkill('paper-compare', [activePaper])}
-          >
-            <span className="reader-skills-menu-title">多篇对比</span>
-            <span className="reader-skills-menu-sub">选择其他论文生成对比矩阵</span>
-          </button>
-          <button
-            type="button"
-            className="reader-skills-menu-item"
-            onClick={() => handleLaunchSkill('idea-evaluator', [activePaper])}
-          >
-            <span className="reader-skills-menu-title">Idea 评估</span>
-            <span className="reader-skills-menu-sub">致命缺陷早筛与五维评分</span>
-          </button>
-          <button
-            type="button"
-            className="reader-skills-menu-item"
-            onClick={() => handleLaunchSkill('academic-writing', [activePaper])}
-          >
-            <span className="reader-skills-menu-title">学术写作</span>
-            <span className="reader-skills-menu-sub">起草 Related Work 与论据核查</span>
-          </button>
+          {(skills.length > 0 ? skills : RESEARCH_SKILLS).map((sk) => (
+            <button
+              key={sk.id}
+              type="button"
+              className="reader-skills-menu-item"
+              onClick={() => handleLaunchSkill(sk.id, [activePaper])}
+            >
+              <span className="reader-skills-menu-title">
+                {sk.titleZh}
+                {'source' in sk && sk.source === 'custom' && (
+                  <span className="badge badge-done" style={{ marginLeft: 6 }}>
+                    自定义
+                  </span>
+                )}
+              </span>
+              <span className="reader-skills-menu-sub">{sk.subtitleZh}</span>
+            </button>
+          ))}
           {caps.canUpdateContext && (
             <>
               <div className="reader-skills-menu-divider" />

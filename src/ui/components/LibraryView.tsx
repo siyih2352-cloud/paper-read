@@ -4,10 +4,9 @@ import {
   ArrowUpDown,
   BookOpen,
   Check,
-  CheckCircle2,
   CheckSquare,
-  Circle,
-  Clock,
+  ChevronDown,
+  ChevronRight,
   Columns3,
   Compass,
   CopyCheck,
@@ -15,9 +14,12 @@ import {
   FileText,
   Folder,
   FolderInput,
+  FolderOpen,
   FolderPlus,
   Hash,
   Languages,
+  LayoutGrid,
+  Library,
   Lightbulb,
   Loader2,
   MessageCircleQuestion,
@@ -30,11 +32,14 @@ import {
   Settings,
   Sparkles,
   Square,
+  Table2,
   Trash2,
   Wand2,
   X,
 } from 'lucide-react';
 import type {
+  CustomSkillRecord,
+  LibraryViewMode,
   NoteKind,
   PaperRecord,
   ReadingState,
@@ -49,22 +54,28 @@ import {
   RESEARCH_SKILLS,
 } from '../../shared/skills';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
+import { usePaperThumbnails } from '../lib/pdfThumb';
 
 interface LibraryViewProps {
   papers: PaperRecord[];
   topics: string[];
   allTags: string[];
   notes: VaultNoteSummary[];
+  skills?: CustomSkillRecord[];
   vaultPath: string;
   agenteroCatalogDetected: boolean;
   trashCount: number;
   duplicateGroupCount: number;
   isWide: boolean;
   titleDisplayMode: TitleDisplayMode;
+  libraryViewMode: LibraryViewMode;
+  uiFontSize: number;
   translatingTitleIds: Set<string>;
   bridge: PaperReadHostBridge;
   caps: HostCapabilitiesSummary;
   onTitleDisplayModeChange: (mode: TitleDisplayMode) => void;
+  onLibraryViewModeChange: (mode: LibraryViewMode) => void;
+  onUiFontSizeChange: (size: number) => void;
   onOpenPaper: (paperId: string, page?: number, markId?: string) => void;
   onOpenVaultNote: (notePath: string) => void;
   onOpenImport: () => void;
@@ -77,11 +88,23 @@ interface LibraryViewProps {
   onRescan: () => Promise<void>;
   onCreateVaultNote: (title: string, kind?: NoteKind) => Promise<void>;
   onLaunchSkill: (skillId: ResearchSkillId, papers: PaperRecord[]) => void;
+  onCreateSkill?: () => void;
+  onEditSkill?: (skill: CustomSkillRecord) => void;
   onAttachPapersContext: (papers: PaperRecord[]) => Promise<void>;
   onFoldersChanged?: (message: string) => Promise<void>;
 }
 
 type SortKey = 'updated' | 'impact_factor' | 'year' | 'title';
+
+interface FolderTreeNode {
+  path: string;
+  name: string;
+  parentPath: string;
+  children: FolderTreeNode[];
+  directPapers: PaperRecord[];
+  allPapers: PaperRecord[];
+  previewPapers: PaperRecord[];
+}
 
 const STATE_LABEL: Record<ReadingState, string> = {
   unread: '未读',
@@ -89,21 +112,102 @@ const STATE_LABEL: Record<ReadingState, string> = {
   done: '已读完',
 };
 
+function buildFolderTree(
+  topics: string[],
+  papers: PaperRecord[]
+): {
+  roots: FolderTreeNode[];
+  byPath: Map<string, FolderTreeNode>;
+} {
+  const allPaths = new Set<string>();
+  const addPathWithAncestors = (raw: string) => {
+    const clean = raw.replace(/^\/+|\/+$/g, '').trim();
+    if (!clean) return;
+    const parts = clean.split('/').filter(Boolean);
+    let cur = '';
+    for (const seg of parts) {
+      cur = cur ? `${cur}/${seg}` : seg;
+      allPaths.add(cur);
+    }
+  };
+  for (const t of topics) addPathWithAncestors(t);
+  for (const p of papers) {
+    if (p.topic) addPathWithAncestors(p.topic);
+  }
+
+  const byPath = new Map<string, FolderTreeNode>();
+  const sortedPaths = Array.from(allPaths).sort((a, b) => a.localeCompare(b));
+  for (const fullPath of sortedPaths) {
+    const idx = fullPath.lastIndexOf('/');
+    const parentPath = idx >= 0 ? fullPath.slice(0, idx) : '';
+    const name = idx >= 0 ? fullPath.slice(idx + 1) : fullPath;
+    byPath.set(fullPath, {
+      path: fullPath,
+      name,
+      parentPath,
+      children: [],
+      directPapers: [],
+      allPapers: [],
+      previewPapers: [],
+    });
+  }
+
+  const roots: FolderTreeNode[] = [];
+  for (const node of byPath.values()) {
+    if (node.parentPath && byPath.has(node.parentPath)) {
+      byPath.get(node.parentPath)!.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+
+  for (const p of papers) {
+    const clean = (p.topic || '').replace(/^\/+|\/+$/g, '').trim();
+    if (!clean) continue;
+    const direct = byPath.get(clean);
+    if (direct) direct.directPapers.push(p);
+    // Walk up ancestors to populate allPapers
+    const parts = clean.split('/').filter(Boolean);
+    let cur = '';
+    for (const seg of parts) {
+      cur = cur ? `${cur}/${seg}` : seg;
+      const anc = byPath.get(cur);
+      if (anc) anc.allPapers.push(p);
+    }
+  }
+
+  for (const node of byPath.values()) {
+    node.children.sort((a, b) => a.name.localeCompare(b.name));
+    node.directPapers.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    node.allPapers.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const withPdf = node.allPapers.filter((p) => p.hasPdf);
+    const withoutPdf = node.allPapers.filter((p) => !p.hasPdf);
+    node.previewPapers = [...withPdf, ...withoutPdf].slice(0, 3);
+  }
+
+  return { roots, byPath };
+}
+
 export const LibraryView: React.FC<LibraryViewProps> = ({
   papers,
   topics,
   allTags,
   notes,
+  skills,
   vaultPath,
   agenteroCatalogDetected,
   trashCount,
   duplicateGroupCount,
   isWide,
   titleDisplayMode,
+  libraryViewMode,
+  uiFontSize,
   translatingTitleIds,
   bridge,
   caps,
   onTitleDisplayModeChange,
+  onLibraryViewModeChange,
+  onUiFontSizeChange,
   onOpenPaper,
   onOpenVaultNote,
   onOpenImport,
@@ -116,6 +220,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onRescan,
   onCreateVaultNote,
   onLaunchSkill,
+  onCreateSkill,
+  onEditSkill,
   onAttachPapersContext,
   onFoldersChanged,
 }) => {
@@ -135,6 +241,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [newNoteKind, setNewNoteKind] = useState<NoteKind>('general');
   const [creatingNote, setCreatingNote] = useState(false);
 
+  // Sidebar folder tree expansion state
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
+
   // Folder management state
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
@@ -146,6 +255,114 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   // Move paper to folder modal state
   const [movingPaper, setMovingPaper] = useState<PaperRecord | null>(null);
   const [moveTargetFolder, setMoveTargetFolder] = useState('');
+
+  // Drag-and-drop papers into folders state
+  const [draggingPaperIds, setDraggingPaperIds] = useState<string[]>([]);
+  const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+
+  const availableSkills = useMemo<CustomSkillRecord[]>(() => {
+    if (skills && skills.length > 0) return skills;
+    return RESEARCH_SKILLS.map((s) => ({
+      ...s,
+      grillEnabled: true,
+      source: 'builtin' as const,
+      rawMarkdown: '',
+      body: '',
+    }));
+  }, [skills]);
+
+  const handlePaperDragStart = (e: React.DragEvent, paperId: string) => {
+    const ids = selectedPaperIds.has(paperId)
+      ? Array.from(selectedPaperIds)
+      : [paperId];
+    setDraggingPaperIds(ids);
+    e.dataTransfer.effectAllowed = 'move';
+    try {
+      e.dataTransfer.setData('application/x-paperread-papers', JSON.stringify(ids));
+      e.dataTransfer.setData('text/plain', ids.join(','));
+    } catch {
+      // ignore sandbox dataTransfer quirks
+    }
+  };
+
+  const handlePaperDragEnd = () => {
+    setDraggingPaperIds([]);
+    setDragOverTarget(null);
+  };
+
+  const handleFolderDragOver = (e: React.DragEvent, targetKey: string) => {
+    const hasPayload =
+      draggingPaperIds.length > 0 ||
+      Array.from(e.dataTransfer.types || []).includes('application/x-paperread-papers');
+    if (!hasPayload) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (dragOverTarget !== targetKey) setDragOverTarget(targetKey);
+  };
+
+  const handleFolderDragLeave = (e: React.DragEvent, targetKey: string) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    if (dragOverTarget === targetKey) setDragOverTarget(null);
+  };
+
+  const handleFolderDrop = async (e: React.DragEvent, targetTopic: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    let ids = draggingPaperIds;
+    if (ids.length === 0) {
+      try {
+        const raw = e.dataTransfer.getData('application/x-paperread-papers');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) ids = parsed.map(String);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    setDraggingPaperIds([]);
+    setDragOverTarget(null);
+    if (!ids || ids.length === 0) return;
+
+    setFolderBusy(true);
+    try {
+      const res = await bridge.callTool<{ movedCount: number; topic: string }>(
+        'app_move_papers_batch',
+        { paper_ids: ids, topic: targetTopic }
+      );
+      setSelectedPaperIds((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+      await onFoldersChanged?.(
+        res.movedCount > 0
+          ? `已将 ${res.movedCount} 篇论文拖入「${targetTopic || '根目录 (papers/)'}」`
+          : `所选论文已在「${targetTopic || '根目录 (papers/)'}」中`
+      );
+    } catch (err) {
+      await onFoldersChanged?.(
+        `移动失败：${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setFolderBusy(false);
+    }
+  };
+
+  const { roots: folderRoots, byPath: foldersByPath } = useMemo(
+    () => buildFolderTree(topics, papers),
+    [topics, papers]
+  );
+
+  const hasActiveFilter = Boolean(
+    selectedState !== 'all' || selectedTag || searchText.trim()
+  );
+
+  const visibleSubfolders = useMemo<FolderTreeNode[]>(() => {
+    if (hasActiveFilter || ftsHits !== null) return [];
+    if (!selectedTopic) return folderRoots;
+    return foldersByPath.get(selectedTopic)?.children || [];
+  }, [hasActiveFilter, ftsHits, selectedTopic, folderRoots, foldersByPath]);
 
   const filteredPapers = useMemo(() => {
     const list = papers.filter((p) => {
@@ -206,19 +423,108 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     titleDisplayMode,
   ]);
 
-  const countPapersInFolder = (folder: string) =>
-    papers.filter((p) => p.topic === folder || p.topic.startsWith(`${folder}/`)).length;
+  // Papers shown directly below folder cards/rows in the current directory
+  const displayedDirectoryPapers = useMemo(() => {
+    if (hasActiveFilter || !selectedTopic) {
+      // At root without filters: show root papers first if any exist; if all papers live in folders, show all papers below folders
+      if (!hasActiveFilter && !selectedTopic && visibleSubfolders.length > 0) {
+        const rootOnly = filteredPapers.filter((p) => !p.topic);
+        return rootOnly.length > 0 ? rootOnly : filteredPapers;
+      }
+      return filteredPapers;
+    }
+    // Inside a folder with subfolders: prioritize direct papers, or all descendant papers if no direct papers
+    if (visibleSubfolders.length > 0) {
+      const direct = filteredPapers.filter((p) => p.topic === selectedTopic);
+      return direct.length > 0 ? direct : filteredPapers;
+    }
+    return filteredPapers;
+  }, [filteredPapers, hasActiveFilter, selectedTopic, visibleSubfolders.length]);
+
+  const showingRootFallbackAll =
+    !hasActiveFilter &&
+    !selectedTopic &&
+    visibleSubfolders.length > 0 &&
+    filteredPapers.every((p) => Boolean(p.topic));
+
+  // Collect paper IDs needing PDF page-1 thumbnails in Card View (folder previews + visible cards)
+  const thumbPaperIds = useMemo(() => {
+    if (section !== 'papers' || libraryViewMode !== 'cards' || ftsHits !== null) {
+      return [];
+    }
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const push = (p: PaperRecord) => {
+      if (!p.hasPdf || seen.has(p.paperId)) return;
+      seen.add(p.paperId);
+      ids.push(p.paperId);
+    };
+    for (const folder of visibleSubfolders) {
+      for (const p of folder.previewPapers) push(p);
+    }
+    for (const p of displayedDirectoryPapers.slice(0, 36)) {
+      push(p);
+    }
+    return ids;
+  }, [section, libraryViewMode, ftsHits, visibleSubfolders, displayedDirectoryPapers]);
+
+  const thumbnails = usePaperThumbnails(
+    bridge,
+    thumbPaperIds,
+    section === 'papers' && libraryViewMode === 'cards' && ftsHits === null
+  );
+
+  const toggleExpandFolder = (folderPath: string) => {
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderPath)) next.delete(folderPath);
+      else next.add(folderPath);
+      return next;
+    });
+  };
+
+  const enterFolder = (folderPath: string) => {
+    setSection('papers');
+    setSelectedTopic(folderPath);
+    setFtsHits(null);
+    if (folderPath) {
+      setExpandedFolders((prev) => {
+        const next = new Set(prev);
+        const parts = folderPath.split('/').filter(Boolean);
+        let cur = '';
+        for (const seg of parts) {
+          cur = cur ? `${cur}/${seg}` : seg;
+          next.add(cur);
+        }
+        return next;
+      });
+    }
+  };
+
+  const breadcrumbSegments = useMemo(() => {
+    if (!selectedTopic) return [];
+    const parts = selectedTopic.split('/').filter(Boolean);
+    const segs: Array<{ label: string; path: string }> = [];
+    let cur = '';
+    for (const p of parts) {
+      cur = cur ? `${cur}/${p}` : p;
+      segs.push({ label: p, path: cur });
+    }
+    return segs;
+  }, [selectedTopic]);
 
   const handleCreateFolder = async (e: React.FormEvent) => {
     e.preventDefault();
-    const name = newFolderName.trim();
-    if (!name) return;
+    const raw = newFolderName.trim();
+    if (!raw) return;
+    const fullPath =
+      selectedTopic && !raw.includes('/') ? `${selectedTopic}/${raw}` : raw;
     setFolderBusy(true);
     setFolderError(null);
     try {
       const res = await bridge.callTool<{ topic: string }>('app_manage_folder', {
         action: 'create',
-        folder_path: name,
+        folder_path: fullPath,
       });
       setNewFolderName('');
       setCreatingFolder(false);
@@ -388,17 +694,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     });
   };
 
-  const allFilteredSelected =
-    filteredPapers.length > 0 &&
-    filteredPapers.every((p) => selectedPaperIds.has(p.paperId));
+  const allDisplayedSelected =
+    displayedDirectoryPapers.length > 0 &&
+    displayedDirectoryPapers.every((p) => selectedPaperIds.has(p.paperId));
 
-  const toggleSelectAllFiltered = () => {
+  const toggleSelectAllDisplayed = () => {
     setSelectedPaperIds((prev) => {
       const next = new Set(prev);
-      if (allFilteredSelected) {
-        for (const p of filteredPapers) next.delete(p.paperId);
+      if (allDisplayedSelected) {
+        for (const p of displayedDirectoryPapers) next.delete(p.paperId);
       } else {
-        for (const p of filteredPapers) next.add(p.paperId);
+        for (const p of displayedDirectoryPapers) next.add(p.paperId);
       }
       return next;
     });
@@ -409,21 +715,157 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     return notes.filter((n) => (n.kind || 'general') === selectedNoteKind);
   }, [notes, selectedNoteKind]);
 
+  const getPaperDisplayTitle = (p: PaperRecord) => {
+    const hasZh = Boolean(p.titleZh && p.titleZh.trim());
+    const primary = titleDisplayMode !== 'original' && hasZh ? p.titleZh : p.title;
+    const bilingualSub =
+      titleDisplayMode === 'bilingual' &&
+      hasZh &&
+      p.titleZh.trim() !== p.title.trim()
+        ? p.title
+        : null;
+    return { primary, bilingualSub, hasZh };
+  };
+
+  const renderSidebarFolderNode = (node: FolderTreeNode, depth: number) => {
+    const isExpanded = expandedFolders.has(node.path);
+    const isActive = section === 'papers' && selectedTopic === node.path;
+    const hasExpandable =
+      node.children.length > 0 || node.directPapers.length > 0;
+
+    return (
+      <div key={node.path} className="sidebar-tree-branch">
+        <div
+          className={`sidebar-tree-row${isActive ? ' active' : ''}${
+            dragOverTarget === node.path ? ' drop-target-active' : ''
+          }`}
+          style={{ paddingLeft: 8 + depth * 14 }}
+          onDragOver={(e) => handleFolderDragOver(e, node.path)}
+          onDragLeave={(e) => handleFolderDragLeave(e, node.path)}
+          onDrop={(e) => void handleFolderDrop(e, node.path)}
+        >
+          <button
+            type="button"
+            className={`sidebar-tree-chevron${hasExpandable ? '' : ' invisible'}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleExpandFolder(node.path);
+            }}
+            title={isExpanded ? '收起文件夹' : '展开查看论文'}
+          >
+            {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          </button>
+          <button
+            type="button"
+            className="sidebar-tree-btn"
+            onClick={() => enterFolder(node.path)}
+            title={`${node.path}（${node.allPapers.length} 篇）`}
+          >
+            {isExpanded || isActive ? (
+              <FolderOpen size={14} className="sidebar-folder-icon" />
+            ) : (
+              <Folder size={14} className="sidebar-folder-icon" />
+            )}
+            <span className="sidebar-tree-label">{node.name}</span>
+            <span className="sidebar-tree-count">{node.allPapers.length}</span>
+          </button>
+          <div className="folder-row-actions">
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              style={{ width: 22, height: 22 }}
+              title="重命名文件夹"
+              onClick={(e) => {
+                e.stopPropagation();
+                setRenamingFolder(node.path);
+                setRenameFolderDraft(node.path);
+                setFolderError(null);
+              }}
+            >
+              <Pencil size={11} />
+            </button>
+            {node.allPapers.length === 0 && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon btn-sm"
+                style={{ width: 22, height: 22, color: 'var(--danger)' }}
+                title="删除空文件夹"
+                disabled={folderBusy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleDeleteFolder(node.path);
+                }}
+              >
+                <Trash2 size={11} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isExpanded && (
+          <div className="sidebar-tree-children">
+            {node.children.map((child) =>
+              renderSidebarFolderNode(child, depth + 1)
+            )}
+            {node.directPapers.map((p) => {
+              const { primary } = getPaperDisplayTitle(p);
+              return (
+                <button
+                  key={p.paperId}
+                  type="button"
+                  className="sidebar-tree-paper"
+                  style={{ paddingLeft: 28 + depth * 14 }}
+                  onClick={() => onOpenPaper(p.paperId)}
+                  title={primary}
+                >
+                  <FileText size={12} className="sidebar-paper-icon" />
+                  <span className="sidebar-tree-label">{primary}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderPaperCoverFallback = (p: PaperRecord, compact = false) => {
+    const { primary } = getPaperDisplayTitle(p);
+    return (
+      <div className={`paper-cover-fallback${compact ? ' compact' : ''}`}>
+        <div className="paper-cover-fallback-venue">
+          {p.venue || (p.arxivId ? `arXiv:${p.arxivId}` : 'Academic Paper')}
+        </div>
+        <div className="paper-cover-fallback-title">{primary}</div>
+        {!compact && p.authors.length > 0 && (
+          <div className="paper-cover-fallback-authors">
+            {p.authors.slice(0, 2).join(', ')}
+            {p.authors.length > 2 ? ' et al.' : ''}
+          </div>
+        )}
+        <div className="paper-cover-fallback-lines" aria-hidden="true">
+          <span />
+          <span />
+          <span style={{ width: '74%' }} />
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="library-layout view-enter">
       {isWide && (
         <aside className="library-sidebar">
-          <div>
-            <div className="sidebar-section-title">文库视图</div>
+          {/* Primary Workspace Navigation */}
+          <nav className="sidebar-nav-group">
             <button
-              className={`nav-item ${
-                section === 'papers' &&
-                !selectedTopic &&
-                selectedState === 'all' &&
-                !selectedTag
-                  ? 'active'
-                  : ''
-              }`}
+              type="button"
+              className={`nav-item nav-item-primary ${
+                section === 'papers' && !selectedTopic ? 'active' : ''
+              }${dragOverTarget === '__ROOT__' ? ' drop-target-active' : ''}`}
+              onDragOver={(e) => handleFolderDragOver(e, '__ROOT__')}
+              onDragLeave={(e) => handleFolderDragLeave(e, '__ROOT__')}
+              onDrop={(e) => void handleFolderDrop(e, '')}
               onClick={() => {
                 setSection('papers');
                 setSelectedTopic('');
@@ -433,278 +875,35 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               }}
             >
               <span className="nav-item-label">
-                <BookOpen size={14} /> 全部论文
+                <Library size={15} /> 论文库
               </span>
               <span className="badge">{papers.length}</span>
             </button>
-            <button
-              className={`nav-item ${
-                section === 'papers' && selectedState === 'unread' ? 'active' : ''
-              }`}
-              onClick={() => {
-                setSection('papers');
-                setSelectedState('unread');
-                setFtsHits(null);
-              }}
-            >
-              <span className="nav-item-label">
-                <Circle size={13} /> 未读
-              </span>
-              <span className="badge">
-                {papers.filter((p) => p.state === 'unread').length}
-              </span>
-            </button>
-            <button
-              className={`nav-item ${
-                section === 'papers' && selectedState === 'reading' ? 'active' : ''
-              }`}
-              onClick={() => {
-                setSection('papers');
-                setSelectedState('reading');
-                setFtsHits(null);
-              }}
-            >
-              <span className="nav-item-label">
-                <Clock size={13} /> 精读中
-              </span>
-              <span className="badge">
-                {papers.filter((p) => p.state === 'reading').length}
-              </span>
-            </button>
-            <button
-              className={`nav-item ${
-                section === 'papers' && selectedState === 'done' ? 'active' : ''
-              }`}
-              onClick={() => {
-                setSection('papers');
-                setSelectedState('done');
-                setFtsHits(null);
-              }}
-            >
-              <span className="nav-item-label">
-                <CheckCircle2 size={13} /> 已读完
-              </span>
-              <span className="badge">
-                {papers.filter((p) => p.state === 'done').length}
-              </span>
-            </button>
-          </div>
 
-          <div>
-            <div className="sidebar-section-title">
-              <span>分类文件夹 (papers/)</span>
+            {/* Expandable Folder & Paper Tree */}
+            <div className="sidebar-folder-tree">
+              {folderRoots.map((node) => renderSidebarFolderNode(node, 0))}
+
               <button
-                className="btn btn-ghost btn-icon btn-sm"
-                style={{ width: 20, height: 20 }}
+                type="button"
+                className="sidebar-action-link"
                 onClick={() => {
+                  setSection('papers');
                   setCreatingFolder((v) => !v);
                   setFolderError(null);
                 }}
-                title="新建分类文件夹（支持子路径如 bio/asthma）"
               >
-                <FolderPlus size={12} />
+                <FolderPlus size={14} /> 新建文件夹
               </button>
             </div>
+          </nav>
 
-            {creatingFolder && (
-              <form
-                onSubmit={handleCreateFolder}
-                style={{ display: 'flex', gap: 4, padding: '2px 4px 6px' }}
-              >
-                <input
-                  className="input"
-                  style={{ height: 26, fontSize: 11.5 }}
-                  placeholder="文件夹名，如 llm/rag"
-                  value={newFolderName}
-                  onChange={(e) => setNewFolderName(e.target.value)}
-                  autoFocus
-                />
-                <button
-                  type="submit"
-                  className="btn btn-primary btn-icon btn-sm"
-                  disabled={folderBusy || !newFolderName.trim()}
-                  title="确认创建"
-                >
-                  <Check size={12} />
-                </button>
-              </form>
-            )}
+          <div className="sidebar-divider" />
 
-            {folderError && (
-              <div
-                style={{
-                  fontSize: 11,
-                  color: 'var(--danger)',
-                  padding: '2px 6px 6px',
-                  lineHeight: 1.4,
-                }}
-              >
-                {folderError}
-              </div>
-            )}
-
-            {topics.length === 0 ? (
-              <div style={{ fontSize: 11, color: 'var(--text-3)', padding: '2px 8px' }}>
-                点击右上角 + 创建分类文件夹
-              </div>
-            ) : (
-              topics.map((t) => {
-                const count = countPapersInFolder(t);
-                const isRenaming = renamingFolder === t;
-                return isRenaming ? (
-                  <form
-                    key={t}
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      handleRenameFolder(t);
-                    }}
-                    style={{ display: 'flex', gap: 4, padding: '2px 4px' }}
-                  >
-                    <input
-                      className="input"
-                      style={{ height: 26, fontSize: 11.5 }}
-                      value={renameFolderDraft}
-                      onChange={(e) => setRenameFolderDraft(e.target.value)}
-                      autoFocus
-                    />
-                    <button
-                      type="submit"
-                      className="btn btn-primary btn-icon btn-sm"
-                      disabled={folderBusy}
-                    >
-                      <Check size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-icon btn-sm"
-                      onClick={() => setRenamingFolder(null)}
-                    >
-                      <X size={12} />
-                    </button>
-                  </form>
-                ) : (
-                  <div key={t} className="folder-row">
-                    <button
-                      className={`nav-item ${
-                        section === 'papers' && selectedTopic === t ? 'active' : ''
-                      }`}
-                      onClick={() => {
-                        setSection('papers');
-                        setSelectedTopic(selectedTopic === t ? '' : t);
-                        setFtsHits(null);
-                      }}
-                    >
-                      <span className="nav-item-label" title={t}>
-                        <Folder size={13} /> {t}
-                      </span>
-                      <span className="badge">{count}</span>
-                    </button>
-                    <div className="folder-row-actions">
-                      <button
-                        className="btn btn-ghost btn-icon btn-sm"
-                        style={{ width: 20, height: 20 }}
-                        title="重命名文件夹"
-                        onClick={() => {
-                          setRenamingFolder(t);
-                          setRenameFolderDraft(t);
-                          setFolderError(null);
-                        }}
-                      >
-                        <Pencil size={10} />
-                      </button>
-                      {count === 0 && (
-                        <button
-                          className="btn btn-ghost btn-icon btn-sm"
-                          style={{ width: 20, height: 20, color: 'var(--danger)' }}
-                          title="删除空文件夹"
-                          disabled={folderBusy}
-                          onClick={() => handleDeleteFolder(t)}
-                        >
-                          <Trash2 size={10} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          {(allTags.length > 0 || untaggedCount > 0) && (
-            <div>
-              <div className="sidebar-section-title">
-                <span>标签</span>
-                {untaggedCount > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    style={{ height: 20, padding: '0 5px', fontSize: 10.5, textTransform: 'none' }}
-                    disabled={autoTaggingBatch}
-                    onClick={handleBatchAutoTag}
-                    title={`为 ${untaggedCount} 篇无标签论文自动补齐标签`}
-                  >
-                    {autoTaggingBatch ? (
-                      <Loader2 size={10} className="spin" />
-                    ) : (
-                      <Sparkles size={10} />
-                    )}
-                    补标 ({untaggedCount})
-                  </button>
-                )}
-              </div>
-              {allTags.length > 0 ? (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '0 6px' }}>
-                  {allTags.map((tag) => (
-                    <button
-                      key={tag}
-                      className={`badge ${selectedTag === tag ? 'badge-reading' : ''}`}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => {
-                        setSection('papers');
-                        setSelectedTag(selectedTag === tag ? '' : tag);
-                        setFtsHits(null);
-                      }}
-                    >
-                      <Hash size={10} /> {tag}
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <div style={{ fontSize: 11, color: 'var(--text-3)', padding: '2px 8px' }}>
-                  点击右上角自动为已有论文打标
-                </div>
-              )}
-            </div>
-          )}
-
-          <div>
-            <div className="sidebar-section-title">
-              <span>知识库与 AI 技能</span>
-              <button
-                className="btn btn-ghost btn-icon btn-sm"
-                style={{ width: 20, height: 20 }}
-                onClick={() => {
-                  setSection('notes');
-                  setCreatingNote(true);
-                }}
-                title="新建笔记"
-              >
-                <Plus size={12} />
-              </button>
-            </div>
+          {/* Knowledge Notes & AI Workbench */}
+          <nav className="sidebar-nav-group">
             <button
-              className={`nav-item ${section === 'skills' ? 'active' : ''}`}
-              onClick={() => {
-                setSection('skills');
-                setFtsHits(null);
-              }}
-            >
-              <span className="nav-item-label">
-                <Wand2 size={13} /> AI 研究工作台
-              </span>
-              <span className="badge badge-reading">{RESEARCH_SKILLS.length}</span>
-            </button>
-            <button
+              type="button"
               className={`nav-item ${section === 'notes' ? 'active' : ''}`}
               onClick={() => {
                 setSection('notes');
@@ -712,24 +911,42 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               }}
             >
               <span className="nav-item-label">
-                <FileText size={13} /> 全部知识笔记
+                <FileText size={15} /> 知识笔记
               </span>
               <span className="badge">{notes.length}</span>
             </button>
-          </div>
-
-          <div>
-            <div className="sidebar-section-title">维护</div>
-            <button className="nav-item" onClick={onOpenDuplicates}>
+            <button
+              type="button"
+              className={`nav-item ${section === 'skills' ? 'active' : ''}`}
+              onClick={() => {
+                setSection('skills');
+                setFtsHits(null);
+              }}
+            >
               <span className="nav-item-label">
-                <CopyCheck size={13} /> 查重清理
+                <Wand2 size={15} /> AI 研究工作台
+              </span>
+              <span className="badge badge-reading">{availableSkills.length}</span>
+            </button>
+          </nav>
+
+          {/* Bottom Pinned Maintenance, Settings & Font Size */}
+          <div className="sidebar-footer">
+            <button
+              type="button"
+              className="nav-item"
+              onClick={onOpenDuplicates}
+            >
+              <span className="nav-item-label">
+                <CopyCheck size={14} /> 查重清理
               </span>
               {duplicateGroupCount > 0 && (
                 <span
                   className="badge"
                   style={{
                     color: 'var(--warning)',
-                    background: 'color-mix(in srgb, var(--warning) 14%, transparent)',
+                    background:
+                      'color-mix(in srgb, var(--warning) 14%, transparent)',
                     borderColor: 'transparent',
                   }}
                 >
@@ -737,42 +954,64 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </span>
               )}
             </button>
-            <button className="nav-item" onClick={onOpenTrash}>
+            <button type="button" className="nav-item" onClick={onOpenTrash}>
               <span className="nav-item-label">
-                <Trash2 size={13} /> 回收站
+                <Trash2 size={14} /> 回收站
               </span>
               {trashCount > 0 && <span className="badge">{trashCount}</span>}
             </button>
-          </div>
+            <button type="button" className="nav-item" onClick={onOpenSettings}>
+              <span className="nav-item-label">
+                <Settings size={14} /> 设置
+              </span>
+            </button>
 
-          <div
-            style={{
-              marginTop: 'auto',
-              padding: '8px 8px 2px',
-              borderTop: '1px solid var(--border-1)',
-              fontSize: 11,
-              color: 'var(--text-3)',
-              wordBreak: 'break-all',
-            }}
-          >
-            <div>Vault: {vaultPath}</div>
-            {agenteroCatalogDetected && (
-              <div style={{ color: 'var(--success)', marginTop: 3 }}>
-                已兼容读取 Agentero Catalog
+            <div className="sidebar-font-row" title="调节界面字体大小（不影响 PDF 原文清晰度）">
+              <span className="sidebar-font-label">字号</span>
+              <div className="sidebar-font-controls">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={uiFontSize <= 12}
+                  onClick={() => onUiFontSizeChange(uiFontSize - 1)}
+                  title="缩小界面字号"
+                >
+                  A-
+                </button>
+                <span className="sidebar-font-val">{uiFontSize}px</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={uiFontSize >= 18}
+                  onClick={() => onUiFontSizeChange(uiFontSize + 1)}
+                  title="放大界面字号"
+                >
+                  A+
+                </button>
               </div>
-            )}
+            </div>
+
+            <div className="sidebar-vault-foot" title={vaultPath}>
+              <div>Vault: {vaultPath}</div>
+              {agenteroCatalogDetected && (
+                <div style={{ color: 'var(--success)', marginTop: 2 }}>
+                  已兼容 Agentero Vault
+                </div>
+              )}
+            </div>
           </div>
         </aside>
       )}
 
       {/* Main Content */}
       <div className="library-content">
+        {/* Row 1: Search & Clear Labeled Primary Actions */}
         <div className="library-toolbar">
           <form onSubmit={runFullTextSearch} className="search-box">
-            <Search size={14} />
+            <Search size={15} />
             <input
               className="input"
-              placeholder="搜标题/作者/DOI，按回车全文检索 PDF、笔记与批注..."
+              placeholder="搜索论文标题、作者、DOI，按回车全文检索 PDF 与笔记..."
               value={searchText}
               onChange={(e) => {
                 setSearchText(e.target.value);
@@ -781,47 +1020,258 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             />
           </form>
 
-          {!isWide && (
+          <div className="library-toolbar-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={onOpenImport}
+            >
+              <Plus size={15} /> 导入论文
+            </button>
+            {section === 'papers' && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setCreatingFolder((v) => !v);
+                  setFolderError(null);
+                }}
+              >
+                <FolderPlus size={14} /> 新建文件夹
+              </button>
+            )}
+            {section === 'notes' && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setCreatingNote((v) => !v)}
+              >
+                <Plus size={14} /> 新建笔记
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={handleRescanClick}
+              disabled={rescanning}
+              title="重新扫描本地 Vault 目录与索引"
+            >
+              <RefreshCw size={14} className={rescanning ? 'spin' : ''} />
+              刷新
+            </button>
+            {!isWide && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={onOpenSettings}
+              >
+                <Settings size={14} /> 设置
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Inline New Folder Bar (discoverable in both wide & narrow modes) */}
+        {creatingFolder && (
+          <form onSubmit={handleCreateFolder} className="inline-create-bar">
+            <FolderPlus size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+            <input
+              className="input"
+              placeholder={
+                selectedTopic
+                  ? `在「${selectedTopic}」下新建子文件夹，或输入完整路径如 bio/asthma`
+                  : '输入新文件夹名称（支持子路径，如 11.23组会 或 llm/rag）'
+              }
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              autoFocus
+            />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={folderBusy || !newFolderName.trim()}
+            >
+              创建
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => {
+                setCreatingFolder(false);
+                setFolderError(null);
+              }}
+            >
+              取消
+            </button>
+            {folderError && (
+              <span style={{ color: 'var(--danger)', fontSize: 'var(--fs-xs)' }}>
+                {folderError}
+              </span>
+            )}
+          </form>
+        )}
+
+        {/* Narrow-mode section switcher */}
+        {!isWide && (
+          <div className="narrow-filter-strip">
             <div className="segmented">
               <button
+                type="button"
                 className={section === 'papers' ? 'active' : ''}
                 onClick={() => setSection('papers')}
               >
                 论文 ({papers.length})
               </button>
               <button
+                type="button"
                 className={section === 'notes' ? 'active' : ''}
                 onClick={() => setSection('notes')}
               >
                 笔记 ({notes.length})
               </button>
               <button
+                type="button"
                 className={section === 'skills' ? 'active' : ''}
                 onClick={() => setSection('skills')}
               >
-                <Wand2 size={11} /> AI技能
+                <Wand2 size={12} /> AI 工作台
               </button>
             </div>
-          )}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={onOpenDuplicates}
+            >
+              <CopyCheck size={13} /> 查重
+              {duplicateGroupCount > 0 ? ` (${duplicateGroupCount})` : ''}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={onOpenTrash}
+            >
+              <Trash2 size={13} /> 回收站
+              {trashCount > 0 ? ` (${trashCount})` : ''}
+            </button>
+          </div>
+        )}
 
-          {section === 'papers' && ftsHits === null && (
-            <>
-              {filteredPapers.length > 0 && (
+        {/* Row 2: View Switcher (Table / Cards) + Breadcrumb + Filters */}
+        {section === 'papers' && ftsHits === null && (
+          <div className="library-subbar">
+            <div className="library-subbar-left">
+              <div className="view-mode-switch" role="tablist" aria-label="视图切换">
                 <button
                   type="button"
-                  className={`btn btn-sm ${selectedPapers.length > 0 ? 'btn-primary' : 'btn-ghost'}`}
-                  onClick={toggleSelectAllFiltered}
-                  title="全选或取消全选当前列表中的论文，用于多篇对比、综述或提问"
+                  role="tab"
+                  aria-selected={libraryViewMode === 'table'}
+                  className={libraryViewMode === 'table' ? 'active' : ''}
+                  onClick={() => onLibraryViewModeChange('table')}
                 >
-                  {allFilteredSelected ? <CheckSquare size={13} /> : <Square size={13} />}
-                  {selectedPapers.length > 0
-                    ? `已选 ${selectedPapers.length}`
-                    : '多选'}
+                  <Table2 size={14} /> 表格视图
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={libraryViewMode === 'cards'}
+                  className={libraryViewMode === 'cards' ? 'active' : ''}
+                  onClick={() => onLibraryViewModeChange('cards')}
+                >
+                  <LayoutGrid size={14} /> 卡片视图
+                </button>
+              </div>
+
+              {selectedTopic && (
+                <nav className="library-breadcrumb" aria-label="文件夹路径">
+                  <button
+                    type="button"
+                    className={`breadcrumb-link${
+                      dragOverTarget === '__ROOT__' ? ' drop-target-active' : ''
+                    }`}
+                    onDragOver={(e) => handleFolderDragOver(e, '__ROOT__')}
+                    onDragLeave={(e) => handleFolderDragLeave(e, '__ROOT__')}
+                    onDrop={(e) => void handleFolderDrop(e, '')}
+                    onClick={() => enterFolder('')}
+                  >
+                    论文库
+                  </button>
+                  {breadcrumbSegments.map((seg, idx) => (
+                    <React.Fragment key={seg.path}>
+                      <ChevronRight size={13} className="breadcrumb-sep" />
+                      <button
+                        type="button"
+                        className={`breadcrumb-link${
+                          idx === breadcrumbSegments.length - 1 ? ' current' : ''
+                        }${dragOverTarget === seg.path ? ' drop-target-active' : ''}`}
+                        onDragOver={(e) => handleFolderDragOver(e, seg.path)}
+                        onDragLeave={(e) => handleFolderDragLeave(e, seg.path)}
+                        onDrop={(e) => void handleFolderDrop(e, seg.path)}
+                        onClick={() => enterFolder(seg.path)}
+                      >
+                        {seg.label}
+                      </button>
+                    </React.Fragment>
+                  ))}
+                </nav>
+              )}
+            </div>
+
+            <div className="library-subbar-right">
+              {/* Reading state filter */}
+              <div className="segmented">
+                {(['all', 'unread', 'reading', 'done'] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    className={selectedState === st ? 'active' : ''}
+                    onClick={() => setSelectedState(st)}
+                  >
+                    {st === 'all' ? '全部' : STATE_LABEL[st]}
+                  </button>
+                ))}
+              </div>
+
+              {/* Tag filter select + auto-tag trigger */}
+              {allTags.length > 0 && (
+                <div className="subbar-select-wrap">
+                  <Hash size={12} style={{ color: 'var(--text-3)' }} />
+                  <select
+                    className="select subbar-select"
+                    value={selectedTag}
+                    onChange={(e) => setSelectedTag(e.target.value)}
+                    title="按标签筛选"
+                  >
+                    <option value="">全部标签</option>
+                    {allTags.map((t) => (
+                      <option key={t} value={t}>
+                        #{t}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {untaggedCount > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={autoTaggingBatch}
+                  onClick={handleBatchAutoTag}
+                  title={`为 ${untaggedCount} 篇无标签论文自动生成标签`}
+                >
+                  {autoTaggingBatch ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : (
+                    <Sparkles size={12} />
+                  )}
+                  自动补标 ({untaggedCount})
                 </button>
               )}
+
+              {/* Title language switch */}
               <div
                 className="segmented title-mode-switch"
-                title="切换论文标题显示语言（译文 / 双语会自动后台补齐缺失的中文标题）"
+                title="切换论文标题语言"
               >
                 <button
                   type="button"
@@ -848,19 +1298,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   className={titleDisplayMode === 'bilingual' ? 'active' : ''}
                   onClick={() => onTitleDisplayModeChange('bilingual')}
                 >
-                  {titleDisplayMode === 'bilingual' &&
-                  translatingTitleIds.size > 0 ? (
-                    <Loader2 size={11} className="spin" />
-                  ) : null}
                   双语
                 </button>
               </div>
 
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              {/* Sort select */}
+              <div className="subbar-select-wrap">
                 <ArrowUpDown size={13} style={{ color: 'var(--text-3)' }} />
                 <select
-                  className="select"
-                  style={{ width: 'auto', height: 28, fontSize: 11.5, padding: '0 8px' }}
+                  className="select subbar-select"
                   value={sortBy}
                   onChange={(e) => setSortBy(e.target.value as SortKey)}
                   title="论文排序方式"
@@ -871,145 +1317,39 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <option value="title">标题 A-Z</option>
                 </select>
               </div>
-            </>
-          )}
 
-          <button className="btn btn-primary" onClick={onOpenImport}>
-            <Plus size={14} /> 导入论文
-          </button>
-
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={onOpenDuplicates}
-            title="扫描并合并重复论文"
-            style={duplicateGroupCount > 0 ? { color: 'var(--warning)' } : undefined}
-          >
-            <CopyCheck size={14} />
-            {duplicateGroupCount > 0 ? `查重 (${duplicateGroupCount})` : '查重'}
-          </button>
-
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={onOpenTrash}
-            title="回收站（恢复或清空已删除条目）"
-          >
-            <Trash2 size={14} />
-            {trashCount > 0 ? `(${trashCount})` : ''}
-          </button>
-
-          <button
-            className="btn btn-ghost btn-icon"
-            onClick={handleRescanClick}
-            disabled={rescanning}
-            title="重新扫描 Vault 索引"
-          >
-            <RefreshCw size={14} />
-          </button>
-          <button
-            className="btn btn-ghost btn-icon"
-            onClick={onOpenSettings}
-            title="Vault、版面解析与翻译设置"
-          >
-            <Settings size={14} />
-          </button>
-        </div>
-
-        {/* Compact reading-state filter strip when sidebar is hidden in narrow side pane */}
-        {!isWide && section === 'papers' && ftsHits === null && (
-          <div className="narrow-filter-strip">
-            {(['all', 'unread', 'reading', 'done'] as const).map((st) => (
-              <button
-                key={st}
-                className={`badge ${selectedState === st ? 'badge-reading' : ''}`}
-                style={{ cursor: 'pointer', flexShrink: 0 }}
-                onClick={() => setSelectedState(st)}
-              >
-                {st === 'all' ? `全部 (${papers.length})` : STATE_LABEL[st]}
-              </button>
-            ))}
-            {topics.map((t) => (
-              <button
-                key={t}
-                className={`badge ${selectedTopic === t ? 'badge-reading' : ''}`}
-                style={{ cursor: 'pointer', flexShrink: 0 }}
-                onClick={() => setSelectedTopic(selectedTopic === t ? '' : t)}
-              >
-                <Folder size={10} /> {t}
-              </button>
-            ))}
-            <button
-              className="badge"
-              style={{ cursor: 'pointer', flexShrink: 0 }}
-              onClick={() => {
-                setCreatingFolder((v) => !v);
-                setFolderError(null);
-              }}
-              title="新建分类文件夹"
-            >
-              <FolderPlus size={10} /> 新建文件夹
-            </button>
+              {displayedDirectoryPapers.length > 0 && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${
+                    selectedPapers.length > 0 ? 'btn-primary' : 'btn-ghost'
+                  }`}
+                  onClick={toggleSelectAllDisplayed}
+                  title="全选或取消全选当前论文，用于多篇对比、综述或提问"
+                >
+                  {allDisplayedSelected ? (
+                    <CheckSquare size={13} />
+                  ) : (
+                    <Square size={13} />
+                  )}
+                  {selectedPapers.length > 0
+                    ? `已选 ${selectedPapers.length}`
+                    : '多选'}
+                </button>
+              )}
+            </div>
           </div>
         )}
 
-        {!isWide && creatingFolder && (
-          <form
-            onSubmit={handleCreateFolder}
-            style={{
-              display: 'flex',
-              gap: 6,
-              padding: '6px 12px',
-              borderBottom: '1px solid var(--border-2)',
-              background: 'var(--bg-2)',
-            }}
-          >
-            <input
-              className="input"
-              style={{ height: 28, fontSize: 12 }}
-              placeholder="输入新文件夹名（如 bio/asthma）"
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              autoFocus
-            />
-            <button type="submit" className="btn btn-primary btn-sm" disabled={folderBusy}>
-              创建
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setCreatingFolder(false)}
-            >
-              取消
-            </button>
-          </form>
-        )}
-
-        {(selectedTopic ||
-          selectedState !== 'all' ||
-          selectedTag ||
-          ftsHits !== null) && (
-          <div
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              gap: 6,
-              padding: '6px 14px',
-              borderBottom: '1px solid var(--border-2)',
-              background: 'var(--bg-2)',
-              fontSize: 11.5,
-            }}
-          >
+        {/* Active FTS or Tag/State filter chips */}
+        {(ftsHits !== null || selectedTag) && (
+          <div className="active-filter-strip">
             {ftsHits !== null && (
               <span className="badge badge-reading">
                 <Sparkles size={11} /> 全文检索「{searchText}」命中 {ftsHits.length} 条
                 <button
-                  style={{
-                    border: 'none',
-                    background: 'transparent',
-                    cursor: 'pointer',
-                    padding: 0,
-                    display: 'inline-flex',
-                  }}
+                  type="button"
+                  className="chip-close-btn"
                   onClick={() => {
                     setFtsHits(null);
                     setSearchText('');
@@ -1019,36 +1359,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </button>
               </span>
             )}
-            {selectedTopic && (
-              <span className="badge">
-                目录: {selectedTopic}
-                <button
-                  style={{ border: 'none', background: 'transparent', cursor: 'pointer', padding: 0 }}
-                  onClick={() => setSelectedTopic('')}
-                >
-                  <X size={10} />
-                </button>
-              </span>
-            )}
-            {selectedState !== 'all' && (
-              <span className="badge">
-                状态: {STATE_LABEL[selectedState]}
-                <button
-                  style={{ border: 'none', background: 'transparent', cursor: 'pointer', padding: 0 }}
-                  onClick={() => setSelectedState('all')}
-                >
-                  <X size={10} />
-                </button>
-              </span>
-            )}
             {selectedTag && (
-              <span className="badge">
+              <span className="badge badge-reading">
                 #{selectedTag}
                 <button
-                  style={{ border: 'none', background: 'transparent', cursor: 'pointer', padding: 0 }}
+                  type="button"
+                  className="chip-close-btn"
                   onClick={() => setSelectedTag('')}
                 >
-                  <X size={10} />
+                  <X size={11} />
                 </button>
               </span>
             )}
@@ -1085,7 +1404,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         gap: 8,
                       }}
                     >
-                      <span style={{ fontWeight: 600, fontSize: 13 }}>{hit.title}</span>
+                      <span style={{ fontWeight: 600 }}>{hit.title}</span>
                       <span className="page-cite-chip">
                         {hit.sourceType === 'pdf_page'
                           ? `PDF · p.${hit.pageNum}`
@@ -1101,23 +1420,39 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             )
           ) : section === 'skills' ? (
             <div className="skills-workbench">
-              {selectedPapers.length > 0 && (
-                <div className="skills-workbench-bar">
-                  <span className="selection-count-pill">
-                    已选 {selectedPapers.length} 篇论文
+              <div className="skills-workbench-header">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontWeight: 600 }}>
+                    AI 研究工作台 · {availableSkills.length} 个技能
                   </span>
+                  {selectedPapers.length > 0 && (
+                    <>
+                      <span className="selection-count-pill">
+                        已选 {selectedPapers.length} 篇论文
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setSelectedPaperIds(new Set())}
+                      >
+                        清空
+                      </button>
+                    </>
+                  )}
+                </div>
+                {onCreateSkill && (
                   <button
                     type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => setSelectedPaperIds(new Set())}
+                    className="btn btn-primary"
+                    onClick={onCreateSkill}
                   >
-                    清空
+                    <Plus size={14} /> 新建 / 导入技能
                   </button>
-                </div>
-              )}
+                )}
+              </div>
 
               <div className="skills-grid-minimal">
-                {RESEARCH_SKILLS.map((skill) => {
+                {availableSkills.map((skill) => {
                   const IconComp =
                     skill.id === 'paper-deep-read'
                       ? BookOpen
@@ -1131,42 +1466,82 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                               ? Scale
                               : skill.id === 'idea-evaluator'
                                 ? Lightbulb
-                                : FilePenLine;
+                                : skill.id === 'academic-writing'
+                                  ? FilePenLine
+                                  : Sparkles;
                   return (
-                    <button
-                      key={skill.id}
-                      type="button"
-                      className="skill-card-minimal"
-                      onClick={() =>
-                        onLaunchSkill(
-                          skill.id,
-                          skill.maxPapers === 1
-                            ? selectedPapers.slice(0, 1)
-                            : selectedPapers
-                        )
-                      }
-                    >
-                      <span className={`skill-card-icon ${NOTE_KIND_META[skill.noteKind].badgeClass}`}>
-                        <IconComp size={16} />
-                      </span>
-                      <span className="skill-card-text">
-                        <span className="skill-card-title">{skill.titleZh}</span>
-                        <span className="skill-card-sub">{skill.subtitleZh}</span>
-                      </span>
-                    </button>
+                    <div key={skill.id} className="skill-card-wrap">
+                      <button
+                        type="button"
+                        className="skill-card-minimal"
+                        onClick={() =>
+                          onLaunchSkill(
+                            skill.id,
+                            skill.maxPapers === 1
+                              ? selectedPapers.slice(0, 1)
+                              : selectedPapers
+                          )
+                        }
+                      >
+                        <span
+                          className={`skill-card-icon ${
+                            (NOTE_KIND_META[skill.noteKind] || NOTE_KIND_META.general)
+                              .badgeClass
+                          }`}
+                        >
+                          <IconComp size={17} />
+                        </span>
+                        <span className="skill-card-text">
+                          <span className="skill-card-title-row">
+                            <span className="skill-card-title">{skill.titleZh}</span>
+                            {skill.source === 'custom' && (
+                              <span className="badge badge-done">自定义</span>
+                            )}
+                            {skill.source === 'builtin-overridden' && (
+                              <span className="badge badge-reading">已修改</span>
+                            )}
+                          </span>
+                          <span className="skill-card-sub">{skill.subtitleZh}</span>
+                        </span>
+                      </button>
+                      {onEditSkill && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm skill-card-edit-btn"
+                          title="编辑此技能的协议与指令"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onEditSkill(skill);
+                          }}
+                        >
+                          <Pencil size={12} /> 编辑
+                        </button>
+                      )}
+                    </div>
                   );
                 })}
               </div>
             </div>
           ) : section === 'notes' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                <span style={{ fontWeight: 600 }}>知识库笔记 (notes/) · 共 {filteredNotes.length} 篇</span>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                }}
+              >
+                <span style={{ fontWeight: 600 }}>
+                  知识库笔记 (notes/) · 共 {filteredNotes.length} 篇
+                </span>
                 <button
-                  className="btn btn-sm"
+                  type="button"
+                  className="btn"
                   onClick={() => setCreatingNote((v) => !v)}
                 >
-                  <Plus size={12} /> 新建笔记
+                  <Plus size={14} /> 新建笔记
                 </button>
               </div>
 
@@ -1202,10 +1577,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </div>
 
               {creatingNote && (
-                <form onSubmit={handleCreateNoteSubmit} style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <form
+                  onSubmit={handleCreateNoteSubmit}
+                  style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
+                >
                   <select
                     className="select"
-                    style={{ width: 'auto', height: 32, fontSize: 12 }}
+                    style={{ width: 'auto', height: 34 }}
                     value={newNoteKind}
                     onChange={(e) => setNewNoteKind(e.target.value as NoteKind)}
                   >
@@ -1223,8 +1601,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     onChange={(e) => setNewNoteTitle(e.target.value)}
                     autoFocus
                   />
-                  <button type="submit" className="btn btn-primary btn-sm">
-                    创建
+                  <button type="submit" className="btn btn-primary">
+                    创建笔记
                   </button>
                 </form>
               )}
@@ -1232,8 +1610,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               {filteredNotes.length === 0 ? (
                 <div className="empty-state">
                   <div>{notes.length === 0 ? '还没有知识库笔记' : '当前分类下暂无笔记'}</div>
-                  <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
-                    你可以勾选论文运行「一键精读 / 横向对比 / 深度综述」自动生成，或手动新建关联笔记
+                  <div style={{ color: 'var(--text-3)' }}>
+                    你可以勾选论文运行「精读讲义 / 多篇对比 / 深度综述」自动生成，或点击上方「新建笔记」
                   </div>
                 </div>
               ) : (
@@ -1246,21 +1624,33 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       onClick={() => onOpenVaultNote(n.notePath)}
                     >
                       <div className="paper-card-header">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flex: 1 }}>
-                          <span className={`badge ${meta.badgeClass}`} style={{ flexShrink: 0 }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 7,
+                            minWidth: 0,
+                            flex: 1,
+                          }}
+                        >
+                          <span
+                            className={`badge ${meta.badgeClass}`}
+                            style={{ flexShrink: 0 }}
+                          >
                             {meta.labelZh}
                           </span>
                           <div className="paper-card-title">{n.title}</div>
                         </div>
                         <button
-                          className="btn btn-ghost btn-icon btn-sm"
+                          type="button"
+                          className="btn btn-ghost btn-sm"
                           title="移入回收站"
                           onClick={(e) => {
                             e.stopPropagation();
                             onTrashNote(n);
                           }}
                         >
-                          <Trash2 size={13} />
+                          <Trash2 size={13} /> 删除
                         </button>
                       </div>
                       <div className="paper-card-meta">
@@ -1296,230 +1686,598 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 })
               )}
             </div>
-          ) : filteredPapers.length === 0 ? (
+          ) : papers.length === 0 && visibleSubfolders.length === 0 ? (
             <div className="empty-state">
-              <BookOpen size={30} style={{ opacity: 0.45 }} />
-              <div style={{ fontWeight: 600, fontSize: 14, color: 'var(--text-1)' }}>
-                {papers.length === 0
-                  ? '你的 PaperRead 论文库还是空的'
-                  : '没有符合筛选条件的论文'}
+              <BookOpen size={32} style={{ opacity: 0.45 }} />
+              <div style={{ fontWeight: 600, fontSize: 'var(--fs-md)', color: 'var(--text-1)' }}>
+                你的 PaperRead 论文库还是空的
               </div>
-              <div style={{ maxWidth: 360, fontSize: 12 }}>
-                {papers.length === 0
-                  ? '点击「导入论文」粘贴 arXiv ID / DOI 或拖拽本地 PDF，或在设置中指向你现有的 Agentero Vault 目录。'
-                  : '尝试清空上方筛选条件或更换关键词。'}
+              <div style={{ maxWidth: 380 }}>
+                点击「导入论文」粘贴 arXiv ID / DOI 或拖拽本地 PDF，或在设置中指向你现有的 Agentero Vault 目录。
               </div>
-              {papers.length === 0 && (
-                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                  <button className="btn btn-primary" onClick={onOpenImport}>
-                    <Plus size={14} /> 导入第一篇论文
+              <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                <button type="button" className="btn btn-primary" onClick={onOpenImport}>
+                  <Plus size={14} /> 导入第一篇论文
+                </button>
+                <button type="button" className="btn" onClick={onOpenSettings}>
+                  <Settings size={14} /> 配置 Vault 路径
+                </button>
+              </div>
+            </div>
+          ) : displayedDirectoryPapers.length === 0 && visibleSubfolders.length === 0 ? (
+            <div className="empty-state">
+              <div style={{ fontWeight: 600, color: 'var(--text-1)' }}>
+                当前目录或筛选条件下暂无论文
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                {(selectedState !== 'all' || selectedTag || searchText) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setSelectedState('all');
+                      setSelectedTag('');
+                      setSearchText('');
+                    }}
+                  >
+                    清空筛选
                   </button>
-                  <button className="btn" onClick={onOpenSettings}>
-                    <Settings size={14} /> 配置 Vault 路径
-                  </button>
-                </div>
+                )}
+                <button type="button" className="btn btn-primary" onClick={onOpenImport}>
+                  <Plus size={14} /> 导入论文
+                </button>
+              </div>
+            </div>
+          ) : libraryViewMode === 'cards' ? (
+            /* =================== CARD VIEW (Folders + Cover Cards) =================== */
+            <div className="library-cards-view">
+              {visibleSubfolders.length > 0 && (
+                <section className="library-section-block">
+                  <div className="library-section-heading">
+                    <span>文件夹</span>
+                    <span className="library-section-count">
+                      {visibleSubfolders.length}
+                    </span>
+                  </div>
+                  <div className="folder-cards-grid">
+                    {visibleSubfolders.map((folder) => (
+                      <div
+                        key={folder.path}
+                        className={`folder-card${
+                          dragOverTarget === folder.path ? ' drop-target-active' : ''
+                        }`}
+                        onDragOver={(e) => handleFolderDragOver(e, folder.path)}
+                        onDragLeave={(e) => handleFolderDragLeave(e, folder.path)}
+                        onDrop={(e) => void handleFolderDrop(e, folder.path)}
+                        onClick={() => enterFolder(folder.path)}
+                      >
+                        {dragOverTarget === folder.path && draggingPaperIds.length > 0 && (
+                          <div className="folder-drop-pill">
+                            松开移入（{draggingPaperIds.length} 篇）
+                          </div>
+                        )}
+                        <div className="folder-card-tab" aria-hidden="true" />
+                        <div className="folder-card-body">
+                          {/* Fanned miniature PDF covers peeking out of the folder */}
+                          <div className="folder-card-fan">
+                            {folder.previewPapers.length === 0 ? (
+                              <div className="folder-fan-empty">空文件夹</div>
+                            ) : (
+                              folder.previewPapers.map((p, idx) => {
+                                const thumb = thumbnails[p.paperId];
+                                const total = folder.previewPapers.length;
+                                const posClass =
+                                  total === 1
+                                    ? 'pos-center'
+                                    : total === 2
+                                      ? idx === 0
+                                        ? 'pos-left'
+                                        : 'pos-right'
+                                      : idx === 0
+                                        ? 'pos-left'
+                                        : idx === 1
+                                          ? 'pos-right'
+                                          : 'pos-center';
+                                return (
+                                  <div
+                                    key={p.paperId}
+                                    className={`folder-fan-sheet ${posClass}`}
+                                  >
+                                    {thumb ? (
+                                      <img
+                                        src={thumb}
+                                        alt=""
+                                        loading="lazy"
+                                        draggable={false}
+                                      />
+                                    ) : (
+                                      renderPaperCoverFallback(p, true)
+                                    )}
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+
+                          {/* Frosted translucent front pocket */}
+                          <div className="folder-card-pocket">
+                            <div className="folder-card-pocket-info">
+                              <div className="folder-card-name" title={folder.path}>
+                                {folder.name}
+                              </div>
+                              <div className="folder-card-meta">
+                                {folder.allPapers.length} 篇论文
+                              </div>
+                            </div>
+                            <div
+                              className="folder-card-hover-actions"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-icon btn-sm"
+                                title="重命名文件夹"
+                                onClick={() => {
+                                  setRenamingFolder(folder.path);
+                                  setRenameFolderDraft(folder.path);
+                                  setFolderError(null);
+                                }}
+                              >
+                                <Pencil size={12} />
+                              </button>
+                              {folder.allPapers.length === 0 && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-icon btn-sm"
+                                  style={{ color: 'var(--danger)' }}
+                                  title="删除空文件夹"
+                                  onClick={() => handleDeleteFolder(folder.path)}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {displayedDirectoryPapers.length > 0 && (
+                <section className="library-section-block">
+                  <div className="library-section-heading">
+                    <span>
+                      {showingRootFallbackAll
+                        ? '全部论文'
+                        : selectedTopic
+                          ? '论文'
+                          : visibleSubfolders.length > 0
+                            ? '未归类论文'
+                            : '全部论文'}
+                    </span>
+                    <span className="library-section-count">
+                      {displayedDirectoryPapers.length}
+                    </span>
+                  </div>
+
+                  <div className="paper-covers-grid">
+                    {displayedDirectoryPapers.map((p) => {
+                      const isSelected = selectedPaperIds.has(p.paperId);
+                      const isTranslatingTitle = translatingTitleIds.has(p.paperId);
+                      const { primary, bilingualSub, hasZh } =
+                        getPaperDisplayTitle(p);
+                      const thumb = thumbnails[p.paperId];
+                      const ifVal =
+                        p.impactFactor ?? p.journalMetrics?.impactFactor;
+
+                      return (
+                        <div
+                          key={p.paperId}
+                          draggable
+                          onDragStart={(e) => handlePaperDragStart(e, p.paperId)}
+                          onDragEnd={handlePaperDragEnd}
+                          className={`paper-cover-card${isSelected ? ' selected' : ''}${
+                            draggingPaperIds.includes(p.paperId) ? ' dragging-paper' : ''
+                          }`}
+                          onClick={() => onOpenPaper(p.paperId)}
+                        >
+                          <div className="paper-cover-stage">
+                            {thumb ? (
+                              <img
+                                src={thumb}
+                                alt={primary}
+                                className="paper-cover-img"
+                                loading="lazy"
+                                draggable={false}
+                              />
+                            ) : (
+                              renderPaperCoverFallback(p, false)
+                            )}
+
+                            <button
+                              type="button"
+                              className={`paper-cover-check${
+                                isSelected ? ' checked' : ''
+                              }`}
+                              title={isSelected ? '取消勾选' : '勾选论文'}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                togglePaperSelection(p.paperId);
+                              }}
+                            >
+                              {isSelected ? <Check size={12} /> : null}
+                            </button>
+
+                            <div className="paper-cover-badges">
+                              {!p.hasPdf && (
+                                <span
+                                  className="badge paper-cover-badge-warn"
+                                  title="缺少有效 PDF"
+                                >
+                                  <AlertCircle size={10} /> 缺 PDF
+                                </span>
+                              )}
+                              <span className={`badge badge-${p.state}`}>
+                                {STATE_LABEL[p.state]}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="paper-cover-info">
+                            <div
+                              className="paper-cover-title"
+                              title={
+                                titleDisplayMode === 'translated' && hasZh
+                                  ? p.title
+                                  : primary
+                              }
+                            >
+                              {primary}
+                              {titleDisplayMode !== 'original' &&
+                                !hasZh &&
+                                isTranslatingTitle && (
+                                  <span className="title-translating-chip">
+                                    <Loader2 size={10} className="spin" /> 翻译中
+                                  </span>
+                                )}
+                            </div>
+                            {bilingualSub && (
+                              <div className="paper-cover-sub">{bilingualSub}</div>
+                            )}
+
+                            <div className="paper-cover-meta">
+                              {p.authors.length > 0 && (
+                                <span className="paper-cover-authors">
+                                  {p.authors.slice(0, 2).join(', ')}
+                                  {p.authors.length > 2 ? ' et al.' : ''}
+                                </span>
+                              )}
+                              {p.year && <span>{p.year}</span>}
+                            </div>
+
+                            <div className="paper-cover-tags">
+                              {typeof ifVal === 'number' && (
+                                <span className="badge metric-badge-if">
+                                  IF {ifVal.toFixed(1)}
+                                </span>
+                              )}
+                              {p.journalMetrics?.casZone && (
+                                <span className="badge metric-badge-rank">
+                                  {p.journalMetrics.casZone}
+                                </span>
+                              )}
+                              {p.journalMetrics?.ccf && (
+                                <span className="badge metric-badge-rank">
+                                  {p.journalMetrics.ccf}
+                                </span>
+                              )}
+                              {p.venue && (
+                                <span className="badge paper-cover-venue-pill" title={p.venue}>
+                                  {p.venue}
+                                </span>
+                              )}
+                              {p.tags.slice(0, 2).map((t) => (
+                                <button
+                                  key={t}
+                                  type="button"
+                                  className="badge"
+                                  style={{ cursor: 'pointer' }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSelectedTag(selectedTag === t ? '' : t);
+                                  }}
+                                >
+                                  #{t}
+                                </button>
+                              ))}
+                            </div>
+
+                            <div
+                              className="paper-cover-actions"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => onEditMetadata(p)}
+                              >
+                                <Pencil size={12} /> 编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => {
+                                  setMovingPaper(p);
+                                  setMoveTargetFolder(p.topic || '');
+                                  setFolderError(null);
+                                }}
+                              >
+                                <FolderInput size={12} /> 移动
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                style={{ color: 'var(--danger)' }}
+                                onClick={() => onTrashPaper(p)}
+                              >
+                                <Trash2 size={12} /> 删除
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
               )}
             </div>
           ) : (
-            <div className="paper-grid">
-              {filteredPapers.map((p) => {
-                const isTranslatingTitle = translatingTitleIds.has(p.paperId);
-                const hasZh = Boolean(p.titleZh && p.titleZh.trim());
-                const primaryTitle =
-                  titleDisplayMode !== 'original' && hasZh ? p.titleZh : p.title;
-                const showBilingualOriginal =
-                  titleDisplayMode === 'bilingual' &&
-                  hasZh &&
-                  p.titleZh.trim() !== p.title.trim();
-
-                const isSelected = selectedPaperIds.has(p.paperId);
-
-                return (
-                <div
-                  key={p.paperId}
-                  className={`paper-card ${isSelected ? 'selected' : ''}`}
-                  onClick={() => onOpenPaper(p.paperId)}
-                >
-                  <div className="paper-card-header">
-                    <button
-                      type="button"
-                      className={`paper-select-box ${isSelected ? 'checked' : ''}`}
-                      title={isSelected ? '取消勾选' : '勾选此论文（用于精读、横向对比或提问）'}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        togglePaperSelection(p.paperId);
-                      }}
-                    >
-                      {isSelected ? <Check size={11} /> : null}
-                    </button>
-                    <div className="paper-card-title-wrap">
-                      <div
-                        className="paper-card-title"
-                        title={
-                          titleDisplayMode === 'translated' && hasZh
-                            ? p.title
-                            : undefined
-                        }
+            /* =================== TABLE VIEW (Folders + Papers Table) =================== */
+            <div className="library-table-wrap">
+              <table className="library-table">
+                <thead>
+                  <tr>
+                    <th className="col-check">
+                      <button
+                        type="button"
+                        className={`paper-select-box${
+                          allDisplayedSelected ? ' checked' : ''
+                        }`}
+                        title={allDisplayedSelected ? '取消全选' : '全选'}
+                        onClick={toggleSelectAllDisplayed}
                       >
-                        {primaryTitle}
-                        {titleDisplayMode !== 'original' &&
-                          !hasZh &&
-                          isTranslatingTitle && (
-                            <span className="title-translating-chip">
-                              <Loader2 size={10} className="spin" /> 翻译中
-                            </span>
-                          )}
-                      </div>
-                      {showBilingualOriginal && (
-                        <div className="paper-card-subtitle">{p.title}</div>
-                      )}
-                    </div>
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 4,
-                        flexShrink: 0,
-                      }}
+                        {allDisplayedSelected ? <Check size={11} /> : null}
+                      </button>
+                    </th>
+                    <th className="col-title">标题 / 作者</th>
+                    <th className="col-venue">期刊 / 指标</th>
+                    <th className="col-year">年份</th>
+                    <th className="col-tags">标签</th>
+                    <th className="col-state">状态</th>
+                    <th className="col-actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleSubfolders.map((folder) => (
+                    <tr
+                      key={`folder:${folder.path}`}
+                      className={`table-folder-row${
+                        dragOverTarget === folder.path ? ' drop-target-active' : ''
+                      }`}
+                      onDragOver={(e) => handleFolderDragOver(e, folder.path)}
+                      onDragLeave={(e) => handleFolderDragLeave(e, folder.path)}
+                      onDrop={(e) => void handleFolderDrop(e, folder.path)}
+                      onClick={() => enterFolder(folder.path)}
                     >
-                      {p.hasLayout && (
-                        <span
-                          className="badge badge-done"
-                          title="已完成版面解析（含段落区块与表图索引）"
-                        >
-                          已解析
+                      <td className="col-check" />
+                      <td className="col-title" colSpan={4}>
+                        <div className="table-folder-cell">
+                          <Folder size={16} className="sidebar-folder-icon" />
+                          <span className="table-folder-name">{folder.name}</span>
+                          <span className="badge">{folder.allPapers.length} 篇论文</span>
+                        </div>
+                      </td>
+                      <td className="col-state">
+                        <span style={{ color: 'var(--text-3)', fontSize: 'var(--fs-xs)' }}>
+                          文件夹
                         </span>
-                      )}
-                      {!p.hasPdf && (
-                        <span
-                          className="badge"
-                          style={{
-                            color: 'var(--warning)',
-                            background:
-                              'color-mix(in srgb, var(--warning) 14%, transparent)',
-                            borderColor: 'transparent',
-                          }}
-                          title="该条目缺少有效 PDF，点进阅读器或编辑元数据即可补挂本地 PDF"
-                        >
-                          <AlertCircle size={10} /> 缺 PDF
-                        </span>
-                      )}
-                      <span className={`badge badge-${p.state}`}>
-                        {STATE_LABEL[p.state]}
-                      </span>
-                      <span className="paper-card-hover-actions">
-                        <button
-                          className="btn btn-ghost btn-icon btn-sm"
-                          title="移动到文件夹"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setMovingPaper(p);
-                            setMoveTargetFolder(p.topic || '');
-                            setFolderError(null);
-                          }}
-                        >
-                          <FolderInput size={12} />
-                        </button>
-                        <button
-                          className="btn btn-ghost btn-icon btn-sm"
-                          title="编辑元数据 / 联网重拉 / 补挂 PDF"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onEditMetadata(p);
-                          }}
-                        >
-                          <Pencil size={12} />
-                        </button>
-                        <button
-                          className="btn btn-ghost btn-icon btn-sm"
-                          title="移入回收站"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onTrashPaper(p);
-                          }}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </span>
-                    </div>
-                  </div>
+                      </td>
+                      <td
+                        className="col-actions"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="table-row-actions">
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => {
+                              setRenamingFolder(folder.path);
+                              setRenameFolderDraft(folder.path);
+                              setFolderError(null);
+                            }}
+                          >
+                            重命名
+                          </button>
+                          {folder.allPapers.length === 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ color: 'var(--danger)' }}
+                              onClick={() => handleDeleteFolder(folder.path)}
+                            >
+                              删除
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
 
-                  <div className="paper-card-meta">
-                    {p.authors.length > 0 && (
-                      <span>
-                        {p.authors.slice(0, 3).join(', ')}
-                        {p.authors.length > 3 ? ' et al.' : ''}
-                      </span>
-                    )}
-                    {p.year && <span>{p.year}</span>}
-                    {p.venue && <span>{p.venue}</span>}
-                    {p.arxivId && <span>arXiv:{p.arxivId}</span>}
-                    {p.doi && !p.arxivId && <span>DOI:{p.doi}</span>}
-                    {p.hasPdf && p.pageCount > 0 && <span>{p.pageCount} 页</span>}
-                    {p.marksCount > 0 && <span>{p.marksCount} 条批注</span>}
-                    {p.linkedNotesCount > 0 && (
-                      <span className="paper-notes-count-meta">
-                        <FileText size={10} /> {p.linkedNotesCount} 篇笔记
-                      </span>
-                    )}
-                  </div>
+                  {displayedDirectoryPapers.map((p) => {
+                    const isSelected = selectedPaperIds.has(p.paperId);
+                    const isTranslatingTitle = translatingTitleIds.has(p.paperId);
+                    const { primary, bilingualSub, hasZh } =
+                      getPaperDisplayTitle(p);
+                    const ifVal =
+                      p.impactFactor ?? p.journalMetrics?.impactFactor;
 
-                  {(p.topic ||
-                    p.tags.length > 0 ||
-                    typeof p.impactFactor === 'number' ||
-                    p.journalMetrics) && (
-                    <div className="tag-row">
-                      {typeof (p.impactFactor ?? p.journalMetrics?.impactFactor) ===
-                        'number' && (
-                        <span className="badge metric-badge-if" title="SCI 影响因子 (EasyScholar)">
-                          IF {(p.impactFactor ?? p.journalMetrics?.impactFactor)!.toFixed(1)}
-                        </span>
-                      )}
-                      {p.journalMetrics?.casZone && (
-                        <span className="badge metric-badge-rank" title="中科院分区">
-                          {p.journalMetrics.casZone}
-                        </span>
-                      )}
-                      {p.journalMetrics?.casTop && (
-                        <span className="badge metric-badge-top" title="中科院 Top 期刊">
-                          Top
-                        </span>
-                      )}
-                      {p.journalMetrics?.jcrZone && (
-                        <span className="badge metric-badge-rank" title="JCR 分区">
-                          {p.journalMetrics.jcrZone}
-                        </span>
-                      )}
-                      {p.journalMetrics?.ccf && (
-                        <span className="badge metric-badge-rank" title="CCF 分级">
-                          {p.journalMetrics.ccf}
-                        </span>
-                      )}
-                      {p.journalMetrics?.coreBadges?.map((b) => (
-                        <span key={b} className="badge">
-                          {b}
-                        </span>
-                      ))}
-                      {p.journalMetrics?.warning && (
-                        <span className="badge metric-badge-warn" title="中科院预警期刊">
-                          预警: {p.journalMetrics.warning}
-                        </span>
-                      )}
-                      {p.topic && (
-                        <span className="badge">
-                          <Folder size={10} /> {p.topic}
-                        </span>
-                      )}
-                      {p.tags.map((t) => (
-                        <span key={t} className="badge">
-                          #{t}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                );
-              })}
+                    return (
+                      <tr
+                        key={p.paperId}
+                        draggable
+                        onDragStart={(e) => handlePaperDragStart(e, p.paperId)}
+                        onDragEnd={handlePaperDragEnd}
+                        className={`table-paper-row${isSelected ? ' selected' : ''}${
+                          draggingPaperIds.includes(p.paperId) ? ' dragging-paper' : ''
+                        }`}
+                        onClick={() => onOpenPaper(p.paperId)}
+                      >
+                        <td
+                          className="col-check"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            className={`paper-select-box${
+                              isSelected ? ' checked' : ''
+                            }`}
+                            onClick={() => togglePaperSelection(p.paperId)}
+                          >
+                            {isSelected ? <Check size={11} /> : null}
+                          </button>
+                        </td>
+                        <td className="col-title">
+                          <div className="table-paper-title">
+                            {primary}
+                            {titleDisplayMode !== 'original' &&
+                              !hasZh &&
+                              isTranslatingTitle && (
+                                <span className="title-translating-chip">
+                                  <Loader2 size={10} className="spin" /> 翻译中
+                                </span>
+                              )}
+                          </div>
+                          {bilingualSub && (
+                            <div className="table-paper-sub">{bilingualSub}</div>
+                          )}
+                          <div className="table-paper-authors">
+                            {p.authors.length > 0
+                              ? `${p.authors.slice(0, 3).join(', ')}${
+                                  p.authors.length > 3 ? ' et al.' : ''
+                                }`
+                              : p.arxivId
+                                ? `arXiv:${p.arxivId}`
+                                : p.doi || ''}
+                            {p.linkedNotesCount > 0 && (
+                              <span className="paper-notes-count-meta" style={{ marginLeft: 8 }}>
+                                <FileText size={10} /> {p.linkedNotesCount} 篇笔记
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="col-venue">
+                          {p.venue && (
+                            <div className="table-venue-name" title={p.venue}>
+                              {p.venue}
+                            </div>
+                          )}
+                          <div className="table-metrics-row">
+                            {typeof ifVal === 'number' && (
+                              <span className="badge metric-badge-if">
+                                IF {ifVal.toFixed(1)}
+                              </span>
+                            )}
+                            {p.journalMetrics?.casZone && (
+                              <span className="badge metric-badge-rank">
+                                {p.journalMetrics.casZone}
+                              </span>
+                            )}
+                            {p.journalMetrics?.ccf && (
+                              <span className="badge metric-badge-rank">
+                                {p.journalMetrics.ccf}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="col-year">{p.year || '—'}</td>
+                        <td
+                          className="col-tags"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="table-tags-wrap">
+                            {p.tags.slice(0, 3).map((t) => (
+                              <button
+                                key={t}
+                                type="button"
+                                className="badge"
+                                style={{ cursor: 'pointer' }}
+                                onClick={() =>
+                                  setSelectedTag(selectedTag === t ? '' : t)
+                                }
+                              >
+                                #{t}
+                              </button>
+                            ))}
+                            {p.tags.length > 3 && (
+                              <span className="badge">+{p.tags.length - 3}</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="col-state">
+                          <div className="table-state-wrap">
+                            <span className={`badge badge-${p.state}`}>
+                              {STATE_LABEL[p.state]}
+                            </span>
+                            {p.hasLayout && (
+                              <span className="badge badge-done">已解析</span>
+                            )}
+                            {!p.hasPdf && (
+                              <span className="badge paper-cover-badge-warn">
+                                缺 PDF
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td
+                          className="col-actions"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="table-row-actions">
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => onEditMetadata(p)}
+                            >
+                              编辑
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => {
+                                setMovingPaper(p);
+                                setMoveTargetFolder(p.topic || '');
+                                setFolderError(null);
+                              }}
+                            >
+                              移动
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ color: 'var(--danger)' }}
+                              onClick={() => onTrashPaper(p)}
+                            >
+                              删除
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
         </div>
@@ -1547,21 +2305,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     className="btn btn-primary btn-sm"
                     onClick={() => onLaunchSkill('paper-deep-read', selectedPapers)}
                   >
-                    <Sparkles size={12} /> 一键精读
+                    <Sparkles size={12} /> 精读讲义
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm"
                     onClick={() => onLaunchSkill('paper-critique', selectedPapers)}
                   >
-                    审稿批判
+                    批判审稿
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm"
                     onClick={() => onLaunchSkill('paper-qa', selectedPapers)}
                   >
-                    向本文提问
+                    原文问答
                   </button>
                   <button
                     type="button"
@@ -1578,7 +2336,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     className="btn btn-primary btn-sm"
                     onClick={() => onLaunchSkill('paper-compare', selectedPapers)}
                   >
-                    <Sparkles size={12} /> 横向对比
+                    <Sparkles size={12} /> 多篇对比
                   </button>
                   <button
                     type="button"
@@ -1599,7 +2357,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     className="btn btn-sm"
                     onClick={() => onLaunchSkill('paper-qa', selectedPapers)}
                   >
-                    多篇提问
+                    多篇问答
                   </button>
                   <button
                     type="button"
@@ -1625,6 +2383,68 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         )}
       </div>
 
+      {/* Rename Folder Modal (works consistently from sidebar, cards, table & narrow pane) */}
+      {renamingFolder && (
+        <div className="modal-backdrop" onClick={() => setRenamingFolder(null)}>
+          <div
+            className="modal-card"
+            style={{ width: 'min(400px, calc(100vw - 24px))' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Folder size={15} /> 重命名文件夹
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon btn-sm"
+                onClick={() => setRenamingFolder(null)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <form
+              className="modal-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleRenameFolder(renamingFolder);
+              }}
+            >
+              <div className="modal-body">
+                <div>
+                  <label className="field-label">新文件夹路径</label>
+                  <input
+                    className="input"
+                    value={renameFolderDraft}
+                    onChange={(e) => setRenameFolderDraft(e.target.value)}
+                    autoFocus
+                  />
+                </div>
+                {folderError && (
+                  <div style={{ color: 'var(--danger)' }}>{folderError}</div>
+                )}
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setRenamingFolder(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={folderBusy || !renameFolderDraft.trim()}
+                >
+                  确认重命名
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Move Paper to Folder Modal */}
       {movingPaper && (
         <div className="modal-backdrop" onClick={() => setMovingPaper(null)}>
@@ -1638,6 +2458,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <FolderInput size={15} /> 移动论文到文件夹
               </span>
               <button
+                type="button"
                 className="btn btn-ghost btn-icon btn-sm"
                 onClick={() => setMovingPaper(null)}
               >
@@ -1646,7 +2467,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </div>
             <form className="modal-form" onSubmit={handleConfirmMovePaper}>
               <div className="modal-body">
-                <div style={{ fontSize: 12, color: 'var(--text-2)' }}>
+                <div style={{ color: 'var(--text-2)' }}>
                   论文：<strong>{movingPaper.title}</strong>
                 </div>
                 <div>
@@ -1689,7 +2510,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   </div>
                 )}
                 {folderError && (
-                  <div style={{ fontSize: 12, color: 'var(--danger)' }}>{folderError}</div>
+                  <div style={{ color: 'var(--danger)' }}>{folderError}</div>
                 )}
               </div>
               <div className="modal-footer">

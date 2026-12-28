@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  CustomSkillRecord,
   PluginSettings,
   ResearchSkillId,
   SkillInterviewAnswer,
@@ -408,6 +409,7 @@ export async function prepareSkillInterview(params: {
   vault: VaultEngine;
   settings: PluginSettings;
   skillId: ResearchSkillId;
+  skillSpec?: CustomSkillRecord;
   paperIds: string[];
   userInput?: string;
 }): Promise<{
@@ -415,7 +417,7 @@ export async function prepareSkillInterview(params: {
   providerUsed: string;
   providerLabel: string;
 }> {
-  const skill = getSkillSpec(params.skillId);
+  const skill = params.skillSpec || getSkillSpec(params.skillId);
   const previewContext = buildPaperContextBundle(params.vault, params.paperIds, 'preview');
 
   const systemPrompt = [
@@ -538,12 +540,13 @@ export class SkillJobManager {
     vault: VaultEngine;
     settings: PluginSettings;
     skillId: ResearchSkillId;
+    skillSpec?: CustomSkillRecord;
     paperIds: string[];
     userInput?: string;
     answers?: SkillInterviewAnswer[];
   }): SkillJobStatus {
     this.pruneOldJobs();
-    const skill = getSkillSpec(params.skillId);
+    const skill = params.skillSpec || getSkillSpec(params.skillId);
     const jobId = `skill-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
     const now = new Date().toISOString();
     const controller = new AbortController();
@@ -582,12 +585,13 @@ export class SkillJobManager {
       vault: VaultEngine;
       settings: PluginSettings;
       skillId: ResearchSkillId;
+      skillSpec?: CustomSkillRecord;
       paperIds: string[];
       userInput?: string;
       answers?: SkillInterviewAnswer[];
     }
   ): Promise<void> {
-    const skill = getSkillSpec(params.skillId);
+    const skill = params.skillSpec || getSkillSpec(params.skillId);
     try {
       // 1. Assemble grounded full-paper context
       const fullContext = buildPaperContextBundle(params.vault, params.paperIds, 'full');
@@ -614,7 +618,9 @@ export class SkillJobManager {
       }
       if (entry.controller.signal.aborted) return;
 
-      const skillBody = loadBundledSkillInstructions(skill.skillName);
+      const skillBody =
+        params.skillSpec?.body?.trim() ||
+        loadBundledSkillInstructions(skill.skillName);
 
       const answersSection =
         params.answers && params.answers.length > 0

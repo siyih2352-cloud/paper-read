@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type {
   AiEngineSummary,
+  CustomSkillRecord,
   PaperRecord,
   ParseJobStatus,
   ResearchSkillId,
@@ -40,6 +41,7 @@ interface SkillLauncherModalProps {
   initialSkillId: ResearchSkillId;
   initialPapers: PaperRecord[];
   allPapers: PaperRecord[];
+  skills?: CustomSkillRecord[];
   aiEngineSummary: AiEngineSummary | null;
   hasParserToken: boolean;
   activeSkillJobs: SkillJobStatus[];
@@ -87,6 +89,7 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
   initialSkillId,
   initialPapers,
   allPapers,
+  skills,
   aiEngineSummary,
   hasParserToken,
   activeSkillJobs,
@@ -130,7 +133,15 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
   const [parseProgressText, setParseProgressText] = useState<string | null>(null);
   const [dismissedParsePrompt, setDismissedParsePrompt] = useState(false);
 
-  const skill = useMemo(() => getSkillSpec(skillId), [skillId]);
+  const availableSkills = useMemo(
+    () => (skills && skills.length > 0 ? skills : RESEARCH_SKILLS),
+    [skills]
+  );
+
+  const skill = useMemo(
+    () => getSkillSpec(skillId, availableSkills),
+    [skillId, availableSkills]
+  );
 
   const runningJob = useMemo(
     () =>
@@ -727,7 +738,7 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
             <div className="modal-body" style={{ gap: 11 }}>
               {/* Skill Switcher Pills */}
               <div className="skill-pill-bar">
-                {RESEARCH_SKILLS.map((s) => (
+                {availableSkills.map((s) => (
                   <button
                     key={s.id}
                     type="button"

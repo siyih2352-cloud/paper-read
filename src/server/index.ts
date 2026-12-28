@@ -28,6 +28,14 @@ import {
 } from './ai-engine.js';
 import { SkillJobManager, prepareSkillInterview } from './skill-runner.js';
 import {
+  SkillStore,
+  adaptExternalSkillWithAi,
+  generateSkillFromInterview,
+  getSkillProtocolTemplate,
+  prepareSkillCreatorInterview,
+  validateSkillMarkdown,
+} from './skill-store.js';
+import {
   buildAndSaveLayoutFromPaddleJsonl,
   downloadPaddleJsonl,
   pollPaddleOcrJob,
@@ -113,6 +121,7 @@ export function createPaperReadServer(options?: {
   }
 
   const vault = new VaultEngine(dataDir, configStore.get().vaultPath);
+  const skillStore = new SkillStore(configStore.get().vaultPath);
   const translationCache = new TranslationCache(dataDir);
   const easyScholar = new EasyScholarClient(dataDir);
   const updater = new PluginUpdater(configStore);
@@ -432,13 +441,14 @@ export function createPaperReadServer(options?: {
       duplicateGroupCount: dupGroups.length,
       updateStatus: updater.getStatus(),
       aiEngineSummary: summarizeAiEngine(configStore.get(), { probeVersions: false }),
+      skills: skillStore.listAllSkills(),
       activeCommand,
     };
   };
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.15.1',
+    version: '1.16.0',
   });
 
   // ---- UI Resource ----
@@ -2034,6 +2044,8 @@ export function createPaperReadServer(options?: {
         defaultTopic: z.string().optional(),
         autoTagOnImport: z.boolean().optional(),
         translationFontSize: z.number().int().min(12).max(22).optional(),
+        uiFontSize: z.number().int().min(12).max(18).optional(),
+        libraryViewMode: z.enum(['cards', 'table']).optional(),
         titleDisplayMode: z.enum(['original', 'translated', 'bilingual']).optional(),
         themePreset: z.enum(['default', 'claude', 'codex', 'linear']).optional(),
         lastOpenedPaperId: z.string().optional(),
@@ -2126,6 +2138,7 @@ export function createPaperReadServer(options?: {
         const next = configStore.update(args);
         if (next.vaultPath !== prevVault) {
           vault.switchVault(next.vaultPath);
+          skillStore.switchVault(next.vaultPath);
           initialScanPromise = vault.rescan().then(() => undefined);
           await initialScanPromise;
         }
@@ -2133,6 +2146,93 @@ export function createPaperReadServer(options?: {
           settings: configStore.getPublic(),
           aiEngineSummary: summarizeAiEngine(configStore.get(), { probeVersions: false }),
         });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  const thumbsDir = path.join(dataDir, 'thumbs');
+  const resolveThumbPath = (paper: PaperRecord): string => {
+    const key = crypto
+      .createHash('sha256')
+      .update(`${paper.paperId}::${paper.pdfSha256 || paper.pdfSizeBytes || 0}`)
+      .digest('hex')
+      .slice(0, 24);
+    return path.join(thumbsDir, `${key}.jpg`);
+  };
+
+  server.registerTool(
+    'app_get_paper_thumbnails',
+    {
+      title: 'Get Cached Paper Thumbnails',
+      description:
+        'Batch-fetch cached JPEG page-1 cover thumbnails for up to 40 papers in one call.',
+      inputSchema: {
+        paper_ids: z.array(z.string().min(1)).max(60),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const thumbnails: Record<string, string> = {};
+        let totalBytes = 0;
+        const maxTotalBytes = 720 * 1024; // keep well below 1 MiB MCP result cap
+        for (const id of args.paper_ids) {
+          const paper = vault.getPaper(id);
+          if (!paper || !paper.hasPdf) continue;
+          const filePath = resolveThumbPath(paper);
+          if (!fs.existsSync(filePath)) continue;
+          try {
+            const buf = fs.readFileSync(filePath);
+            if (buf.byteLength === 0 || buf.byteLength > 260 * 1024) continue;
+            if (totalBytes + buf.byteLength > maxTotalBytes) break;
+            totalBytes += buf.byteLength;
+            thumbnails[id] = `data:image/jpeg;base64,${buf.toString('base64')}`;
+          } catch {
+            // ignore corrupted thumb
+          }
+        }
+        return okResult('ok', { thumbnails });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_save_paper_thumbnail',
+    {
+      title: 'Save Cached Paper Thumbnail',
+      description:
+        'Persist a rendered PDF page-1 JPEG thumbnail into plugin data cache for instant reloads.',
+      inputSchema: {
+        paper_id: z.string().min(1),
+        data_url: z.string().min(32),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const paper = vault.getPaper(args.paper_id);
+        if (!paper || !paper.hasPdf) {
+          return okResult('skipped', { saved: false });
+        }
+        const match = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(
+          args.data_url.trim()
+        );
+        if (!match) {
+          return errResult('Invalid thumbnail data URL.');
+        }
+        const buf = Buffer.from(match[2], 'base64');
+        if (buf.byteLength === 0 || buf.byteLength > 350 * 1024) {
+          return errResult('Thumbnail size out of bounds.');
+        }
+        fs.mkdirSync(thumbsDir, { recursive: true });
+        fs.writeFileSync(resolveThumbPath(paper), buf);
+        return okResult('saved', { saved: true, bytes: buf.byteLength });
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }
@@ -2266,6 +2366,45 @@ export function createPaperReadServer(options?: {
         return okResult(
           `Moved "${paper.title}" to ${paper.topic || '根目录'}.`,
           { paper, topics: vault.listTopics() }
+        );
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_move_papers_batch',
+    {
+      title: 'Batch Move Papers to Folder',
+      description:
+        'Move multiple papers into a target folder under papers/ (empty string moves to root papers/).',
+      inputSchema: {
+        paper_ids: z.array(z.string().min(1)).min(1).max(200),
+        topic: z.string(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const targetTopic = args.topic.trim();
+        let movedCount = 0;
+        const movedIds: string[] = [];
+        for (const paperId of args.paper_ids) {
+          const existing = vault.getPaper(paperId);
+          if (!existing) continue;
+          if ((existing.topic || '') === targetTopic) continue;
+          const updated = await vault.updatePaperMetadata({
+            paperId,
+            topic: targetTopic,
+          });
+          movedCount++;
+          movedIds.push(updated.paperId);
+        }
+        return okResult(
+          `Moved ${movedCount} papers to "${targetTopic || 'papers/'}".`,
+          { movedCount, movedIds, topic: targetTopic, topics: vault.listTopics() }
         );
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
@@ -2528,15 +2667,7 @@ export function createPaperReadServer(options?: {
       description:
         'Read previews of the selected paper(s) and generate 2-3 paper-specific /grill-me clarifying questions using the local AI engine.',
       inputSchema: {
-        skill_id: z.enum([
-          'paper-deep-read',
-          'paper-critique',
-          'paper-compare',
-          'literature-survey',
-          'idea-evaluator',
-          'academic-writing',
-          'paper-qa',
-        ]),
+        skill_id: z.string().min(1),
         paper_ids: z.array(z.string()).default([]),
         user_input: z.string().optional(),
       },
@@ -2545,10 +2676,12 @@ export function createPaperReadServer(options?: {
     async (args) => {
       try {
         await ensureScanned();
+        const skillSpec = skillStore.getSkill(args.skill_id as ResearchSkillId);
         const result = await prepareSkillInterview({
           vault,
           settings: configStore.get(),
           skillId: args.skill_id as ResearchSkillId,
+          skillSpec,
           paperIds: args.paper_ids || [],
           userInput: args.user_input,
         });
@@ -2566,15 +2699,7 @@ export function createPaperReadServer(options?: {
       description:
         'Launch an asynchronous background skill job using the local subscription CLI / API engine to generate and save a categorized Markdown note.',
       inputSchema: {
-        skill_id: z.enum([
-          'paper-deep-read',
-          'paper-critique',
-          'paper-compare',
-          'literature-survey',
-          'idea-evaluator',
-          'academic-writing',
-          'paper-qa',
-        ]),
+        skill_id: z.string().min(1),
         paper_ids: z.array(z.string()).default([]),
         user_input: z.string().optional(),
         answers: z
@@ -2593,15 +2718,196 @@ export function createPaperReadServer(options?: {
     async (args) => {
       try {
         await ensureScanned();
+        const skillSpec = skillStore.getSkill(args.skill_id as ResearchSkillId);
         const job = skillJobs.startJob({
           vault,
           settings: configStore.get(),
           skillId: args.skill_id as ResearchSkillId,
+          skillSpec,
           paperIds: args.paper_ids || [],
           userInput: args.user_input,
           answers: args.answers as SkillInterviewAnswer[] | undefined,
         });
         return okResult(job.stageMessage, { job });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  // ---- Custom Skill Registry, Protocol Validator & AI Skill Creator ----
+  server.registerTool(
+    'app_list_skills',
+    {
+      title: 'List All Skills',
+      description:
+        'List built-in, overridden, and custom skills stored in Vault .paperread/skills/ along with the PaperRead Skill Protocol v1 template.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      return okResult('ok', {
+        skills: skillStore.listAllSkills(),
+        templateMarkdown: getSkillProtocolTemplate(),
+      });
+    }
+  );
+
+  server.registerTool(
+    'app_validate_skill',
+    {
+      title: 'Validate Skill Against PaperRead Protocol v1',
+      description:
+        'Validate a raw SKILL.md document against PaperRead Skill Protocol v1 and return structured errors and warnings.',
+      inputSchema: {
+        raw_markdown: z.string(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      const validation = validateSkillMarkdown(args.raw_markdown);
+      return okResult(validation.valid ? 'valid' : 'invalid', {
+        validation,
+      });
+    }
+  );
+
+  server.registerTool(
+    'app_save_skill',
+    {
+      title: 'Save Custom or Overridden Skill',
+      description:
+        'Validate and persist a SKILL.md into Vault .paperread/skills/<name>/SKILL.md.',
+      inputSchema: {
+        raw_markdown: z.string().min(1),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const res = skillStore.saveSkill(args.raw_markdown);
+        return okResult(`Saved skill "${res.skill.titleZh}" (${res.skill.id}).`, {
+          skill: res.skill,
+          validation: res.validation,
+          skills: skillStore.listAllSkills(),
+        });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_delete_skill',
+    {
+      title: 'Delete Custom Skill or Reset Built-in Override',
+      description:
+        'Delete a custom skill or revert an edited built-in skill back to its bundled default.',
+      inputSchema: {
+        skill_id: z.string().min(1),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const res = skillStore.deleteOrResetSkill(args.skill_id);
+        return okResult(
+          res.action === 'reset'
+            ? `已将内置技能「${args.skill_id}」恢复为默认版本。`
+            : `已删除自定义技能「${args.skill_id}」。`,
+          {
+            ...res,
+            skills: skillStore.listAllSkills(),
+          }
+        );
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_prepare_skill_creator_interview',
+    {
+      title: 'Prepare /grill-me Interview for AI Skill Creator',
+      description:
+        'Generate 2-3 clarifying /grill-me questions from a natural-language skill goal.',
+      inputSchema: {
+        goal: z.string().min(2),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const res = await prepareSkillCreatorInterview({
+          settings: configStore.get(),
+          goal: args.goal,
+          existingSkills: skillStore.listAllSkills(),
+        });
+        return okResult('ok', res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_generate_custom_skill',
+    {
+      title: 'Generate Protocol-Compliant Skill via AI',
+      description:
+        'Author a PaperRead Skill Protocol v1 SKILL.md from the user goal and /grill-me answers and validate it.',
+      inputSchema: {
+        goal: z.string().min(2),
+        answers: z
+          .array(
+            z.object({
+              questionId: z.string(),
+              question: z.string(),
+              selected: z.array(z.string()),
+              customText: z.string().optional(),
+            })
+          )
+          .optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const res = await generateSkillFromInterview({
+          settings: configStore.get(),
+          goal: args.goal,
+          answers: args.answers as SkillInterviewAnswer[] | undefined,
+          existingSkills: skillStore.listAllSkills(),
+        });
+        return okResult('ok', res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_adapt_skill_to_protocol',
+    {
+      title: 'Auto-Adapt External SKILL.md to PaperRead Protocol v1',
+      description:
+        'Use the configured AI engine to rewrite an imported external SKILL.md so it strictly complies with PaperRead Skill Protocol v1.',
+      inputSchema: {
+        raw_markdown: z.string().min(10),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const currentValidation = validateSkillMarkdown(args.raw_markdown);
+        const res = await adaptExternalSkillWithAi({
+          settings: configStore.get(),
+          rawMarkdown: args.raw_markdown,
+          validation: currentValidation,
+          existingSkills: skillStore.listAllSkills(),
+        });
+        return okResult('ok', res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }

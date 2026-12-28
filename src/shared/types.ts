@@ -355,6 +355,29 @@ export interface SkillInterviewAnswer {
   customText?: string;
 }
 
+export interface PaperChatQuote {
+  page: number;
+  text: string;
+  regionId?: string;
+  regionLabel?: string;
+  isWord?: boolean;
+}
+
+export interface PaperChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  quote?: PaperChatQuote;
+  providerUsed?: string;
+  createdAt: string;
+}
+
+export interface PaperChatThread {
+  paperId: string;
+  updatedAt: string;
+  messages: PaperChatMessage[];
+}
+
 export interface SkillJobStatus {
   jobId: string;
   skillId: ResearchSkillId;
@@ -492,7 +515,7 @@ export interface BootstrapPayload {
     page?: number;
     highlightId?: string;
     regionId?: string;
-    tab?: 'pdf' | 'notes' | 'marks' | 'regions' | 'library';
+    tab?: 'pdf' | 'notes' | 'marks' | 'regions' | 'chat' | 'library';
     query?: string;
     nonce: string;
   };

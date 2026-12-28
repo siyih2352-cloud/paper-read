@@ -5,6 +5,22 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.17.0] - 2026-12-28
+
+### 新增 / Added
+- **「看到哪问到哪」原生阅读器 AI 问答与双场景贯通 / AI-Native Contextual Reading Q&A (Side-Pane + Full-Page)**：
+  - **底部精读栏行内提问**：在逐句译文下方新增紧凑单行提问输入框（回车直发）与 3 个场景快捷意图胶囊（文本句显示「解释逻辑 / 拆解术语 / 原文依据」，图表显示「解读数据 / 对比方法 / 找局限」），无需切离当前阅读位置即可针对选中句/图自由提自己的问题。
+  - **反重力侧边栏无缝联动与防膨胀「新会话」**：侧边栏阅读默认开启「点击自动同步轻量上下文 Pill」（工具栏可一键开关，每次点击句子/图表自动静默替换反重力输入框上的单条 ~120 tokens 定位指针，去反重力直接打字即可提问）；底部提问栏、批注卡片与表图卡片同步提供「发当前 / 新会话（`target: 'new'`）」双选项，轻松落实「一论文一会话」。
+  - **全屏阅读器原生「AI 对话」右侧栏**：阅读器右侧分栏与窄屏标签新增「AI 对话」，复用本机订阅 CLI / API / Ollama 引擎自动注入当前页及邻页纯文本、选中片段与滑动窗口历史；对话记录按论文持久化保存于 `.paperread/chats/`（重开接着聊，支持一键「新对话」）；回复原生渲染 Markdown + MathML 公式与可点击 `[p.N]` 跳页引用，支持单条「存入 `NOTES.md`」及整段「沉淀笔记」至 `notes/qa/`。
+
+### 优化 / Changed
+- **MCP 轨迹载荷瘦身与防多模态图像膨胀 / Lean MCP Trajectory Payloads & Text-First Guardrails**：
+  - `open_paper_library` 与 `open_paper_reader` 的 `structuredContent` 瘦身为仅返回 `{ mode, activeCommand }`（~200 字节），由 UI 通过不进轨迹的 `app_get_bootstrap` 拉取全量文库数据，彻底避免每次切页将全库论文摘要、笔记与技能源码写入会话轨迹。
+  - `read_paper_pages` 去除 `structuredContent` 中重复的全文副本，新增默认 `max_chars = 28000` 字符保护上限与剩余页码续读提示。
+  - 精简 `attachContextPills` 挂载文本（去除冗长 600 字摘要），并在 `SKILL.md` 与技能执行协议中显式约束优先走纯文本工具、避免无必要调用宿主 `read_file` 批量拉取 PDF `page_image` 原图。
+
+---
+
 ## [1.16.0] - 2026-12-28
 
 ### 新增 / Added

@@ -13,6 +13,7 @@ import {
   Highlighter,
   Image,
   Loader2,
+  MessageSquare,
   MoreHorizontal,
   Paperclip,
   Pencil,
@@ -30,6 +31,7 @@ import type {
   LibraryViewMode,
   NoteDocument,
   NoteKind,
+  PaperChatQuote,
   PaperLayout,
   PaperMark,
   PaperRecord,
@@ -53,6 +55,7 @@ import { PdfReader } from './components/PdfReader';
 import { NotesPanel } from './components/NotesPanel';
 import { MarksPanel } from './components/MarksPanel';
 import { RegionsPanel } from './components/RegionsPanel';
+import { PaperChatPanel } from './components/PaperChatPanel';
 import { ImportModal } from './components/ImportModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { TrashModal } from './components/TrashModal';
@@ -100,9 +103,16 @@ export const App: React.FC = () => {
   const [activePaperId, setActivePaperId] = useState<string | null>(null);
   const [activeNotePath, setActiveNotePath] = useState<string | null>(null);
   const [activeLinkedNotePath, setActiveLinkedNotePath] = useState<string | null>(null);
-  const [narrowTab, setNarrowTab] = useState<'pdf' | 'notes' | 'regions' | 'marks'>('pdf');
-  const [splitRightTab, setSplitRightTab] = useState<'notes' | 'regions' | 'marks'>('notes');
+  const [narrowTab, setNarrowTab] = useState<'pdf' | 'notes' | 'regions' | 'chat' | 'marks'>('pdf');
+  const [splitRightTab, setSplitRightTab] = useState<'notes' | 'regions' | 'chat' | 'marks'>('notes');
   const [splitEnabled, setSplitEnabled] = useState<boolean>(true);
+  const [activeReaderPage, setActiveReaderPage] = useState<number>(1);
+  const [activeReaderQuote, setActiveReaderQuote] = useState<PaperChatQuote | null>(null);
+  const [pendingChatRequest, setPendingChatRequest] = useState<{
+    question: string;
+    quote?: PaperChatQuote;
+    nonce: string;
+  } | null>(null);
   const [jumpRequest, setJumpRequest] = useState<
     { page: number; highlightId?: string; regionId?: string; nonce: string } | undefined
   >();
@@ -402,6 +412,9 @@ export const App: React.FC = () => {
         } else if (cmd.tab === 'regions') {
           setNarrowTab('regions');
           setSplitRightTab('regions');
+        } else if (cmd.tab === 'chat') {
+          setNarrowTab('chat');
+          setSplitRightTab('chat');
         } else {
           setNarrowTab('pdf');
         }
@@ -468,10 +481,26 @@ export const App: React.FC = () => {
     let receivedToolResult = false;
     bridge.setHandlers({
       onToolResult: (res: ToolResultEnvelope) => {
-        const sc = res?.structuredContent as BootstrapPayload | undefined;
-        if (sc && sc.settings && Array.isArray(sc.papers)) {
+        const sc = res?.structuredContent as Partial<BootstrapPayload> | undefined;
+        if (!sc) return;
+        if (sc.settings && Array.isArray(sc.papers)) {
           receivedToolResult = true;
-          applyBootstrap(sc);
+          applyBootstrap(sc as BootstrapPayload);
+        } else if (sc.mode || sc.activeCommand) {
+          // Lean entrypoint directive (v1.17.0+): hydrate full Vault state via APP_ONLY tool
+          receivedToolResult = true;
+          bridge
+            .callTool<BootstrapPayload>('app_get_bootstrap', {})
+            .then((full) => {
+              applyBootstrap({
+                ...full,
+                mode: sc.mode || full.mode,
+                activeCommand: sc.activeCommand || full.activeCommand,
+              });
+            })
+            .catch(() => {
+              setBooting(false);
+            });
         }
       },
     });
@@ -607,6 +636,9 @@ export const App: React.FC = () => {
       setActivePaperId(paperId);
       setActiveNotePath(null);
       setActiveLinkedNotePath(null);
+      setActiveReaderPage(page || 1);
+      setActiveReaderQuote(null);
+      setPendingChatRequest(null);
       setShowReaderSkillsMenu(false);
       setShowTopbarMoreMenu(false);
       setView('paper');
@@ -757,6 +789,24 @@ export const App: React.FC = () => {
     []
   );
 
+  const handleAskPaperChat = useCallback(
+    (question: string, quote?: PaperChatQuote) => {
+      if (quote) setActiveReaderQuote(quote);
+      if (isWide) {
+        setSplitEnabled(true);
+        setSplitRightTab('chat');
+      } else {
+        setNarrowTab('chat');
+      }
+      setPendingChatRequest({
+        question,
+        quote,
+        nonce: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      });
+    },
+    [isWide]
+  );
+
   const handleAttachPapersContext = useCallback(
     async (selectedPapers: PaperRecord[]) => {
       if (selectedPapers.length === 0) return;
@@ -768,11 +818,10 @@ export const App: React.FC = () => {
             `[PaperRead Paper]`,
             `paper_id: ${p.paperId}`,
             `title: ${p.title}`,
-            p.titleZh ? `title_zh: ${p.titleZh}` : '',
-            p.authors.length ? `authors: ${p.authors.join(', ')}` : '',
+            p.titleZh && p.titleZh !== p.title ? `title_zh: ${p.titleZh}` : '',
             p.year ? `year: ${p.year}` : '',
             p.venue ? `venue: ${p.venue}` : '',
-            p.abstract ? `abstract: ${p.abstract.slice(0, 600)}` : '',
+            p.tags.length ? `tags: ${p.tags.slice(0, 5).join(', ')}` : '',
           ]
             .filter(Boolean)
             .join('\n'),
@@ -1133,6 +1182,12 @@ export const App: React.FC = () => {
                 : ''}
             </button>
             <button
+              className={narrowTab === 'chat' ? 'active' : ''}
+              onClick={() => setNarrowTab('chat')}
+            >
+              <MessageSquare size={12} /> AI 对话
+            </button>
+            <button
               className={narrowTab === 'marks' ? 'active' : ''}
               onClick={() => setNarrowTab('marks')}
             >
@@ -1270,6 +1325,7 @@ export const App: React.FC = () => {
                 );
               }}
               onPageChange={(page) => {
+                setActiveReaderPage(page);
                 bridge
                   .callTool('app_update_settings', {
                     lastOpenedPaperId: activePaper.paperId,
@@ -1288,12 +1344,15 @@ export const App: React.FC = () => {
               }}
               onStartParse={handleStartParse}
               onInsertToNotes={handleInsertToNotes}
+              onActiveQuoteChange={setActiveReaderQuote}
+              onAskPaperChat={handleAskPaperChat}
               onToast={showToast}
             />
 
             {(showSplit ||
               narrowTab === 'notes' ||
               narrowTab === 'regions' ||
+              narrowTab === 'chat' ||
               narrowTab === 'marks') && (
               <aside className={`side-pane ${showSplit ? '' : 'full-width'}`}>
                 {showSplit && (
@@ -1322,6 +1381,12 @@ export const App: React.FC = () => {
                       >
                         <Image size={12} /> 表图
                         {visualsCount > 0 ? ` (${visualsCount})` : ''}
+                      </button>
+                      <button
+                        className={splitRightTab === 'chat' ? 'active' : ''}
+                        onClick={() => setSplitRightTab('chat')}
+                      >
+                        <MessageSquare size={12} /> AI 对话
                       </button>
                       <button
                         className={splitRightTab === 'marks' ? 'active' : ''}
@@ -1385,6 +1450,35 @@ export const App: React.FC = () => {
                         });
                       }}
                       onInsertToNotes={handleInsertToNotes}
+                      onAskPaperChat={handleAskPaperChat}
+                      onToast={showToast}
+                    />
+                  ) : (showSplit ? splitRightTab : narrowTab) === 'chat' ? (
+                    <PaperChatPanel
+                      paper={activePaper}
+                      currentPage={activeReaderPage}
+                      activeQuote={activeReaderQuote}
+                      pendingRequest={pendingChatRequest}
+                      aiEngineSummary={aiEngineSummary}
+                      bridge={bridge}
+                      caps={caps}
+                      onClearActiveQuote={() => setActiveReaderQuote(null)}
+                      onJumpToPage={(page) => {
+                        if (!showSplit) setNarrowTab('pdf');
+                        setJumpRequest({
+                          page,
+                          nonce: `${Date.now()}-${Math.random()}`,
+                        });
+                      }}
+                      onInsertToNotes={handleInsertToNotes}
+                      onSavedQaNote={async (notePath) => {
+                        await refreshBootstrap(true);
+                        openGeneratedNote(activePaper.paperId, notePath);
+                      }}
+                      onOpenAiEngineSettings={() => {
+                        setSettingsTab('ai_engine');
+                        setShowSettings(true);
+                      }}
                       onToast={showToast}
                     />
                   ) : (
@@ -1406,6 +1500,7 @@ export const App: React.FC = () => {
                         refreshBootstrap(true);
                       }}
                       onInsertToNotes={handleInsertToNotes}
+                      onAskPaperChat={handleAskPaperChat}
                       onToast={showToast}
                     />
                   )}

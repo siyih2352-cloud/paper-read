@@ -59,6 +59,11 @@ import {
   getSkillProtocolTemplate,
   validateSkillMarkdown,
 } from '../server/skill-store.js';
+import {
+  PaperChatStore,
+  askPaperChat,
+  saveChatAsQaNote,
+} from '../server/paper-chat.js';
 
 function createSampleTwoPagePdf(
   page1Content: string,
@@ -1877,6 +1882,151 @@ Focus heavily on ablation tables and failure modes. Always cite pages as [Short,
     assert.equal(reset.action, 'reset');
     assert.equal(store.getSkill('paper-deep-read')?.source, 'builtin');
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v1.17.0: lean open_paper trajectory, read_paper_pages cap/dedup & persistent PaperChat', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  const serverEntry = path.resolve(process.cwd(), 'dist/server/index.js');
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverEntry, '--data-dir', dataDir, '--vault', vaultPath],
+    env: {
+      ...process.env,
+      PAPERREAD_VAULT: vaultPath,
+      PAPERREAD_DATA_DIR: dataDir,
+    },
+  });
+  const client = new Client({ name: 'v117-test', version: '1.0.0' });
+
+  try {
+    await client.connect(transport);
+
+    // 1. Upload a 2-page PDF with multi-line text (~950 chars per page)
+    const makeLines = (tag: string) =>
+      Array.from(
+        { length: 14 },
+        (_, i) =>
+          `BT /F1 11 Tf 40 ${740 - i * 20} Td (${tag} line ${i + 1}: experimental airway mucus proteomics quantification value ${i * 17}) Tj ET`
+      ).join('\n');
+    const pdfBuf = createSampleTwoPagePdf(
+      '',
+      `Page Two Results ${'quantification-metric-'.repeat(45)}`,
+      { customStream1: makeLines('PageOne') }
+    );
+    const upRes = await client.callTool({
+      name: 'app_upload_pdf',
+      arguments: {
+        filename: 'chat-test.pdf',
+        pdf_base64: pdfBuf.toString('base64'),
+        topic: 'ai-chat',
+      },
+    });
+    const paperId = (
+      upRes.structuredContent as { paper: { paperId: string } }
+    ).paper.paperId;
+
+    // 2. Verify open_paper_library & open_paper_reader return ultra-lean structuredContent (no full papers/skills dump)
+    const libRes = await client.callTool({
+      name: 'open_paper_library',
+      arguments: {},
+    });
+    const libSc = libRes.structuredContent as Record<string, unknown>;
+    assert.equal(libSc.mode, 'library');
+    assert.equal('papers' in libSc, false);
+    assert.equal('skills' in libSc, false);
+
+    const readerRes = await client.callTool({
+      name: 'open_paper_reader',
+      arguments: { paper_id: paperId, page: 2, tab: 'chat' },
+    });
+    const readerSc = readerRes.structuredContent as {
+      mode: string;
+      activeCommand?: { paperId?: string; page?: number; tab?: string };
+      papers?: unknown;
+    };
+    assert.equal(readerSc.mode, 'reader');
+    assert.equal(readerSc.papers, undefined);
+    assert.equal(readerSc.activeCommand?.tab, 'chat');
+
+    // 3. Verify read_paper_pages deduplicates structuredContent & enforces max_chars cap with continuation hint
+    const pagesRes = await client.callTool({
+      name: 'read_paper_pages',
+      arguments: { paper_id: paperId, pages: '1-2', max_chars: 1100 },
+    });
+    const pagesSc = pagesRes.structuredContent as {
+      returned_pages: number[];
+      truncated: boolean;
+      remaining_pages: number[];
+      pages?: unknown;
+    };
+    const pagesText = (pagesRes.content as Array<{ text: string }>)[0].text;
+    assert.equal(pagesSc.pages, undefined); // no duplicate full-text copy
+    assert.equal(pagesSc.truncated, true);
+    assert.deepEqual(pagesSc.returned_pages, [1]);
+    assert.deepEqual(pagesSc.remaining_pages, [2]);
+    assert.ok(pagesText.includes('pages="2"'));
+
+    // 4. Per-paper persistent PaperChatStore + askPaperChat (mock CLI) + saveChatAsQaNote
+    await client.close();
+    const engine = new VaultEngine(dataDir, vaultPath);
+    await engine.rescan();
+    const cfgStore = new ConfigStore(dataDir);
+    const mockCli = path.join(root, 'mock-chat-cli');
+    fs.writeFileSync(
+      mockCli,
+      [
+        '#!/usr/bin/env node',
+        'const fs = require("node:fs");',
+        'fs.readFileSync(0, "utf8");',
+        'process.stdout.write("核心结论见第 2 页实验数据 [p.2](paperread://jump?page=2)。");',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    cfgStore.update({
+      aiEngine: {
+        provider: 'agy',
+        cliPaths: { agy: mockCli },
+        useTranslationApiFallback: false,
+      },
+    });
+    const chatStore = new PaperChatStore(vaultPath);
+    const askRes = await askPaperChat({
+      vault: engine,
+      settings: cfgStore.get(),
+      chatStore,
+      paperId,
+      question: '这段实验结论是什么？',
+      currentPage: 2,
+      quote: { page: 2, text: 'Page Two Results beta' },
+    });
+    assert.equal(askRes.thread.messages.length, 2);
+    assert.ok(askRes.replyMessage.content.includes('[p.2](paperread://jump?page=2)'));
+    // Reload from disk verifies persistence
+    assert.equal(chatStore.getThread(paperId).messages.length, 2);
+
+    const qaNote = await saveChatAsQaNote({
+      vault: engine,
+      chatStore,
+      paperId,
+    });
+    assert.ok(qaNote.targetId.startsWith('notes/qa/'));
+    assert.ok(
+      qaNote.content.includes(
+        `paperread://jump?paper=${encodeURIComponent(paperId)}&page=2`
+      )
+    );
+
+    chatStore.clearThread(paperId);
+    assert.equal(chatStore.getThread(paperId).messages.length, 0);
+    engine.close();
+  } finally {
+    try {
+      await client.close();
+    } catch {
+      // already closed
+    }
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

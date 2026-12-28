@@ -276,7 +276,7 @@ export function buildSkillPrompt(params: {
 
   lines.push('### Mandatory Execution Protocol');
   lines.push(
-    '1. **Read first**: Inspect the selected paper(s) via PaperRead MCP tools (`get_paper`, `read_paper_pages`, `list_paper_regions`, `list_marks`, or `search_vault`) BEFORE asking questions so your questions are grounded in the actual paper(s).'
+    '1. **Read first (Text-First, Context-Lean)**: Inspect the selected paper(s) via PaperRead MCP text tools (`get_paper`, `read_paper_pages`, `list_paper_regions`, `list_marks`, or `search_vault`) BEFORE asking questions. Avoid bulk-loading Vault PDFs via host `read_file` in `page_image` mode (only inspect a single page image if an unparsed figure strictly requires visual reading).'
   );
   lines.push(
     '2. **Pre-generation `/grill-me` interview**: Before drafting or writing the note, walk through the skill\'s adaptive clarifying interview using `ask_question` one question at a time (each with a `(Recommended)` default and a shortcut to generate immediately with recommended defaults).'

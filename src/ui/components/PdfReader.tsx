@@ -14,11 +14,13 @@ import {
   ListTree,
   Loader2,
   Maximize2,
+  MessageSquarePlus,
   Paperclip,
   Plus,
   RotateCw,
   ScanText,
   Search,
+  Send,
   Sparkles,
   Undo2,
   Upload,
@@ -30,6 +32,7 @@ import type {
   BilibiliTranslateModel,
   HighlightColor,
   MarkRect,
+  PaperChatQuote,
   PaperLayout,
   PaperMark,
   PaperRecord,
@@ -182,6 +185,8 @@ interface PdfReaderProps {
   onStartParse: (force?: boolean) => void;
   onInsertToNotes: (markdownSnippet: string) => Promise<void>;
   onSelectMark?: (mark: PaperMark) => void;
+  onActiveQuoteChange?: (quote: PaperChatQuote | null) => void;
+  onAskPaperChat?: (question: string, quote?: PaperChatQuote) => void;
   onToast: (msg: string) => void;
 }
 
@@ -752,6 +757,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   onStartParse,
   onInsertToNotes,
   onSelectMark,
+  onActiveQuoteChange,
+  onAskPaperChat,
   onToast,
 }) => {
   const paneRef = useRef<HTMLDivElement>(null);
@@ -763,6 +770,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [readerWidth, setReaderWidth] = useState(640);
   const [showToc, setShowToc] = useState(false);
   const [tocItems, setTocItems] = useState<TocItem[]>([]);
+  const [autoSyncContext, setAutoSyncContext] = useState(true);
+  const [dockQuestion, setDockQuestion] = useState('');
   const [tocLoading, setTocLoading] = useState(false);
   const [activeTocId, setActiveTocId] = useState<string | null>(null);
 
@@ -1864,12 +1873,15 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     }
   };
 
-  const attachContext = async (target: {
-    page: number;
-    text: string;
-    region?: PaperRegion;
-    isSentence?: boolean;
-  }) => {
+  const attachContext = async (
+    target: {
+      page: number;
+      text: string;
+      region?: PaperRegion;
+      isSentence?: boolean;
+    },
+    silent = false
+  ) => {
     try {
       const shortTitle =
         paper.title.length > 24 ? `${paper.title.slice(0, 24)}…` : paper.title;
@@ -1877,38 +1889,84 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         !target.isSentence && target.region?.label
           ? ` · ${target.region.label}`
           : ` · p.${target.page}`;
+      const excerpt = target.text.replace(/\s+/g, ' ').trim().slice(0, 420);
       await bridge.attachContextPill({
         label: `${shortTitle}${suffix}`,
-        description: target.text.slice(0, 140),
-        text: `[PaperRead ${
-          target.isSentence
-            ? 'Sentence'
-            : target.region
-              ? `Region (${target.region.kind})`
-              : 'Excerpt'
-        }]\nPaper: ${paper.title}\nCite: ${paper.paperId}#p${target.page}${
-          target.region ? ` (region: ${target.region.id})` : ''
-        }\n\n"""\n${target.text}\n"""`,
+        description: excerpt.slice(0, 120),
+        text: `[PaperRead Focus]\npaper_id: ${paper.paperId}\ntitle: ${paper.title}\ncite: ${paper.paperId}#p${target.page}${
+          target.region ? ` (${target.region.label || target.region.kind}, region: ${target.region.id})` : ''
+        }\nexcerpt: "${excerpt}"`,
       });
-      onToast(`已挂载到下一条对话上下文（p.${target.page}）`);
+      if (!silent) {
+        onToast(`已挂载到下一条对话上下文（p.${target.page}）`);
+      }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err));
+      if (!silent) onToast(err instanceof Error ? err.message : String(err));
     }
   };
 
+  // Sync currently clicked quote to parent PaperChatPanel & optionally auto-sync lightweight pill to Antigravity
+  useEffect(() => {
+    if (!dockState) {
+      onActiveQuoteChange?.(null);
+      return;
+    }
+    const quote: PaperChatQuote = {
+      page: dockState.page,
+      text: dockState.text,
+      regionId: dockState.region?.id,
+      regionLabel: dockState.region?.label,
+      isWord: dockState.isWord,
+    };
+    onActiveQuoteChange?.(quote);
+    if (caps.canUpdateContext && autoSyncContext && dockState.text.trim()) {
+      void attachContext(dockState, true);
+    }
+  }, [
+    dockState?.page,
+    dockState?.text,
+    dockState?.region?.id,
+    dockState?.isWord,
+    caps.canUpdateContext,
+    autoSyncContext,
+  ]);
+
   const askAntigravity = async (
     target: { page: number; text: string; region?: PaperRegion; isSentence?: boolean },
-    promptPrefix = '请结合论文上下文，用中文清晰解释以下内容的核心含义、图表结论或公式逻辑：'
+    promptPrefix = '请结合论文上下文，用中文清晰解释以下内容的核心含义、图表结论或公式逻辑：',
+    targetMode: 'current' | 'new' = 'current'
   ) => {
     try {
       const tag =
         !target.isSentence && target.region?.label ? ` / ${target.region.label}` : '';
       const msg = `${promptPrefix}\n\n来源：《${paper.title}》（\`${paper.paperId}#p${target.page}\`${tag}）\n> ${target.text}`;
-      await bridge.sendMessageToChat(msg);
-      onToast('已发送到反重力对话');
+      await bridge.sendMessageToChat(msg, { target: targetMode });
+      onToast(targetMode === 'new' ? '已在新会话发给反重力' : '已发送到反重力对话');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleDockAskSubmit = async (
+    questionText: string,
+    route: 'auto' | 'current' | 'new' | 'local' = 'auto'
+  ) => {
+    if (!dockState) return;
+    const q = questionText.trim();
+    if (!q) return;
+    const quote: PaperChatQuote = {
+      page: dockState.page,
+      text: dockState.text,
+      regionId: dockState.region?.id,
+      regionLabel: dockState.region?.label,
+      isWord: dockState.isWord,
+    };
+    setDockQuestion('');
+    if (route === 'local' || (route === 'auto' && !caps.canSendMessage)) {
+      onAskPaperChat?.(q, quote);
+      return;
+    }
+    await askAntigravity(dockState, q, route === 'new' ? 'new' : 'current');
   };
 
   const insertToNotes = async (
@@ -2133,6 +2191,22 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   {layout ? '重解析' : '解析版面'}
                 </>
               )}
+            </button>
+          )}
+
+          {caps.canUpdateContext && (
+            <button
+              type="button"
+              className={`btn btn-sm ${autoSyncContext ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setAutoSyncContext((v) => !v)}
+              title={
+                autoSyncContext
+                  ? '已开启：点击任意句子/图表时自动同步轻量定位 Pill 到反重力输入框（直接打字就能问）'
+                  : '点击开启自动同步选中句/图到反重力上下文'
+              }
+            >
+              <Paperclip size={12} />
+              {autoSyncContext ? '同步中' : '同步上下文'}
             </button>
           )}
 
@@ -2735,18 +2809,34 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 </button>
               )}
               {caps.canSendMessage && (
-                <button
-                  className="btn btn-ghost btn-sm"
-                  onClick={() =>
-                    askAntigravity(
-                      dockState,
-                      '请结合论文上下文，深入解读这句话的科研含义、专业术语与隐含逻辑：'
-                    )
-                  }
-                  title="发给反重力深挖"
-                >
-                  <Sparkles size={12} /> 问反重力
-                </button>
+                <>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    onClick={() =>
+                      askAntigravity(
+                        dockState,
+                        '请结合论文上下文，深入解读这句话的科研含义、专业术语与隐含逻辑：',
+                        'current'
+                      )
+                    }
+                    title="发给当前反重力对话深挖"
+                  >
+                    <Sparkles size={12} /> 问反重力
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    onClick={() =>
+                      askAntigravity(
+                        dockState,
+                        '请结合论文上下文，深入解读这句话的科研含义、专业术语与隐含逻辑：',
+                        'new'
+                      )
+                    }
+                    title="在新会话中发给反重力（推荐：避免超长旧会话膨胀）"
+                  >
+                    <MessageSquarePlus size={12} /> 新会话
+                  </button>
+                </>
               )}
               <button
                 className="btn btn-ghost btn-icon btn-sm"
@@ -2793,6 +2883,82 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 {dockState.result?.translation}
               </div>
             )}
+          </div>
+
+          {/* Inline Quick-Ask Bar: Ask your own question right where you are reading */}
+          <div className="sentence-dock-askbar">
+            <div className="dock-quick-chips">
+              {(dockState.region &&
+              (dockState.region.kind === 'figure' || dockState.region.kind === 'table')
+                ? [
+                    ['解读数据', '解读这个图/表的关键数据变化与核心结论'],
+                    ['对比方法', '对比这里各组/基线方法的差异与优劣'],
+                    ['找局限', '指出这个图/表实验设计或证据上的潜在局限'],
+                  ]
+                : [
+                    ['解释逻辑', '结合上下文用直白中文解释这句话的因果逻辑与核心含义'],
+                    ['拆解术语', '解释这里的关键专业术语/公式符号在本研究中的具体含义'],
+                    ['原文依据', '核对这句话在论文中的实验或理论依据，附页码引用'],
+                  ]
+              ).map(([label, prompt]) => (
+                <button
+                  key={label}
+                  type="button"
+                  className="dock-quick-chip"
+                  onClick={() => void handleDockAskSubmit(prompt, 'auto')}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <form
+              className="dock-ask-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleDockAskSubmit(dockQuestion, 'auto');
+              }}
+            >
+              <input
+                className="input dock-ask-input"
+                value={dockQuestion}
+                onChange={(e) => setDockQuestion(e.target.value)}
+                placeholder={
+                  caps.canSendMessage
+                    ? '围绕此处输入你的问题…（Enter 发反重力）'
+                    : '围绕此处输入你的问题…（Enter 在右侧 AI 对话回答）'
+                }
+              />
+              {caps.canSendMessage ? (
+                <>
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={!dockQuestion.trim()}
+                    title="发送到当前反重力对话"
+                  >
+                    <Send size={12} /> 发送
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!dockQuestion.trim()}
+                    onClick={() => void handleDockAskSubmit(dockQuestion, 'new')}
+                    title="开启全新反重力会话提问（避免长会话膨胀）"
+                  >
+                    <MessageSquarePlus size={12} /> 新会话
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  disabled={!dockQuestion.trim()}
+                  title="在右侧 AI 对话栏中基于本文回答"
+                >
+                  <Sparkles size={12} /> 问 AI
+                </button>
+              )}
+            </form>
           </div>
         </div>
       )}

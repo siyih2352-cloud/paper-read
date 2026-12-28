@@ -3,12 +3,14 @@ import {
   FilePlus2,
   MapPin,
   MessageSquare,
+  MessageSquarePlus,
   Pencil,
+  Sparkles,
   Trash2,
   Check,
   X,
 } from 'lucide-react';
-import type { PaperMark, PaperRecord } from '../../shared/types';
+import type { PaperChatQuote, PaperMark, PaperRecord } from '../../shared/types';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
 
 interface MarksPanelProps {
@@ -19,6 +21,7 @@ interface MarksPanelProps {
   onJumpToMark: (page: number, markId: string) => void;
   onMarksChanged: () => void;
   onInsertToNotes: (markdownSnippet: string) => Promise<void>;
+  onAskPaperChat?: (question: string, quote?: PaperChatQuote) => void;
   onToast: (msg: string) => void;
 }
 
@@ -30,6 +33,7 @@ export const MarksPanel: React.FC<MarksPanelProps> = ({
   onJumpToMark,
   onMarksChanged,
   onInsertToNotes,
+  onAskPaperChat,
   onToast,
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -84,14 +88,25 @@ export const MarksPanel: React.FC<MarksPanelProps> = ({
     onToast(`已将 p.${mk.page} 批注插入 NOTES.md`);
   };
 
-  const askMark = async (mk: PaperMark) => {
+  const askMark = async (
+    mk: PaperMark,
+    mode: 'current' | 'new' | 'local' = 'current'
+  ) => {
+    const prompt = `请结合论文上下文，深入分析我标记的这段内容${
+      mk.note ? `（我的批注：${mk.note}）` : ''
+    }`;
+    if (mode === 'local' || !caps.canSendMessage) {
+      onAskPaperChat?.(prompt, { page: mk.page, text: mk.text });
+      return;
+    }
     try {
       await bridge.sendMessageToChat(
         `请结合论文《${paper.title}》（\`${paper.paperId}#p${mk.page}\`）的上下文，深入分析我标记的这段内容：\n> ${mk.text}${
           mk.note ? `\n\n我的批注：${mk.note}` : ''
-        }`
+        }`,
+        { target: mode }
       );
-      onToast('已发送到反重力对话');
+      onToast(mode === 'new' ? '已在新会话发给反重力' : '已发送到反重力对话');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err));
     }
@@ -143,14 +158,33 @@ export const MarksPanel: React.FC<MarksPanelProps> = ({
                   >
                     <FilePlus2 size={13} />
                   </button>
-                  {caps.canSendMessage && (
-                    <button
-                      className="btn btn-ghost btn-icon btn-sm"
-                      onClick={() => askMark(mk)}
-                      title="发给反重力对话讨论"
-                    >
-                      <MessageSquare size={13} />
-                    </button>
+                  {caps.canSendMessage ? (
+                    <>
+                      <button
+                        className="btn btn-ghost btn-icon btn-sm"
+                        onClick={() => askMark(mk, 'current')}
+                        title="发给当前反重力对话讨论"
+                      >
+                        <MessageSquare size={13} />
+                      </button>
+                      <button
+                        className="btn btn-ghost btn-icon btn-sm"
+                        onClick={() => askMark(mk, 'new')}
+                        title="在新会话发给反重力讨论"
+                      >
+                        <MessageSquarePlus size={13} />
+                      </button>
+                    </>
+                  ) : (
+                    onAskPaperChat && (
+                      <button
+                        className="btn btn-ghost btn-icon btn-sm"
+                        onClick={() => askMark(mk, 'local')}
+                        title="在 AI 随读问答中讨论这段标记"
+                      >
+                        <Sparkles size={13} />
+                      </button>
+                    )
                   )}
                   <button
                     className="btn btn-ghost btn-icon btn-sm"

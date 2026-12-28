@@ -307,11 +307,10 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
               `[PaperRead Paper]`,
               `paper_id: ${p.paperId}`,
               `title: ${p.title}`,
-              p.titleZh ? `title_zh: ${p.titleZh}` : '',
-              p.authors.length ? `authors: ${p.authors.join(', ')}` : '',
+              p.titleZh && p.titleZh !== p.title ? `title_zh: ${p.titleZh}` : '',
               p.year ? `year: ${p.year}` : '',
               p.venue ? `venue: ${p.venue}` : '',
-              p.abstract ? `abstract: ${p.abstract.slice(0, 600)}` : '',
+              p.tags.length ? `tags: ${p.tags.slice(0, 5).join(', ')}` : '',
             ]
               .filter(Boolean)
               .join('\n'),

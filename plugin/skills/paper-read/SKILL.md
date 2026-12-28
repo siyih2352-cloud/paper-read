@@ -15,9 +15,10 @@ Use the `paper-read` MCP tools whenever the user works with papers or notes in t
 
 ## Core Tool Workflow
 
-1. **Locate & verify evidence first**:
+1. **Locate & verify evidence first (Text-First, Context-Lean)**:
+   - **Never** bulk-load Vault PDFs via the host `read_file` tool in `page_image` mode when plain text suffices — multi-page PDF images rapidly bloat long sessions and trigger streaming timeouts. Always start with PaperRead's lightweight text tools below, and only inspect a single page image if a specific unparsed chart strictly requires visual inspection.
    - Call `search_vault` for ranked full-text hits across PDF pages, `PAPER.md`, notes, and highlights (`marks`).
-   - Call `read_paper_pages(paper_id, pages="...")` to verify exact wording and page numbers before quoting.
+   - Call `read_paper_pages(paper_id, pages="...")` to verify exact wording and page numbers in targeted 3–8 page chunks before quoting.
    - Call `list_paper_regions(paper_id, kind=...)` and `get_paper_region(paper_id, region_id)` to inspect parsed figures, tables, equations, and sections (or `parse_paper` if not parsed yet).
    - Call `list_marks(paper_id)` to incorporate the user's highlights, translations, and inline notes.
 2. **Drive the side pane**:

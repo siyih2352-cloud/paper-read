@@ -36,6 +36,11 @@ import {
   validateSkillMarkdown,
 } from './skill-store.js';
 import {
+  PaperChatStore,
+  askPaperChat,
+  saveChatAsQaNote,
+} from './paper-chat.js';
+import {
   buildAndSaveLayoutFromPaddleJsonl,
   downloadPaddleJsonl,
   pollPaddleOcrJob,
@@ -122,6 +127,7 @@ export function createPaperReadServer(options?: {
 
   const vault = new VaultEngine(dataDir, configStore.get().vaultPath);
   const skillStore = new SkillStore(configStore.get().vaultPath);
+  const paperChatStore = new PaperChatStore(configStore.get().vaultPath);
   const translationCache = new TranslationCache(dataDir);
   const easyScholar = new EasyScholarClient(dataDir);
   const updater = new PluginUpdater(configStore);
@@ -448,7 +454,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.16.0',
+    version: '1.17.0',
   });
 
   // ---- UI Resource ----
@@ -507,14 +513,18 @@ export function createPaperReadServer(options?: {
     },
     async (args) => {
       try {
-        const payload = await buildBootstrap(
-          'library',
-          args?.query
-            ? { query: args.query, tab: 'library', nonce: String(Date.now()) }
-            : undefined
-        );
-        const summary = `PaperRead Vault (${payload.settings.vaultPath}): ${payload.papers.length} papers, ${payload.notes.length} cross-paper notes, ${payload.duplicateGroupCount} duplicate groups, ${payload.trashCount} trashed items.`;
-        return okResult(summary, payload as unknown as Record<string, unknown>);
+        await ensureScanned();
+        const papersCount = vault.listPapers().length;
+        const notesCount = vault.listVaultNotes().length;
+        const activeCommand = args?.query
+          ? { query: args.query, tab: 'library' as const, nonce: String(Date.now()) }
+          : undefined;
+        const summary = `PaperRead Vault (${configStore.get().vaultPath}): ${papersCount} papers, ${notesCount} cross-paper notes.`;
+        // Keep trajectory CallToolResult ultra-lean (~200 B); UI hydrates full state via app_get_bootstrap.
+        return okResult(summary, {
+          mode: 'library',
+          ...(activeCommand ? { activeCommand } : {}),
+        });
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }
@@ -543,7 +553,7 @@ export function createPaperReadServer(options?: {
           .optional()
           .describe('Optional parsed layout region ID (e.g. "p3-fig-1") to focus'),
         tab: z
-          .enum(['pdf', 'notes', 'marks', 'regions', 'library'])
+          .enum(['pdf', 'notes', 'marks', 'regions', 'chat', 'library'])
           .optional()
           .describe('Optional panel tab to focus'),
       },
@@ -574,7 +584,7 @@ export function createPaperReadServer(options?: {
             lastOpenedPage: targetPage || 1,
           });
         }
-        const payload = await buildBootstrap('reader', {
+        const activeCommand = {
           paperId: args?.paper_id,
           notePath: args?.note_path,
           page: targetPage,
@@ -582,18 +592,22 @@ export function createPaperReadServer(options?: {
           regionId: args?.region_id,
           tab: args?.tab,
           nonce: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        });
+        };
 
-        let summary = `Opened PaperRead (${payload.papers.length} papers in vault).`;
+        let summary = `Opened PaperRead (${vault.listPapers().length} papers in vault).`;
         if (args?.paper_id) {
-          const p = payload.papers.find((x) => x.paperId === args.paper_id);
+          const p = vault.getPaper(args.paper_id);
           summary = p
             ? `Opened "${p.title}" (${p.paperId})${args.page ? ` at page ${args.page}` : ''}${args.note_path ? ` with linked note ${args.note_path}` : ''}.`
             : `Paper "${args.paper_id}" was not found in the vault.`;
         } else if (args?.note_path) {
           summary = `Opened vault note "${args.note_path}".`;
         }
-        return okResult(summary, payload as unknown as Record<string, unknown>);
+        // Keep trajectory CallToolResult ultra-lean; UI hydrates full state via APP_ONLY app_get_bootstrap.
+        return okResult(summary, {
+          mode: 'reader',
+          activeCommand,
+        });
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }
@@ -727,27 +741,72 @@ export function createPaperReadServer(options?: {
     {
       title: 'Read Paper Pages',
       description:
-        'Read exact extracted text of specific PDF pages (e.g. pages="1-3,8") for grounded citation verification.',
+        'Read exact extracted plain text of specific PDF pages (e.g. pages="1-3,8") for grounded citation verification. Always prefer this text-first tool over host read_file PDF page_image loads to avoid multimodal context bloat.',
       inputSchema: {
         paper_id: z.string().min(1).describe('Vault-relative paper_id'),
         pages: z
           .string()
           .optional()
           .describe('Page range expression like "1-3,8" (default: "1-3")'),
+        max_chars: z
+          .number()
+          .int()
+          .min(1000)
+          .max(200000)
+          .optional()
+          .describe(
+            'Safety cap on returned text characters (default: 28000, ~8-10 pages) to keep conversation context lean.'
+          ),
       },
     },
     async (args) => {
       try {
         await ensureScanned();
         const result = vault.readPaperPages(args.paper_id, args.pages);
-        const text = result.pages
-          .map((p) => `=== [${p.cite}] ===\n${p.text}`)
-          .join('\n\n');
+        const cap = args.max_chars ?? 28_000;
+        const includedBlocks: string[] = [];
+        const returnedPages: number[] = [];
+        const remainingPages: number[] = [];
+        let usedChars = 0;
+        let truncated = false;
+
+        for (const p of result.pages) {
+          const block = `=== [${p.cite}] ===\n${p.text}`;
+          if (includedBlocks.length > 0 && usedChars + block.length > cap) {
+            truncated = true;
+            remainingPages.push(p.pageNum);
+            continue;
+          }
+          if (includedBlocks.length === 0 && block.length > cap) {
+            includedBlocks.push(
+              `${block.slice(0, cap)}\n... [Page ${p.pageNum} truncated at ${cap} chars]`
+            );
+            returnedPages.push(p.pageNum);
+            usedChars = cap;
+            truncated = true;
+            continue;
+          }
+          includedBlocks.push(block);
+          returnedPages.push(p.pageNum);
+          usedChars += block.length + 2;
+        }
+
+        let text = includedBlocks.join('\n\n');
+        if (truncated && remainingPages.length > 0) {
+          const firstRem = remainingPages[0];
+          const lastRem = remainingPages[remainingPages.length - 1];
+          const rangeHint = firstRem === lastRem ? `${firstRem}` : `${firstRem}-${lastRem}`;
+          text += `\n\n[Context guard: output capped at ${cap} chars. Remaining requested pages: ${remainingPages.join(', ')}. Call read_paper_pages with pages="${rangeHint}" if needed.]`;
+        }
+
+        // Return lean metadata in structuredContent (avoid duplicating full page text twice in trajectory).
         return okResult(text || 'No extracted text on requested pages.', {
           paper_id: args.paper_id,
           title: result.paper.title,
           total_pages: result.paper.pageCount,
-          pages: result.pages,
+          returned_pages: returnedPages,
+          truncated,
+          remaining_pages: remainingPages,
         });
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
@@ -2139,6 +2198,7 @@ export function createPaperReadServer(options?: {
         if (next.vaultPath !== prevVault) {
           vault.switchVault(next.vaultPath);
           skillStore.switchVault(next.vaultPath);
+          paperChatStore.switchVault(next.vaultPath);
           initialScanPromise = vault.rescan().then(() => undefined);
           await initialScanPromise;
         }
@@ -2908,6 +2968,117 @@ export function createPaperReadServer(options?: {
           existingSkills: skillStore.listAllSkills(),
         });
         return okResult('ok', res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  // ---- Per-Paper Persistent Native AI Chat Tools ----
+  server.registerTool(
+    'app_get_paper_chat',
+    {
+      title: 'Get Paper Chat Thread',
+      description: 'Read persisted inline AI chat history for a paper.',
+      inputSchema: {
+        paper_id: z.string().min(1),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const thread = paperChatStore.getThread(args.paper_id);
+        return okResult('ok', { thread });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_ask_paper_chat',
+    {
+      title: 'Ask Inline AI Assistant About Paper',
+      description:
+        'Ask a contextual question grounded in the paper, current page, and optional selected quote/region using the built-in local AI engine.',
+      inputSchema: {
+        paper_id: z.string().min(1),
+        question: z.string().min(1),
+        current_page: z.number().int().min(1).optional(),
+        quote: z
+          .object({
+            page: z.number().int().min(1),
+            text: z.string(),
+            regionId: z.string().optional(),
+            regionLabel: z.string().optional(),
+            isWord: z.boolean().optional(),
+          })
+          .optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const res = await askPaperChat({
+          vault,
+          settings: configStore.get(),
+          chatStore: paperChatStore,
+          paperId: args.paper_id,
+          question: args.question,
+          currentPage: args.current_page,
+          quote: args.quote,
+        });
+        return okResult(res.replyMessage.content, res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_clear_paper_chat',
+    {
+      title: 'Clear Paper Chat History',
+      description: 'Start a fresh inline AI chat thread for a paper.',
+      inputSchema: {
+        paper_id: z.string().min(1),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const thread = paperChatStore.clearThread(args.paper_id);
+        return okResult('cleared', { thread });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_save_chat_as_note',
+    {
+      title: 'Save Paper Chat as Q&A Note',
+      description:
+        'Convert the paper inline AI chat thread into a structured Markdown note under notes/qa/.',
+      inputSchema: {
+        paper_id: z.string().min(1),
+        title: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const note = await saveChatAsQaNote({
+          vault,
+          chatStore: paperChatStore,
+          paperId: args.paper_id,
+          title: args.title,
+        });
+        return okResult(`Saved Q&A note ${note.targetId}`, { note });
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }

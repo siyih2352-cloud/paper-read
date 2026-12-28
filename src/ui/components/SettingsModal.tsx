@@ -651,7 +651,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="settings-card">
                   <div className="settings-card-head">
                     <span>自动更新</span>
-                    <span className="badge">v{updateStatus?.currentVersion || '1.16.0'}</span>
+                    <span className="badge">v{updateStatus?.currentVersion || '1.17.0'}</span>
                   </div>
 
                   <div className="settings-switch-row">

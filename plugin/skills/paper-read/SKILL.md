@@ -1,28 +1,40 @@
 ---
 name: paper-read
-description: Read, search, annotate, deduplicate, and organize academic papers and research notes in the user's local PaperRead Vault (Agentero-compatible) using PaperRead MCP tools and the side-pane PDF reader.
+description: Read, search, annotate, deduplicate, and organize academic papers and linked Markdown notes in the user's local PaperRead Vault (Agentero-compatible) using PaperRead MCP tools and the side-pane PDF reader.
 ---
 
-# PaperRead Research Workflow
+# PaperRead Research Workspace
 
-Use the `paper-read` MCP tools whenever the user asks about papers in their library, wants to read/search/compare papers, asks to import an arXiv/DOI/PDF paper, wants to clean up duplicate or unwanted entries, or asks to organize `NOTES.md` and cross-paper `notes/*.md`.
+Use the `paper-read` MCP tools whenever the user works with papers or notes in their library, imports arXiv/DOI/PDF papers, cleans up duplicates/trash, or launches any bundled PaperRead research skill.
 
-## Core Workflow
+## Vault Layout & Multi-Note Knowledge Model
 
-1. **Locate evidence first**: Call `search_vault` to search across PDF pages, `NOTES.md`, `PAPER.md`, highlights/translations (`marks`), and `notes/`. Every hit returns an exact citation (`<paper_id>#p<page>`).
-2. **Verify passages before quoting**: Call `read_paper_pages(paper_id, pages="...")` to read the exact page text so answers are grounded with accurate page numbers.
-3. **Drive the side pane**: When discussing a specific paper or citing a page/highlight/figure/table, call `open_paper_reader(paper_id, page, highlight_id, region_id)` so the user's side pane opens and jumps directly to the cited page or parsed figure/table region.
-4. **Structured layout & figure/table regions**:
-   - Call `list_paper_regions(paper_id, kind="figure"|"table"|"formula"|"heading")` to inspect parsed figures, tables, equations, and section structure from `{paper}/source/layout.json`.
-   - Call `get_paper_region(paper_id, region_id)` to read the exact Markdown/LaTeX/HTML table content and paired caption.
-   - If the paper has not been parsed yet and the user asks for layout/table/figure extraction, call `parse_paper(paper_id)`.
-5. **Collaborate safely on notes**:
-   - Call `read_note` first to inspect current `NOTES.md` (or `notes/<name>.md`) and obtain its `revision`.
-   - Prefer `update_note(..., mode="append")` when adding new reading notes or summaries.
-   - When using `mode="replace"`, always pass `expected_revision` from `read_note`.
-   - Use Obsidian/Agentero `[[wikilink]]` syntax for cross-paper links and `[p.N](paperread://jump?page=N)` for clickable PDF page citations.
+- `papers/<topic>/<paper-id>/`: PDF, legacy/primary `NOTES.md`, optional `PAPER.md`, `source/layout.json`, `marks/*.json`, `assets/regions/`.
+- `notes/<kind>/<slug>.md`: Categorized Markdown notes linked to one or more papers via YAML frontmatter (`title`, `kind`, `papers: [...]`, `tags`, `created`, `updated`) and body `[[wikilink]]`s. One paper can be linked to arbitrarily many notes (`deep-read`, `critique`, `compare`, `survey`, `idea`, `writing`, `qa`, `general`).
+- `.paperread/.trash/`: Reversible soft-delete storage.
+
+## Core Tool Workflow
+
+1. **Locate & verify evidence first**:
+   - Call `search_vault` for ranked full-text hits across PDF pages, `PAPER.md`, notes, and highlights (`marks`).
+   - Call `read_paper_pages(paper_id, pages="...")` to verify exact wording and page numbers before quoting.
+   - Call `list_paper_regions(paper_id, kind=...)` and `get_paper_region(paper_id, region_id)` to inspect parsed figures, tables, equations, and sections (or `parse_paper` if not parsed yet).
+   - Call `list_marks(paper_id)` to incorporate the user's highlights, translations, and inline notes.
+2. **Drive the side pane**:
+   - Call `open_paper_reader(paper_id, page, highlight_id, region_id, note_path, tab)` to open a paper at an exact page/region or show a newly created linked note in the right panel.
+3. **Create & link Markdown notes cleanly**:
+   - Call `create_note(title, kind, papers, tags, content)` to save new structured Markdown notes directly under `notes/<kind>/` with valid YAML frontmatter and bidirectional links.
+   - Call `list_notes(paper_id=..., kind=...)` to inspect existing notes linked to a paper or category.
+   - Call `link_note_papers(note_path, add_paper_ids=..., remove_paper_ids=...)` to link/unlink papers on any existing note.
+   - Call `read_note` before `update_note(..., mode="replace", expected_revision=...)` for safe optimistic concurrency; prefer `mode="append"` when adding sections to existing notes.
+   - Always use clickable citations: `[ShortName, p.N](paperread://jump?paper=<paper_id>&page=N)` (or `[p.N](paperread://jump?page=N)` inside single-paper `NOTES.md`) and `[[paper_id|ShortName]]` wikilinks.
+4. **Bundled Research Skills**:
+   - `paper-deep-read` — Lecture-style deep reading note (`notes/deep-read/`)
+   - `paper-critique` — Top-venue reviewer critique & reproducibility audit (`notes/critique/`)
+   - `paper-compare` — Multi-paper horizontal comparison matrix (`notes/compare/`)
+   - `literature-survey` — Survey-grade MECE literature synthesis (`notes/survey/`)
+   - `idea-evaluator` — Five-dimension research idea evaluation & fatal-flaws gate (`notes/idea/`)
+   - `academic-writing` — Related Work drafting, paragraph flow, and claim-evidence audit (`notes/writing/`)
+   - `paper-qa` — Grounded single/multi-paper Q&A distilled into a permanent note (`notes/qa/`)
 5. **Import, deduplicate & soft-delete**:
-   - Call `import_paper` with `arxiv_id`, `doi`, or `local_pdf_path` (plus optional `topic` and `tags`). Duplicate papers without a PDF will automatically have the new PDF attached instead of duplicating.
-   - Call `refresh_paper_metadata` or `update_paper_metadata` to fix or enrich title, authors, DOI, arXiv ID, reading state (`unread` / `reading` / `done`), tags, or topic folder.
-   - Call `find_duplicates` and `merge_papers(keep_paper_id, duplicate_paper_ids)` to merge duplicate entries while preserving PDFs, notes, marks, and tags.
-   - Call `trash_paper` / `trash_note` to safely soft-delete items into `.paperread/.trash/` (reversible via `list_trash` and `restore_trash_item`).
+   - Use `import_paper`, `refresh_paper_metadata`, `update_paper_metadata`, `find_duplicates`, `merge_papers`, `trash_paper`, `trash_note`, `list_trash`, and `restore_trash_item`.

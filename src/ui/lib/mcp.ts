@@ -126,14 +126,29 @@ export class PaperReadHostBridge {
     return {} as T;
   }
 
-  async sendMessageToChat(text: string): Promise<void> {
+  async sendMessageToChat(
+    text: string,
+    options?: { target?: 'current' | 'new' }
+  ): Promise<{ conversationId?: string }> {
     if (!this.caps.canSendMessage) {
       throw new Error('当前全屏视图没有绑定的对话窗口，请在对话旁侧边栏打开 PaperRead 后使用。');
     }
-    await this.app.sendMessage({
+    const payload: Record<string, unknown> = {
       role: 'user',
       content: [{ type: 'text', text }],
-    });
+    };
+    if (options?.target === 'new') {
+      payload._meta = {
+        'com.google.antigravity/message': { target: 'new' },
+      };
+    }
+    const res = (await this.app.sendMessage(
+      payload as unknown as Parameters<App['sendMessage']>[0]
+    )) as { _meta?: Record<string, Record<string, unknown>> } | undefined;
+    const convId = res?._meta?.['com.google.antigravity/message']?.conversationId;
+    return {
+      conversationId: typeof convId === 'string' ? convId : undefined,
+    };
   }
 
   async attachContextPill(params: {
@@ -141,22 +156,37 @@ export class PaperReadHostBridge {
     description: string;
     text: string;
   }): Promise<void> {
+    await this.attachContextPills([params]);
+  }
+
+  async attachContextPills(
+    items: Array<{
+      label: string;
+      description: string;
+      text: string;
+    }>,
+    groupLabel?: string
+  ): Promise<void> {
     if (!this.caps.canUpdateContext) {
       throw new Error('当前视图不支持挂载对话上下文，请在对话旁侧边栏使用。');
     }
     await this.app.updateModelContext({
-      content: [
-        {
-          type: 'text',
-          text: params.text,
-          _meta: {
-            'com.google.antigravity/ui': {
-              label: params.label,
-              description: params.description,
+      content: items.map(
+        (params) =>
+          ({
+            type: 'text',
+            text: params.text,
+            _meta: {
+              'com.google.antigravity/ui': {
+                label: params.label,
+                description: params.description,
+                ...(groupLabel && items.length >= 2
+                  ? { group: { label: groupLabel } }
+                  : {}),
+              },
             },
-          },
-        } as unknown as { type: 'text'; text: string },
-      ],
+          }) as unknown as { type: 'text'; text: string }
+      ),
     });
   }
 

@@ -5,6 +5,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  CheckSquare,
   Circle,
   Clock,
   CopyCheck,
@@ -15,23 +16,33 @@ import {
   Hash,
   Languages,
   Loader2,
+  Paperclip,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   Settings,
   Sparkles,
+  Square,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import type {
+  NoteKind,
   PaperRecord,
   ReadingState,
+  ResearchSkillId,
   SearchHit,
   TitleDisplayMode,
   VaultNoteSummary,
 } from '../../shared/types';
-import type { PaperReadHostBridge } from '../lib/mcp';
+import {
+  NOTE_KIND_META,
+  NOTE_KIND_ORDER,
+  RESEARCH_SKILLS,
+} from '../../shared/skills';
+import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
 
 interface LibraryViewProps {
   papers: PaperRecord[];
@@ -46,6 +57,7 @@ interface LibraryViewProps {
   titleDisplayMode: TitleDisplayMode;
   translatingTitleIds: Set<string>;
   bridge: PaperReadHostBridge;
+  caps: HostCapabilitiesSummary;
   onTitleDisplayModeChange: (mode: TitleDisplayMode) => void;
   onOpenPaper: (paperId: string, page?: number, markId?: string) => void;
   onOpenVaultNote: (notePath: string) => void;
@@ -57,7 +69,9 @@ interface LibraryViewProps {
   onTrashPaper: (paper: PaperRecord) => Promise<void>;
   onTrashNote: (note: VaultNoteSummary) => Promise<void>;
   onRescan: () => Promise<void>;
-  onCreateVaultNote: (title: string) => Promise<void>;
+  onCreateVaultNote: (title: string, kind?: NoteKind) => Promise<void>;
+  onLaunchSkill: (skillId: ResearchSkillId, papers: PaperRecord[]) => void;
+  onAttachPapersContext: (papers: PaperRecord[]) => Promise<void>;
   onFoldersChanged?: (message: string) => Promise<void>;
 }
 
@@ -82,6 +96,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   titleDisplayMode,
   translatingTitleIds,
   bridge,
+  caps,
   onTitleDisplayModeChange,
   onOpenPaper,
   onOpenVaultNote,
@@ -94,18 +109,23 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onTrashNote,
   onRescan,
   onCreateVaultNote,
+  onLaunchSkill,
+  onAttachPapersContext,
   onFoldersChanged,
 }) => {
   const [selectedTopic, setSelectedTopic] = useState<string>('');
   const [selectedState, setSelectedState] = useState<ReadingState | 'all'>('all');
   const [selectedTag, setSelectedTag] = useState<string>('');
   const [sortBy, setSortBy] = useState<SortKey>('updated');
-  const [section, setSection] = useState<'papers' | 'notes'>('papers');
+  const [section, setSection] = useState<'papers' | 'notes' | 'skills'>('papers');
+  const [selectedNoteKind, setSelectedNoteKind] = useState<NoteKind | 'all'>('all');
+  const [selectedPaperIds, setSelectedPaperIds] = useState<Set<string>>(() => new Set());
   const [searchText, setSearchText] = useState('');
   const [ftsHits, setFtsHits] = useState<SearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [newNoteTitle, setNewNoteTitle] = useState('');
+  const [newNoteKind, setNewNoteKind] = useState<NoteKind>('general');
   const [creatingNote, setCreatingNote] = useState(false);
 
   // Folder management state
@@ -306,10 +326,54 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const handleCreateNoteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newNoteTitle.trim()) return;
-    await onCreateVaultNote(newNoteTitle.trim());
+    await onCreateVaultNote(newNoteTitle.trim(), newNoteKind);
     setNewNoteTitle('');
+    setNewNoteKind('general');
     setCreatingNote(false);
   };
+
+  const paperById = useMemo(
+    () => new Map(papers.map((p) => [p.paperId, p])),
+    [papers]
+  );
+
+  const selectedPapers = useMemo(
+    () =>
+      Array.from(selectedPaperIds)
+        .map((id) => paperById.get(id))
+        .filter((p): p is PaperRecord => Boolean(p)),
+    [selectedPaperIds, paperById]
+  );
+
+  const togglePaperSelection = (paperId: string) => {
+    setSelectedPaperIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(paperId)) next.delete(paperId);
+      else next.add(paperId);
+      return next;
+    });
+  };
+
+  const allFilteredSelected =
+    filteredPapers.length > 0 &&
+    filteredPapers.every((p) => selectedPaperIds.has(p.paperId));
+
+  const toggleSelectAllFiltered = () => {
+    setSelectedPaperIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const p of filteredPapers) next.delete(p.paperId);
+      } else {
+        for (const p of filteredPapers) next.add(p.paperId);
+      }
+      return next;
+    });
+  };
+
+  const filteredNotes = useMemo(() => {
+    if (selectedNoteKind === 'all') return notes;
+    return notes.filter((n) => (n.kind || 'general') === selectedNoteKind);
+  }, [notes, selectedNoteKind]);
 
   return (
     <div className="library-layout view-enter">
@@ -556,7 +620,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
           <div>
             <div className="sidebar-section-title">
-              <span>跨论文笔记 (notes/)</span>
+              <span>知识库与 AI 技能</span>
               <button
                 className="btn btn-ghost btn-icon btn-sm"
                 style={{ width: 20, height: 20 }}
@@ -564,11 +628,23 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   setSection('notes');
                   setCreatingNote(true);
                 }}
-                title="新建跨论文笔记"
+                title="新建笔记"
               >
                 <Plus size={12} />
               </button>
             </div>
+            <button
+              className={`nav-item ${section === 'skills' ? 'active' : ''}`}
+              onClick={() => {
+                setSection('skills');
+                setFtsHits(null);
+              }}
+            >
+              <span className="nav-item-label">
+                <Wand2 size={13} /> AI 研究工作台
+              </span>
+              <span className="badge badge-reading">{RESEARCH_SKILLS.length}</span>
+            </button>
             <button
               className={`nav-item ${section === 'notes' ? 'active' : ''}`}
               onClick={() => {
@@ -577,7 +653,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               }}
             >
               <span className="nav-item-label">
-                <FileText size={13} /> 全部概念笔记
+                <FileText size={13} /> 全部知识笔记
               </span>
               <span className="badge">{notes.length}</span>
             </button>
@@ -660,11 +736,30 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               >
                 笔记 ({notes.length})
               </button>
+              <button
+                className={section === 'skills' ? 'active' : ''}
+                onClick={() => setSection('skills')}
+              >
+                <Wand2 size={11} /> AI技能
+              </button>
             </div>
           )}
 
           {section === 'papers' && ftsHits === null && (
             <>
+              {filteredPapers.length > 0 && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${selectedPapers.length > 0 ? 'btn-primary' : 'btn-ghost'}`}
+                  onClick={toggleSelectAllFiltered}
+                  title="全选或取消全选当前列表中的论文，用于多篇对比、综述或提问"
+                >
+                  {allFilteredSelected ? <CheckSquare size={13} /> : <Square size={13} />}
+                  {selectedPapers.length > 0
+                    ? `已选 ${selectedPapers.length}`
+                    : '多选'}
+                </button>
+              )}
               <div
                 className="segmented title-mode-switch"
                 title="切换论文标题显示语言（译文 / 双语会自动后台补齐缺失的中文标题）"
@@ -945,10 +1040,91 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 ))}
               </div>
             )
+          ) : section === 'skills' ? (
+            <div className="skills-workbench">
+              <div className="skills-workbench-header">
+                <div>
+                  <div className="skills-workbench-title">
+                    <Sparkles size={16} style={{ color: 'var(--accent)' }} />
+                    <span>AI 科研技能工作台</span>
+                  </div>
+                  <div className="skills-workbench-desc">
+                    内置 7 个适配 PaperRead MCP 工具的精选科研技能。所有技能均内置 <code>/grill-me</code> 先读后问对齐流程，追问确认后统一产出独立 Markdown 笔记存入 <code>notes/</code> 并自动双向关联论文。
+                  </div>
+                </div>
+                {selectedPapers.length > 0 && (
+                  <div className="skills-workbench-selected">
+                    <span>已带入 {selectedPapers.length} 篇已勾选论文</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setSelectedPaperIds(new Set())}
+                    >
+                      清空勾选
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="skills-grid">
+                {RESEARCH_SKILLS.map((skill) => {
+                  const kindMeta = NOTE_KIND_META[skill.noteKind];
+                  const scopeLabel =
+                    skill.scope === 'single'
+                      ? '单篇论文'
+                      : skill.scope === 'multi'
+                        ? '2+ 篇论文'
+                        : '单篇 / 多篇 / 主题';
+                  return (
+                    <div
+                      key={skill.id}
+                      className="skill-card"
+                      onClick={() =>
+                        onLaunchSkill(
+                          skill.id,
+                          skill.maxPapers === 1
+                            ? selectedPapers.slice(0, 1)
+                            : selectedPapers
+                        )
+                      }
+                    >
+                      <div className="skill-card-head">
+                        <span className="skill-card-title">{skill.titleZh}</span>
+                        <span className={`badge ${kindMeta.badgeClass}`}>
+                          {scopeLabel}
+                        </span>
+                      </div>
+                      <div className="skill-card-subtitle">{skill.subtitleZh}</div>
+                      <div className="skill-card-desc">{skill.descriptionZh}</div>
+                      <div className="skill-card-footer">
+                        <span className="badge">/grill-me · {skill.grillRoundsHintZh}</span>
+                        <span className="skill-card-dir">{skill.outputDir}/</span>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          style={{ marginLeft: 'auto' }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onLaunchSkill(
+                              skill.id,
+                              skill.maxPapers === 1
+                                ? selectedPapers.slice(0, 1)
+                                : selectedPapers
+                            );
+                          }}
+                        >
+                          <Sparkles size={11} /> 启动
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           ) : section === 'notes' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontWeight: 600 }}>跨论文概念笔记 (notes/)</span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <span style={{ fontWeight: 600 }}>知识库笔记 (notes/) · 共 {filteredNotes.length} 篇</span>
                 <button
                   className="btn btn-sm"
                   onClick={() => setCreatingNote((v) => !v)}
@@ -957,10 +1133,54 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </button>
               </div>
 
+              <div className="note-kind-filter-strip">
+                <button
+                  type="button"
+                  className={`badge ${selectedNoteKind === 'all' ? 'badge-reading' : ''}`}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setSelectedNoteKind('all')}
+                >
+                  全部 ({notes.length})
+                </button>
+                {NOTE_KIND_ORDER.map((kind) => {
+                  const count = notes.filter((n) => (n.kind || 'general') === kind).length;
+                  if (count === 0 && selectedNoteKind !== kind) return null;
+                  const meta = NOTE_KIND_META[kind];
+                  return (
+                    <button
+                      key={kind}
+                      type="button"
+                      className={`badge ${
+                        selectedNoteKind === kind ? 'badge-reading' : meta.badgeClass
+                      }`}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() =>
+                        setSelectedNoteKind(selectedNoteKind === kind ? 'all' : kind)
+                      }
+                    >
+                      {meta.labelZh} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+
               {creatingNote && (
-                <form onSubmit={handleCreateNoteSubmit} style={{ display: 'flex', gap: 6 }}>
+                <form onSubmit={handleCreateNoteSubmit} style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <select
+                    className="select"
+                    style={{ width: 'auto', height: 32, fontSize: 12 }}
+                    value={newNoteKind}
+                    onChange={(e) => setNewNoteKind(e.target.value as NoteKind)}
+                  >
+                    {NOTE_KIND_ORDER.map((k) => (
+                      <option key={k} value={k}>
+                        {NOTE_KIND_META[k].labelZh}
+                      </option>
+                    ))}
+                  </select>
                   <input
                     className="input"
+                    style={{ flex: 1, minWidth: 180 }}
                     placeholder="输入笔记标题，例如：KV-Cache 压缩方法对比"
                     value={newNoteTitle}
                     onChange={(e) => setNewNoteTitle(e.target.value)}
@@ -972,39 +1192,71 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </form>
               )}
 
-              {notes.length === 0 ? (
+              {filteredNotes.length === 0 ? (
                 <div className="empty-state">
-                  <div>还没有跨论文笔记</div>
+                  <div>{notes.length === 0 ? '还没有知识库笔记' : '当前分类下暂无笔记'}</div>
                   <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
-                    你可以新建主题综述笔记，用 [[paper-id]] 关联多篇论文
+                    你可以勾选论文运行「一键精读 / 横向对比 / 深度综述」自动生成，或手动新建关联笔记
                   </div>
                 </div>
               ) : (
-                notes.map((n) => (
-                  <div
-                    key={n.notePath}
-                    className="paper-card"
-                    onClick={() => onOpenVaultNote(n.notePath)}
-                  >
-                    <div className="paper-card-header">
-                      <div className="paper-card-title">{n.title}</div>
-                      <button
-                        className="btn btn-ghost btn-icon btn-sm"
-                        title="移入回收站"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onTrashNote(n);
-                        }}
-                      >
-                        <Trash2 size={13} />
-                      </button>
+                filteredNotes.map((n) => {
+                  const meta = NOTE_KIND_META[n.kind || 'general'];
+                  return (
+                    <div
+                      key={n.notePath}
+                      className="paper-card"
+                      onClick={() => onOpenVaultNote(n.notePath)}
+                    >
+                      <div className="paper-card-header">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flex: 1 }}>
+                          <span className={`badge ${meta.badgeClass}`} style={{ flexShrink: 0 }}>
+                            {meta.labelZh}
+                          </span>
+                          <div className="paper-card-title">{n.title}</div>
+                        </div>
+                        <button
+                          className="btn btn-ghost btn-icon btn-sm"
+                          title="移入回收站"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onTrashNote(n);
+                          }}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                      <div className="paper-card-meta">
+                        <span>{n.notePath}</span>
+                        <span>更新于 {new Date(n.updatedAt).toLocaleDateString()}</span>
+                      </div>
+                      {n.papers && n.papers.length > 0 && (
+                        <div className="tag-row">
+                          {n.papers.map((pid) => {
+                            const linked = paperById.get(pid);
+                            return (
+                              <button
+                                key={pid}
+                                type="button"
+                                className="badge note-linked-paper-badge"
+                                title={`点击打开关联论文：${linked?.title || pid}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenPaper(pid);
+                                }}
+                              >
+                                <BookOpen size={10} />
+                                <span>
+                                  {(linked?.titleZh || linked?.title || pid).slice(0, 34)}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                    <div className="paper-card-meta">
-                      <span>{n.notePath}</span>
-                      <span>更新于 {new Date(n.updatedAt).toLocaleDateString()}</span>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           ) : filteredPapers.length === 0 ? (
@@ -1043,13 +1295,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   hasZh &&
                   p.titleZh.trim() !== p.title.trim();
 
+                const isSelected = selectedPaperIds.has(p.paperId);
+
                 return (
                 <div
                   key={p.paperId}
-                  className="paper-card"
+                  className={`paper-card ${isSelected ? 'selected' : ''}`}
                   onClick={() => onOpenPaper(p.paperId)}
                 >
                   <div className="paper-card-header">
+                    <button
+                      type="button"
+                      className={`paper-select-box ${isSelected ? 'checked' : ''}`}
+                      title={isSelected ? '取消勾选' : '勾选此论文（用于精读、横向对比或提问）'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        togglePaperSelection(p.paperId);
+                      }}
+                    >
+                      {isSelected ? <Check size={11} /> : null}
+                    </button>
                     <div className="paper-card-title-wrap">
                       <div
                         className="paper-card-title"
@@ -1153,6 +1418,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     {p.doi && !p.arxivId && <span>DOI:{p.doi}</span>}
                     {p.hasPdf && p.pageCount > 0 && <span>{p.pageCount} 页</span>}
                     {p.marksCount > 0 && <span>{p.marksCount} 条批注</span>}
+                    {p.linkedNotesCount > 0 && (
+                      <span className="paper-notes-count-meta">
+                        <FileText size={10} /> {p.linkedNotesCount} 篇笔记
+                      </span>
+                    )}
                   </div>
 
                   {(p.topic ||
@@ -1214,6 +1484,106 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </div>
           )}
         </div>
+
+        {/* Context-Aware Floating Skill Action Bar */}
+        {section === 'papers' && selectedPapers.length > 0 && (
+          <div className="selection-action-bar">
+            <div className="selection-action-left">
+              <span className="selection-count-pill">
+                已选 {selectedPapers.length} 篇
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setSelectedPaperIds(new Set())}
+              >
+                清空
+              </button>
+            </div>
+            <div className="selection-action-buttons">
+              {selectedPapers.length === 1 ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => onLaunchSkill('paper-deep-read', selectedPapers)}
+                  >
+                    <Sparkles size={12} /> 一键精读
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onLaunchSkill('paper-critique', selectedPapers)}
+                  >
+                    审稿批判
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onLaunchSkill('paper-qa', selectedPapers)}
+                  >
+                    向本文提问
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => onLaunchSkill('idea-evaluator', selectedPapers)}
+                  >
+                    更多技能
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => onLaunchSkill('paper-compare', selectedPapers)}
+                  >
+                    <Sparkles size={12} /> 横向对比
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onLaunchSkill('literature-survey', selectedPapers)}
+                  >
+                    深度综述
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onLaunchSkill('academic-writing', selectedPapers)}
+                  >
+                    Related Work
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onLaunchSkill('paper-qa', selectedPapers)}
+                  >
+                    多篇提问
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => onLaunchSkill('idea-evaluator', selectedPapers)}
+                  >
+                    更多
+                  </button>
+                </>
+              )}
+              {caps.canUpdateContext && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => onAttachPapersContext(selectedPapers)}
+                  title="将选中的论文挂载为对话框上下文 Pill"
+                >
+                  <Paperclip size={12} /> 挂载上下文
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Move Paper to Folder Modal */}

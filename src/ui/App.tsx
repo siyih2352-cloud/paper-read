@@ -3,26 +3,31 @@ import type * as pdfjsLib from 'pdfjs-dist';
 import {
   ArrowLeft,
   BookOpen,
+  ChevronDown,
   Columns2,
   Download,
   ExternalLink,
   FileText,
   Highlighter,
   Image,
+  Paperclip,
   Pencil,
   Plus,
   Settings,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
   BootstrapPayload,
   NoteDocument,
+  NoteKind,
   PaperLayout,
   PaperMark,
   PaperRecord,
   ParseJobStatus,
   PublicPluginSettings,
+  ResearchSkillId,
   ThemePreset,
   TitleDisplayMode,
   UpdateStatus,
@@ -44,6 +49,7 @@ import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { TrashModal } from './components/TrashModal';
 import { DuplicatesModal } from './components/DuplicatesModal';
 import { MetadataModal } from './components/MetadataModal';
+import { SkillLauncherModal } from './components/SkillLauncherModal';
 
 export const App: React.FC = () => {
   const bridge = useMemo(() => new PaperReadHostBridge(), []);
@@ -77,6 +83,7 @@ export const App: React.FC = () => {
   const [view, setView] = useState<'library' | 'paper' | 'vault_note'>('library');
   const [activePaperId, setActivePaperId] = useState<string | null>(null);
   const [activeNotePath, setActiveNotePath] = useState<string | null>(null);
+  const [activeLinkedNotePath, setActiveLinkedNotePath] = useState<string | null>(null);
   const [narrowTab, setNarrowTab] = useState<'pdf' | 'notes' | 'regions' | 'marks'>('pdf');
   const [splitRightTab, setSplitRightTab] = useState<'notes' | 'regions' | 'marks'>('notes');
   const [splitEnabled, setSplitEnabled] = useState<boolean>(true);
@@ -91,13 +98,19 @@ export const App: React.FC = () => {
   const [parseJob, setParseJob] = useState<ParseJobStatus | null>(null);
   const [noteRefreshVersion, setNoteRefreshVersion] = useState(0);
 
-  // Modals & toast
+  // Modals, skill menu & toast
   const [showImport, setShowImport] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [showTrash, setShowTrash] = useState(false);
   const [showDuplicates, setShowDuplicates] = useState(false);
   const [editingMetaPaper, setEditingMetaPaper] = useState<PaperRecord | null>(null);
+  const [skillModal, setSkillModal] = useState<{
+    skillId: ResearchSkillId;
+    papers: PaperRecord[];
+  } | null>(null);
+  const [showReaderSkillsMenu, setShowReaderSkillsMenu] = useState(false);
+  const readerSkillsMenuRef = useRef<HTMLDivElement>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const [translatingTitleIds, setTranslatingTitleIds] = useState<Set<string>>(
@@ -308,8 +321,9 @@ export const App: React.FC = () => {
       if (cmd?.paperId) {
         setActivePaperId(cmd.paperId);
         setActiveNotePath(null);
+        setActiveLinkedNotePath(cmd.notePath || null);
         setView('paper');
-        if (cmd.tab === 'notes') {
+        if (cmd.tab === 'notes' || cmd.notePath) {
           setNarrowTab('notes');
           setSplitRightTab('notes');
         } else if (cmd.tab === 'marks') {
@@ -334,6 +348,7 @@ export const App: React.FC = () => {
 
       if (cmd?.notePath) {
         setActiveNotePath(cmd.notePath);
+        setActiveLinkedNotePath(null);
         setView('vault_note');
         return;
       }
@@ -480,10 +495,26 @@ export const App: React.FC = () => {
     [activePaperId, settings, bridge, showToast]
   );
 
+  useEffect(() => {
+    if (!showReaderSkillsMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        readerSkillsMenuRef.current &&
+        !readerSkillsMenuRef.current.contains(e.target as Node)
+      ) {
+        setShowReaderSkillsMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [showReaderSkillsMenu]);
+
   const openPaper = useCallback(
     (paperId: string, page?: number, markId?: string, regionId?: string) => {
       setActivePaperId(paperId);
       setActiveNotePath(null);
+      setActiveLinkedNotePath(null);
+      setShowReaderSkillsMenu(false);
       setView('paper');
       setNarrowTab('pdf');
       if (page || markId || regionId) {
@@ -506,8 +537,51 @@ export const App: React.FC = () => {
 
   const openVaultNote = useCallback((notePath: string) => {
     setActiveNotePath(notePath);
+    setActiveLinkedNotePath(null);
     setView('vault_note');
   }, []);
+
+  const handleLaunchSkill = useCallback(
+    (skillId: ResearchSkillId, selectedPapers: PaperRecord[]) => {
+      setShowReaderSkillsMenu(false);
+      setSkillModal({ skillId, papers: selectedPapers });
+    },
+    []
+  );
+
+  const handleAttachPapersContext = useCallback(
+    async (selectedPapers: PaperRecord[]) => {
+      if (selectedPapers.length === 0) return;
+      try {
+        const items = selectedPapers.map((p) => ({
+          label: (p.titleZh || p.title).slice(0, 28),
+          description: `${p.paperId}${p.year ? ` (${p.year})` : ''}`,
+          text: [
+            `[PaperRead Paper]`,
+            `paper_id: ${p.paperId}`,
+            `title: ${p.title}`,
+            p.titleZh ? `title_zh: ${p.titleZh}` : '',
+            p.authors.length ? `authors: ${p.authors.join(', ')}` : '',
+            p.year ? `year: ${p.year}` : '',
+            p.venue ? `venue: ${p.venue}` : '',
+            p.abstract ? `abstract: ${p.abstract.slice(0, 600)}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        }));
+        await bridge.attachContextPills(
+          items,
+          `PaperRead · ${selectedPapers.length} 篇论文`
+        );
+        showToast(
+          `已将 ${selectedPapers.length} 篇论文挂载到对话上下文，可直接向 AI 提问`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [bridge, showToast]
+  );
 
   const handleInsertToNotes = useCallback(
     async (markdownSnippet: string) => {
@@ -573,10 +647,11 @@ export const App: React.FC = () => {
   }, [bridge, refreshBootstrap, showToast]);
 
   const handleCreateVaultNote = useCallback(
-    async (title: string) => {
+    async (title: string, kind: NoteKind = 'general') => {
       try {
         const created = await bridge.callTool<NoteDocument>('app_create_note', {
           title,
+          kind,
         });
         await refreshBootstrap(true);
         openVaultNote(created.targetId);
@@ -590,6 +665,13 @@ export const App: React.FC = () => {
 
   const showSplit = isWide && splitEnabled;
   const visualsCount = layout ? layout.summary.figures + layout.summary.tables : 0;
+  const activePaperLinkedNotesCount = useMemo(
+    () =>
+      activePaper
+        ? notes.filter((n) => n.papers.includes(activePaper.paperId)).length
+        : 0,
+    [notes, activePaper]
+  );
 
   const activePaperCrumbTitle = useMemo(() => {
     if (!activePaper) return '';
@@ -645,6 +727,120 @@ export const App: React.FC = () => {
           <div className="topbar-right">
             {view === 'paper' && activePaper && (
               <>
+                <div ref={readerSkillsMenuRef} className="reader-skills-dropdown-wrap">
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => setShowReaderSkillsMenu((v) => !v)}
+                    title="对当前论文启动内置 AI 科研技能（内置 /grill-me 追问并生成 Markdown 笔记）"
+                  >
+                    <Sparkles size={12} />
+                    AI 技能
+                    <ChevronDown size={12} />
+                  </button>
+                  {showReaderSkillsMenu && (
+                    <div className="reader-skills-menu">
+                      <div className="reader-skills-menu-header">
+                        先读原文 + /grill-me 追问后生成 .md 笔记
+                      </div>
+                      <button
+                        type="button"
+                        className="reader-skills-menu-item"
+                        onClick={() =>
+                          handleLaunchSkill('paper-deep-read', [activePaper])
+                        }
+                      >
+                        <span className="reader-skills-menu-title">一键精读讲义</span>
+                        <span className="reader-skills-menu-sub">
+                          核心方法、主图公式与消融 → notes/deep-read/
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="reader-skills-menu-item"
+                        onClick={() =>
+                          handleLaunchSkill('paper-critique', [activePaper])
+                        }
+                      >
+                        <span className="reader-skills-menu-title">审稿人批判审查</span>
+                        <span className="reader-skills-menu-sub">
+                          假设漏洞、实验偏差与复现风险 → notes/critique/
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="reader-skills-menu-item"
+                        onClick={() => handleLaunchSkill('paper-qa', [activePaper])}
+                      >
+                        <span className="reader-skills-menu-title">向本文提问</span>
+                        <span className="reader-skills-menu-sub">
+                          附精确页码核验并沉淀问答笔记 → notes/qa/
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="reader-skills-menu-item"
+                        onClick={() =>
+                          handleLaunchSkill('paper-compare', [activePaper])
+                        }
+                      >
+                        <span className="reader-skills-menu-title">
+                          多篇横向对比（再选对比论文…）
+                        </span>
+                        <span className="reader-skills-menu-sub">
+                          生成结构化对比矩阵 → notes/compare/
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="reader-skills-menu-item"
+                        onClick={() =>
+                          handleLaunchSkill('idea-evaluator', [activePaper])
+                        }
+                      >
+                        <span className="reader-skills-menu-title">
+                          研究 Idea 评估（结合本文）
+                        </span>
+                        <span className="reader-skills-menu-sub">
+                          五维打分 + 致命缺陷早筛 → notes/idea/
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="reader-skills-menu-item"
+                        onClick={() =>
+                          handleLaunchSkill('academic-writing', [activePaper])
+                        }
+                      >
+                        <span className="reader-skills-menu-title">
+                          学术写作 / Related Work
+                        </span>
+                        <span className="reader-skills-menu-sub">
+                          起草段落 + Claim-Evidence 核查 → notes/writing/
+                        </span>
+                      </button>
+                      {caps.canUpdateContext && (
+                        <>
+                          <div className="reader-skills-menu-divider" />
+                          <button
+                            type="button"
+                            className="reader-skills-menu-item"
+                            onClick={() => {
+                              setShowReaderSkillsMenu(false);
+                              void handleAttachPapersContext([activePaper]);
+                            }}
+                          >
+                            <span
+                              className="reader-skills-menu-title"
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                            >
+                              <Paperclip size={11} /> 挂载本文到对话上下文
+                            </span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
                 <button
                   className="btn btn-ghost btn-icon btn-sm"
                   onClick={() => setEditingMetaPaper(activePaper)}
@@ -772,6 +968,9 @@ export const App: React.FC = () => {
               onClick={() => setNarrowTab('notes')}
             >
               <FileText size={12} /> 笔记
+              {activePaperLinkedNotesCount > 0
+                ? ` (${activePaperLinkedNotesCount + 1})`
+                : ''}
             </button>
             <button
               className={narrowTab === 'marks' ? 'active' : ''}
@@ -832,6 +1031,7 @@ export const App: React.FC = () => {
             titleDisplayMode={titleDisplayMode}
             translatingTitleIds={translatingTitleIds}
             bridge={bridge}
+            caps={caps}
             onTitleDisplayModeChange={handleTitleDisplayModeChange}
             onOpenPaper={openPaper}
             onOpenVaultNote={openVaultNote}
@@ -847,6 +1047,8 @@ export const App: React.FC = () => {
             onTrashNote={handleTrashNote}
             onRescan={handleRescan}
             onCreateVaultNote={handleCreateVaultNote}
+            onLaunchSkill={handleLaunchSkill}
+            onAttachPapersContext={handleAttachPapersContext}
             onFoldersChanged={async (msg) => {
               await refreshBootstrap(true);
               showToast(msg);
@@ -856,11 +1058,15 @@ export const App: React.FC = () => {
           <div key={activeNotePath} className="side-pane full-width view-enter">
             <NotesPanel
               notePath={activeNotePath}
+              allPapers={papers}
+              allNotes={notes}
               bridge={bridge}
               caps={caps}
               externalVersion={noteRefreshVersion}
-              onOpenPaper={(pid) => openPaper(pid)}
+              onOpenPaper={(pid, page, markId) => openPaper(pid, page, markId)}
               onOpenVaultNote={openVaultNote}
+              onNotesChanged={() => refreshBootstrap(true)}
+              onLaunchSkill={handleLaunchSkill}
               onToast={showToast}
             />
           </div>
@@ -938,7 +1144,10 @@ export const App: React.FC = () => {
                         className={splitRightTab === 'notes' ? 'active' : ''}
                         onClick={() => setSplitRightTab('notes')}
                       >
-                        <FileText size={12} /> NOTES.md
+                        <FileText size={12} /> 笔记
+                        {activePaperLinkedNotesCount > 0
+                          ? ` (${activePaperLinkedNotesCount + 1})`
+                          : ''}
                       </button>
                       <button
                         className={splitRightTab === 'regions' ? 'active' : ''}
@@ -964,6 +1173,9 @@ export const App: React.FC = () => {
                   {(showSplit ? splitRightTab : narrowTab) === 'notes' ? (
                     <NotesPanel
                       paper={activePaper}
+                      initialLinkedNotePath={activeLinkedNotePath}
+                      allPapers={papers}
+                      allNotes={notes}
                       bridge={bridge}
                       caps={caps}
                       externalVersion={noteRefreshVersion}
@@ -975,13 +1187,15 @@ export const App: React.FC = () => {
                           nonce: `${Date.now()}-${Math.random()}`,
                         });
                       }}
-                      onOpenPaper={(pid) => openPaper(pid)}
+                      onOpenPaper={(pid, page, markId) => openPaper(pid, page, markId)}
                       onOpenVaultNote={openVaultNote}
                       onPaperUpdated={(updated) => {
                         setPapers((prev) =>
                           prev.map((p) => (p.paperId === updated.paperId ? updated : p))
                         );
                       }}
+                      onNotesChanged={() => refreshBootstrap(true)}
+                      onLaunchSkill={handleLaunchSkill}
                       onToast={showToast}
                     />
                   ) : (showSplit ? splitRightTab : narrowTab) === 'regions' ? (
@@ -1115,6 +1329,18 @@ export const App: React.FC = () => {
             }
             showToast(msg);
           }}
+        />
+      )}
+
+      {skillModal && (
+        <SkillLauncherModal
+          initialSkillId={skillModal.skillId}
+          initialPapers={skillModal.papers}
+          allPapers={papers}
+          bridge={bridge}
+          caps={caps}
+          onClose={() => setSkillModal(null)}
+          onToast={showToast}
         />
       )}
 

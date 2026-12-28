@@ -29,6 +29,13 @@ import {
   normalizePaperLayout,
   parseCanonicalRefLabel,
 } from '../server/paddle-parser.js';
+import {
+  RESEARCH_SKILLS,
+  buildSkillPrompt,
+  inferNoteKindFromPath,
+  normalizeNoteKind,
+} from '../shared/skills.js';
+import { renderLatexToMathML } from '../shared/latex.js';
 
 function createSampleTwoPagePdf(
   page1Content: string,
@@ -1040,4 +1047,291 @@ test('PluginUpdater: semver, checksum verification, atomic tarball install, and 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Multi-note bidirectional VaultEngine: categorized notes, many-to-many links, move/merge rewrite & vault-root assets', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  try {
+    const engine = new VaultEngine(dataDir, vaultPath);
+    const pdfA = createSampleTwoPagePdf(
+      'Attention Is All You Need. Transformer architecture based solely on attention.',
+      'Scaled Dot-Product Attention details on page two.',
+      { padBytes: 18_000 }
+    );
+    const pdfB = createSampleTwoPagePdf(
+      'FlashAttention Fast and Memory-Efficient Exact Attention with IO-Awareness.',
+      'Tiling reduces HBM reads and writes on GPU SRAM.',
+      { padBytes: 18_000 }
+    );
+
+    const impA = await engine.importPaper({
+      uploadedPdfBuffer: pdfA,
+      uploadedFilename: 'attention-2017.pdf',
+      topic: 'llm',
+      tags: ['transformer'],
+    });
+    const impB = await engine.importPaper({
+      uploadedPdfBuffer: pdfB,
+      uploadedFilename: 'flash-attention.pdf',
+      topic: 'llm',
+      tags: ['efficiency'],
+    });
+    assert.ok(impA.paper && impB.paper);
+    const idA = impA.paper.paperId;
+    const idB = impB.paper.paperId;
+
+    // 1. Create categorized single-paper & multi-paper notes
+    const deepRead = await engine.createVaultNote({
+      title: 'Attention 精读讲义',
+      kind: 'deep-read',
+      papers: [idA],
+      tags: ['transformer', 'deep-read'],
+      content: `# Attention 精读讲义\n\n核心公式见 [Attention, p.2](paperread://jump?paper=${idA}&page=2)。\n`,
+    });
+    assert.ok(deepRead.targetId.startsWith('notes/deep-read/'));
+    assert.equal(deepRead.noteKind, 'deep-read');
+    assert.equal(deepRead.linkedPapers?.length, 1);
+    assert.equal(deepRead.linkedPapers?.[0].paperId, idA);
+
+    const critique = await engine.createVaultNote({
+      title: 'Attention 审稿批判',
+      kind: 'critique',
+      papers: [idA],
+      content: `# Attention 审稿批判\n\n二次复杂度瓶颈分析。\n`,
+    });
+    assert.ok(critique.targetId.startsWith('notes/critique/'));
+
+    const compare = await engine.createVaultNote({
+      title: 'Attention vs FlashAttention 横向对比',
+      kind: 'compare',
+      papers: [idA, idB],
+      content: [
+        '# Attention vs FlashAttention 横向对比',
+        '',
+        `- [[${idA}|Attention]]`,
+        `- [[${idB}|FlashAttention]]`,
+        '',
+        `细节见 [Attention, p.2](paperread://jump?paper=${idA}&page=2) 与 [Flash, p.2](paperread://jump?paper=${idB}&page=2)。`,
+      ].join('\n'),
+    });
+    assert.ok(compare.targetId.startsWith('notes/compare/'));
+    assert.equal(compare.linkedPapers?.length, 2);
+
+    // 2. Verify bidirectional counts & filtering
+    assert.equal(engine.getPaper(idA)?.linkedNotesCount, 3);
+    assert.equal(engine.getPaper(idB)?.linkedNotesCount, 1);
+    assert.equal(engine.listVaultNotes({ paperId: idA }).length, 3);
+    assert.equal(engine.listVaultNotes({ paperId: idB }).length, 1);
+    assert.equal(engine.listVaultNotes({ kind: 'compare' }).length, 1);
+    assert.equal(engine.listVaultNotes({ paperId: idA, kind: 'critique' }).length, 1);
+
+    // 3. Link & unlink existing note dynamically
+    const qaNote = await engine.createVaultNote({
+      title: 'SRAM Tiling 问答',
+      kind: 'qa',
+      papers: [idB],
+      content: '# SRAM Tiling 问答\n\n分析 IO 复杂度。\n',
+    });
+    assert.equal(engine.getPaper(idA)?.linkedNotesCount, 3);
+    const afterLink = await engine.linkNotePapers({
+      notePath: qaNote.targetId,
+      addPaperIds: [idA],
+    });
+    assert.equal(afterLink.linkedPapers?.length, 2);
+    assert.equal(engine.getPaper(idA)?.linkedNotesCount, 4);
+
+    const afterUnlink = await engine.linkNotePapers({
+      notePath: qaNote.targetId,
+      removePaperIds: [idA],
+    });
+    assert.equal(afterUnlink.linkedPapers?.length, 1);
+    assert.equal(engine.getPaper(idA)?.linkedNotesCount, 3);
+
+    // 4. Moving paper to another topic automatically rewrites frontmatter, wikilinks & jump links
+    const movedA = await engine.updatePaperMetadata({
+      paperId: idA,
+      topic: 'foundations',
+    });
+    assert.notEqual(movedA.paperId, idA);
+    assert.equal(movedA.linkedNotesCount, 3);
+    const compareAfterMove = engine.readNote({ notePath: compare.targetId });
+    assert.ok(compareAfterMove.content.includes(movedA.paperId));
+    assert.ok(!compareAfterMove.content.includes(idA));
+    assert.ok(
+      compareAfterMove.linkedPapers?.some((p) => p.paperId === movedA.paperId)
+    );
+
+    // 5. Vault-root asset resolution from notes/deep-read/ to papers/.../assets/regions/
+    const figDir = path.join(engine.getPaperAbsDir(movedA.paperId), 'assets', 'regions');
+    fs.mkdirSync(figDir, { recursive: true });
+    fs.writeFileSync(path.join(figDir, 'p1-fig-1.png'), Buffer.from([137, 80, 78, 71]));
+    const asset = engine.readAssetDataUri(
+      'notes/deep-read',
+      `${movedA.paperId}/assets/regions/p1-fig-1.png`
+    );
+    assert.equal(asset.mimeType, 'image/png');
+    assert.ok(asset.dataUri.startsWith('data:image/png;base64,'));
+
+    engine.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Live MCP Server: create_note, link_note_papers, filtered list_notes, open_paper_reader note_path & UI CSP', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  const serverEntry = path.resolve(process.cwd(), 'dist', 'server', 'index.js');
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverEntry, `--data-dir=${dataDir}`, `--vault=${vaultPath}`],
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'paper-read-multinote-test', version: '1.0.0' });
+
+  try {
+    await client.connect(transport);
+
+    const tools = await client.listTools();
+    const names = new Set(tools.tools.map((t) => t.name));
+    assert.ok(names.has('create_note'));
+    assert.ok(names.has('link_note_papers'));
+    assert.ok(names.has('list_notes'));
+
+    // Import a PDF via local_pdf_path
+    const localPdf = path.join(root, 'sample-rag.pdf');
+    fs.writeFileSync(
+      localPdf,
+      createSampleTwoPagePdf(
+        'Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks',
+        'Dense passage retrieval combined with sequence-to-sequence generation.',
+        { padBytes: 18_000 }
+      )
+    );
+    const imp = await client.callTool({
+      name: 'import_paper',
+      arguments: { local_pdf_path: localPdf, topic: 'rag' },
+    });
+    const paperId = (imp.structuredContent as { paper: { paperId: string } }).paper.paperId;
+
+    // Create categorized note via MCP create_note
+    const created = await client.callTool({
+      name: 'create_note',
+      arguments: {
+        title: 'RAG 精读讲义',
+        kind: 'deep-read',
+        papers: [paperId],
+        tags: ['rag'],
+        content: `# RAG 精读讲义\n\n核心检索机制见 [RAG, p.2](paperread://jump?paper=${paperId}&page=2)。`,
+      },
+    });
+    const createdDoc = created.structuredContent as { targetId: string; noteKind: string };
+    assert.ok(createdDoc.targetId.startsWith('notes/deep-read/'));
+    assert.equal(createdDoc.noteKind, 'deep-read');
+
+    // list_notes with paper_id & kind filter
+    const listed = await client.callTool({
+      name: 'list_notes',
+      arguments: { paper_id: paperId, kind: 'deep-read' },
+    });
+    const listedData = listed.structuredContent as { count: number; notes: Array<{ notePath: string }> };
+    assert.equal(listedData.count, 1);
+    assert.equal(listedData.notes[0].notePath, createdDoc.targetId);
+
+    // get_paper includes linkedNotes
+    const got = await client.callTool({
+      name: 'get_paper',
+      arguments: { paper_id: paperId },
+    });
+    const gotData = got.structuredContent as { linkedNotes: Array<{ notePath: string }> };
+    assert.equal(gotData.linkedNotes.length, 1);
+
+    // open_paper_reader carries both paperId & notePath
+    const opened = await client.callTool({
+      name: 'open_paper_reader',
+      arguments: { paper_id: paperId, note_path: createdDoc.targetId, tab: 'notes' },
+    });
+    const openPayload = opened.structuredContent as {
+      activeCommand?: { paperId?: string; notePath?: string; tab?: string };
+    };
+    assert.equal(openPayload.activeCommand?.paperId, paperId);
+    assert.equal(openPayload.activeCommand?.notePath, createdDoc.targetId);
+    assert.equal(openPayload.activeCommand?.tab, 'notes');
+
+    // Verify UI single-file CSP compliance (zero external script src or stylesheet link href)
+    const uiRes = await client.readResource({ uri: APP_URI });
+    const uiHtml =
+      'text' in uiRes.contents[0] ? (uiRes.contents[0].text as string) : '';
+    assert.ok(uiHtml.length > 50_000 && uiHtml.length < 10 * 1024 * 1024);
+    assert.equal(/<script[^>]+src=/i.test(uiHtml), false);
+    assert.equal(/<link[^>]+href=/i.test(uiHtml), false);
+  } finally {
+    await client.close().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Built-in 7 Research Skills & CSP-safe LaTeX-to-MathML renderer', () => {
+  // 1. Verify all 7 bundled skills exist on disk with valid English instructions & grill-me protocol
+  assert.equal(RESEARCH_SKILLS.length, 7);
+  for (const spec of RESEARCH_SKILLS) {
+    const skillPath = path.resolve(
+      process.cwd(),
+      'plugin',
+      'skills',
+      spec.skillName,
+      'SKILL.md'
+    );
+    assert.ok(fs.existsSync(skillPath), `Missing bundled skill file: ${skillPath}`);
+    const content = fs.readFileSync(skillPath, 'utf8');
+    assert.ok(content.includes(`name: ${spec.skillName}`));
+    assert.ok(content.includes('ask_question'));
+    assert.ok(content.includes('create_note'));
+    assert.ok(content.includes(`"${spec.noteKind}"`));
+    assert.ok(spec.titleZh.length > 0 && spec.descriptionZh.length > 0);
+  }
+
+  assert.equal(normalizeNoteKind('deep_read'), 'deep-read');
+  assert.equal(inferNoteKindFromPath('notes/compare/transformer-vs-mamba.md'), 'compare');
+
+  // Verify buildSkillPrompt output
+  const prompt = buildSkillPrompt({
+    skill: RESEARCH_SKILLS[0],
+    papers: [],
+    userInput: 'Focus on ablation study',
+  });
+  assert.ok(prompt.includes('paper-deep-read'));
+  assert.ok(prompt.includes('/grill-me'));
+  assert.ok(prompt.includes('notes/deep-read'));
+  assert.ok(prompt.includes('Focus on ablation study'));
+
+  // 2. Verify LaTeX-to-MathML rendering for real academic equations
+  const attnHtml = renderLatexToMathML(
+    '\\text{Attention}(Q, K, V) = \\text{softmax}\\left(\\frac{QK^\\top}{\\sqrt{d_k}}\\right)V',
+    true
+  );
+  assert.ok(attnHtml.includes('<math xmlns="http://www.w3.org/1998/Math/MathML" display="block">'));
+  assert.ok(attnHtml.includes('<mfrac>'));
+  assert.ok(attnHtml.includes('<msqrt>'));
+  assert.ok(attnHtml.includes('⊤'));
+
+  const lossHtml = renderLatexToMathML(
+    '\\mathcal{L}(\\theta) = -\\frac{1}{N}\\sum_{i=1}^{N} y_i \\log \\hat{y}_i + \\lambda \\|\\theta\\|_2^2',
+    true
+  );
+  assert.ok(lossHtml.includes('ℒ'));
+  assert.ok(lossHtml.includes('<munderover>'));
+  assert.ok(lossHtml.includes('∑'));
+  assert.ok(lossHtml.includes('<mover accent="true">'));
+
+  const casesHtml = renderLatexToMathML(
+    '\\text{ReLU}(x) = \\begin{cases} x & x > 0 \\\\ 0 & x \\le 0 \\end{cases}',
+    true
+  );
+  assert.ok(casesHtml.includes('<mtable>'));
+  assert.ok(casesHtml.includes('≤'));
+
+  const inlineHtml = renderLatexToMathML('x_{i,j}^{(t)} \\in \\mathbb{R}^d', false);
+  assert.ok(inlineHtml.includes('display="inline"'));
+  assert.ok(inlineHtml.includes('<msubsup>'));
+  assert.ok(inlineHtml.includes('ℝ'));
 });

@@ -8,9 +8,11 @@ import type {
   HighlightColor,
   ImportResult,
   JournalMetrics,
+  LinkedPaperBrief,
   MarkKind,
   MarkRect,
   NoteDocument,
+  NoteKind,
   PaperLayout,
   PaperMark,
   PaperRecord,
@@ -22,6 +24,11 @@ import type {
   VaultNoteSummary,
   WikilinkTarget,
 } from '../shared/types.js';
+import {
+  NOTE_KIND_META,
+  inferNoteKindFromPath,
+  normalizeNoteKind,
+} from '../shared/skills.js';
 import {
   buildNotesTemplate,
   downloadPdfToFile,
@@ -36,6 +43,7 @@ import {
   slugifyPaperId,
   titleSimilarity,
   upsertNotesFrontmatter,
+  upsertVaultNoteFrontmatter,
 } from './importer.js';
 import { extractPdfFromPath } from './pdf-extract.js';
 import { normalizePaperLayout } from './paddle-parser.js';
@@ -305,10 +313,23 @@ export class VaultEngine {
       CREATE TABLE IF NOT EXISTS vault_notes (
         note_path TEXT PRIMARY KEY,
         title TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'general',
+        papers_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL DEFAULT '',
         mtime_ms REAL NOT NULL DEFAULT 0,
         size_bytes INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS note_paper_links (
+        note_path TEXT NOT NULL,
+        paper_id TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'frontmatter',
+        PRIMARY KEY (note_path, paper_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_npl_paper ON note_paper_links(paper_id);
+      CREATE INDEX IF NOT EXISTS idx_npl_note ON note_paper_links(note_path);
     `);
 
     try {
@@ -360,6 +381,33 @@ export class VaultEngine {
     }
     if (!cols.has('title_zh')) {
       this.db.exec("ALTER TABLE papers ADD COLUMN title_zh TEXT NOT NULL DEFAULT '';");
+    }
+
+    const noteCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(vault_notes)').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+    );
+    let noteSchemaMigrated = false;
+    if (!noteCols.has('kind')) {
+      this.db.exec("ALTER TABLE vault_notes ADD COLUMN kind TEXT NOT NULL DEFAULT 'general';");
+      noteSchemaMigrated = true;
+    }
+    if (!noteCols.has('papers_json')) {
+      this.db.exec("ALTER TABLE vault_notes ADD COLUMN papers_json TEXT NOT NULL DEFAULT '[]';");
+      noteSchemaMigrated = true;
+    }
+    if (!noteCols.has('tags_json')) {
+      this.db.exec("ALTER TABLE vault_notes ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';");
+      noteSchemaMigrated = true;
+    }
+    if (!noteCols.has('created_at')) {
+      this.db.exec("ALTER TABLE vault_notes ADD COLUMN created_at TEXT NOT NULL DEFAULT '';");
+      noteSchemaMigrated = true;
+    }
+    if (noteSchemaMigrated) {
+      // Force re-indexing existing vault notes so kind, tags, and note_paper_links are populated
+      this.db.exec('UPDATE vault_notes SET mtime_ms = 0;');
     }
   }
 
@@ -621,7 +669,7 @@ export class VaultEngine {
     }
 
     for (const notePath of discoveredNotes) {
-      this.indexSingleVaultNote(notePath);
+      this.indexSingleVaultNote(notePath, papersIndexed > 0);
     }
 
     return {
@@ -636,10 +684,12 @@ export class VaultEngine {
     this.db.prepare('DELETE FROM papers WHERE paper_id = ?').run(paperId);
     this.db.prepare('DELETE FROM paper_pages WHERE paper_id = ?').run(paperId);
     this.db.prepare('DELETE FROM fts_chunks WHERE source_id = ?').run(paperId);
+    this.db.prepare('DELETE FROM note_paper_links WHERE paper_id = ?').run(paperId);
   }
 
   private removeNoteFromIndex(notePath: string): void {
     this.db.prepare('DELETE FROM vault_notes WHERE note_path = ?').run(notePath);
+    this.db.prepare('DELETE FROM note_paper_links WHERE note_path = ?').run(notePath);
     this.db
       .prepare("DELETE FROM fts_chunks WHERE source_type = 'note' AND source_id = ?")
       .run(notePath);
@@ -937,14 +987,42 @@ export class VaultEngine {
     return true;
   }
 
-  private indexSingleVaultNote(notePath: string): void {
+  private resolvePaperRefToId(rawRef: string): string | null {
+    const cleaned = rawRef.trim().replace(/^\/+|\/+$/g, '').replace(/\/NOTES\.md$/i, '');
+    if (!cleaned) return null;
+
+    const exact = this.db
+      .prepare('SELECT paper_id FROM papers WHERE paper_id = ?')
+      .get(cleaned) as { paper_id: string } | undefined;
+    if (exact) return exact.paper_id;
+
+    const lower = cleaned.toLowerCase();
+    const rows = this.db
+      .prepare('SELECT paper_id, arxiv_id, title FROM papers')
+      .all() as Array<{ paper_id: string; arxiv_id: string; title: string }>;
+
+    for (const r of rows) {
+      const leaf = path.posix.basename(r.paper_id).toLowerCase();
+      if (
+        r.paper_id.toLowerCase() === lower ||
+        leaf === lower ||
+        (r.arxiv_id && r.arxiv_id.toLowerCase() === lower) ||
+        r.title.toLowerCase() === lower
+      ) {
+        return r.paper_id;
+      }
+    }
+    return null;
+  }
+
+  private indexSingleVaultNote(notePath: string, force = false): void {
     const abs = this.safeResolve(notePath);
     if (!fs.existsSync(abs)) return;
     const st = fs.statSync(abs);
     const existing = this.db
       .prepare('SELECT mtime_ms FROM vault_notes WHERE note_path = ?')
       .get(notePath) as { mtime_ms: number } | undefined;
-    if (existing && existing.mtime_ms === st.mtimeMs) return;
+    if (!force && existing && existing.mtime_ms === st.mtimeMs) return;
 
     const content = fs.readFileSync(abs, 'utf8');
     const headingMatch = content.match(/^#\s+(.+)$/m);
@@ -953,18 +1031,84 @@ export class VaultEngine {
       fm.title ||
       headingMatch?.[1]?.trim() ||
       path.basename(notePath, path.extname(notePath));
+    const kind: NoteKind = fm.kind || inferNoteKindFromPath(notePath);
+    const tags = Array.from(new Set((fm.tags || []).map((t) => t.trim()).filter(Boolean)));
+    const createdAt = fm.created || new Date(st.birthtimeMs || st.mtimeMs).toISOString().slice(0, 10);
+
+    // Collect explicit frontmatter paper links + body [[wikilink]] paper links + paperread://jump?paper= links
+    const linkSources = new Map<string, 'frontmatter' | 'wikilink'>();
+    const explicitPaperIds: string[] = [];
+
+    for (const rawPaperRef of fm.papers || []) {
+      const resolved = this.resolvePaperRefToId(rawPaperRef);
+      const canonical = resolved || rawPaperRef.trim();
+      if (canonical) {
+        explicitPaperIds.push(canonical);
+        linkSources.set(canonical, 'frontmatter');
+      }
+    }
+
+    const wikiRegex = /\[\[([^\[\]\n]+)\]\]/g;
+    let wm: RegExpExecArray | null;
+    while ((wm = wikiRegex.exec(content)) !== null) {
+      const rawTarget = wm[1].split('|')[0].split('#')[0].trim();
+      if (!rawTarget) continue;
+      const resolved = this.resolvePaperRefToId(rawTarget);
+      if (resolved && !linkSources.has(resolved)) {
+        linkSources.set(resolved, 'wikilink');
+      }
+    }
+
+    const jumpPaperRegex = /paperread:\/\/jump\?[^)\s]*?\bpaper=([^&#)\s]+)/gi;
+    let jm: RegExpExecArray | null;
+    while ((jm = jumpPaperRegex.exec(content)) !== null) {
+      let decoded = jm[1];
+      try {
+        decoded = decodeURIComponent(jm[1]);
+      } catch {
+        // keep raw
+      }
+      const resolved = this.resolvePaperRefToId(decoded);
+      if (resolved && !linkSources.has(resolved)) {
+        linkSources.set(resolved, 'wikilink');
+      }
+    }
+
+    const dedupExplicit = Array.from(new Set(explicitPaperIds));
 
     this.db
       .prepare(
-        `INSERT INTO vault_notes (note_path, title, mtime_ms, size_bytes, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO vault_notes (note_path, title, kind, papers_json, tags_json, created_at, mtime_ms, size_bytes, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(note_path) DO UPDATE SET
            title = excluded.title,
+           kind = excluded.kind,
+           papers_json = excluded.papers_json,
+           tags_json = excluded.tags_json,
+           created_at = excluded.created_at,
            mtime_ms = excluded.mtime_ms,
            size_bytes = excluded.size_bytes,
            updated_at = excluded.updated_at`
       )
-      .run(notePath, title, st.mtimeMs, st.size, new Date(st.mtimeMs).toISOString());
+      .run(
+        notePath,
+        title,
+        kind,
+        JSON.stringify(dedupExplicit),
+        JSON.stringify(tags),
+        createdAt,
+        st.mtimeMs,
+        st.size,
+        new Date(st.mtimeMs).toISOString()
+      );
+
+    this.db.prepare('DELETE FROM note_paper_links WHERE note_path = ?').run(notePath);
+    const insertLink = this.db.prepare(
+      'INSERT OR REPLACE INTO note_paper_links (note_path, paper_id, source) VALUES (?, ?, ?)'
+    );
+    for (const [paperId, source] of linkSources.entries()) {
+      insertLink.run(notePath, paperId, source);
+    }
 
     this.db
       .prepare("DELETE FROM fts_chunks WHERE source_type = 'note' AND source_id = ?")
@@ -978,8 +1122,27 @@ export class VaultEngine {
     }
   }
 
-  private rowToPaperRecord(row: PaperRow): PaperRecord {
+  private getLinkedNoteCountsMap(): Map<string, number> {
+    const map = new Map<string, number>();
+    const rows = this.db
+      .prepare('SELECT paper_id, COUNT(*) AS cnt FROM note_paper_links GROUP BY paper_id')
+      .all() as Array<{ paper_id: string; cnt: number }>;
+    for (const r of rows) {
+      map.set(r.paper_id, r.cnt);
+    }
+    return map;
+  }
+
+  private rowToPaperRecord(row: PaperRow, linkedNotesCount?: number): PaperRecord {
     const absDir = this.safeResolve(row.paper_id);
+    const count =
+      typeof linkedNotesCount === 'number'
+        ? linkedNotesCount
+        : ((
+            this.db
+              .prepare('SELECT COUNT(*) AS cnt FROM note_paper_links WHERE paper_id = ?')
+              .get(row.paper_id) as { cnt: number } | undefined
+          )?.cnt ?? 0);
     return {
       paperId: row.paper_id,
       title: row.title,
@@ -1008,6 +1171,7 @@ export class VaultEngine {
       state: (row.state as ReadingState) || 'unread',
       tags: safeJsonParse<string[]>(row.tags_json, []),
       marksCount: row.marks_count,
+      linkedNotesCount: count,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1022,8 +1186,9 @@ export class VaultEngine {
     const rows = this.db
       .prepare('SELECT * FROM papers ORDER BY updated_at DESC, title ASC')
       .all() as unknown as PaperRow[];
+    const linkCounts = this.getLinkedNoteCountsMap();
 
-    let records = rows.map((r) => this.rowToPaperRecord(r));
+    let records = rows.map((r) => this.rowToPaperRecord(r, linkCounts.get(r.paper_id) ?? 0));
 
     if (filter?.topic !== undefined && filter.topic !== '') {
       const target = sanitizeTopicPath(filter.topic);
@@ -1166,6 +1331,9 @@ export class VaultEngine {
     fs.renameSync(srcAbs, dstAbs);
 
     for (const p of affectedPapers) {
+      const suffix = p.paperId.slice(`papers/${oldTopic}`.length);
+      const nextPaperId = `papers/${newTopic}${suffix}`;
+      this.rewritePaperIdInVaultNotes(p.paperId, nextPaperId);
       this.removePaperFromIndex(p.paperId);
     }
     await this.rescan();
@@ -1212,24 +1380,100 @@ export class VaultEngine {
     return [...set].sort((a, b) => a.localeCompare(b));
   }
 
-  listVaultNotes(): VaultNoteSummary[] {
+  listVaultNotes(filter?: {
+    paperId?: string;
+    kind?: NoteKind;
+    tag?: string;
+  }): VaultNoteSummary[] {
     const rows = this.db
       .prepare(
-        'SELECT note_path, title, size_bytes, updated_at FROM vault_notes ORDER BY updated_at DESC'
+        'SELECT note_path, title, kind, papers_json, tags_json, created_at, size_bytes, updated_at FROM vault_notes ORDER BY updated_at DESC'
       )
       .all() as Array<{
       note_path: string;
       title: string;
+      kind: string;
+      papers_json: string;
+      tags_json: string;
+      created_at: string;
       size_bytes: number;
       updated_at: string;
     }>;
-    return rows.map((r) => ({
-      notePath: r.note_path,
-      title: r.title,
-      absPath: this.safeResolve(r.note_path),
-      sizeBytes: r.size_bytes,
-      updatedAt: r.updated_at,
-    }));
+
+    const linksByNote = new Map<string, string[]>();
+    const linkRows = this.db
+      .prepare('SELECT note_path, paper_id FROM note_paper_links ORDER BY paper_id ASC')
+      .all() as Array<{ note_path: string; paper_id: string }>;
+    for (const lr of linkRows) {
+      const arr = linksByNote.get(lr.note_path) || [];
+      arr.push(lr.paper_id);
+      linksByNote.set(lr.note_path, arr);
+    }
+
+    let items: VaultNoteSummary[] = rows.map((r) => {
+      const linked = linksByNote.get(r.note_path) || safeJsonParse<string[]>(r.papers_json, []);
+      return {
+        notePath: r.note_path,
+        title: r.title,
+        kind: normalizeNoteKind(r.kind) || inferNoteKindFromPath(r.note_path),
+        papers: Array.from(new Set(linked)),
+        tags: safeJsonParse<string[]>(r.tags_json, []),
+        absPath: this.safeResolve(r.note_path),
+        createdAt: r.created_at || undefined,
+        sizeBytes: r.size_bytes,
+        updatedAt: r.updated_at,
+      };
+    });
+
+    if (filter?.paperId) {
+      items = items.filter((n) => n.papers.includes(filter.paperId!));
+    }
+    if (filter?.kind) {
+      items = items.filter((n) => n.kind === filter.kind);
+    }
+    if (filter?.tag) {
+      const tagLower = filter.tag.toLowerCase();
+      items = items.filter((n) => n.tags.some((t) => t.toLowerCase() === tagLower));
+    }
+    return items;
+  }
+
+  private rewritePaperIdInVaultNotes(oldPaperId: string, newPaperId: string): void {
+    if (!oldPaperId || !newPaperId || oldPaperId === newPaperId) return;
+    const rows = this.db
+      .prepare('SELECT DISTINCT note_path FROM note_paper_links WHERE paper_id = ?')
+      .all(oldPaperId) as Array<{ note_path: string }>;
+    const encodedOld = encodeURIComponent(oldPaperId);
+    const encodedNew = encodeURIComponent(newPaperId);
+
+    for (const row of rows) {
+      const abs = this.safeResolve(row.note_path);
+      if (!fs.existsSync(abs)) continue;
+      let md = fs.readFileSync(abs, 'utf8');
+      const fm = parseNotesFrontmatter(md);
+      let changed = false;
+
+      if (fm.papers?.includes(oldPaperId)) {
+        const nextPapers = fm.papers.map((p) => (p === oldPaperId ? newPaperId : p));
+        md = upsertVaultNoteFrontmatter(md, { papers: nextPapers });
+        changed = true;
+      }
+
+      const replacedBody = md
+        .split(`[[${oldPaperId}]]`).join(`[[${newPaperId}]]`)
+        .split(`[[${oldPaperId}|`).join(`[[${newPaperId}|`)
+        .split(`paper=${oldPaperId}`).join(`paper=${newPaperId}`)
+        .split(`paper=${encodedOld}`).join(`paper=${encodedNew}`);
+      if (replacedBody !== md) {
+        md = replacedBody;
+        changed = true;
+      }
+
+      if (changed) {
+        fs.writeFileSync(abs, md, 'utf8');
+        this.indexSingleVaultNote(row.note_path, true);
+      }
+    }
   }
 
   search(params: {
@@ -1788,7 +2032,8 @@ export class VaultEngine {
         }
       }
 
-      // 5. Soft-delete duplicate into .agentero/.trash/
+      // 5. Re-link any vault notes referencing the duplicate to keepPaperId, then soft-delete duplicate
+      this.rewritePaperIdInVaultNotes(dupId, keepPaperId);
       const trashed = this.trashPaper(dupId, `merged into ${keepPaperId}`);
       trashedItems.push(trashed);
     }
@@ -2087,6 +2332,25 @@ export class VaultEngine {
     return [...found.values()];
   }
 
+  private buildLinkedPaperBriefs(paperIds: string[]): LinkedPaperBrief[] {
+    const seen = new Set<string>();
+    const out: LinkedPaperBrief[] = [];
+    for (const pid of paperIds) {
+      if (!pid || seen.has(pid)) continue;
+      seen.add(pid);
+      const p = this.getPaper(pid);
+      if (p) {
+        out.push({
+          paperId: p.paperId,
+          title: p.title,
+          titleZh: p.titleZh || undefined,
+          year: p.year,
+        });
+      }
+    }
+    return out;
+  }
+
   readNote(params: { paperId?: string; notePath?: string }): NoteDocument {
     if (params.paperId) {
       const paper = this.getPaper(params.paperId);
@@ -2097,6 +2361,16 @@ export class VaultEngine {
         kind: 'paper_note',
         targetId: params.paperId,
         title: paper.title,
+        noteKind: 'general',
+        linkedPapers: [
+          {
+            paperId: paper.paperId,
+            title: paper.title,
+            titleZh: paper.titleZh || undefined,
+            year: paper.year,
+          },
+        ],
+        tags: paper.tags,
         content,
         revision: `rev-${sha256Short(content)}`,
         absPath: notesAbs,
@@ -2111,11 +2385,25 @@ export class VaultEngine {
       const withExt = normalized.endsWith('.md') ? normalized : `${normalized}.md`;
       const abs = this.safeResolve(withExt);
       const content = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
+      const fm = parseNotesFrontmatter(content);
       const heading = content.match(/^#\s+(.+)$/m)?.[1]?.trim();
+      const noteKind: NoteKind = fm.kind || inferNoteKindFromPath(withExt);
+      const linkRows = this.db
+        .prepare('SELECT paper_id FROM note_paper_links WHERE note_path = ? ORDER BY paper_id ASC')
+        .all(withExt) as Array<{ paper_id: string }>;
+      const linkedIds =
+        linkRows.length > 0
+          ? linkRows.map((r) => r.paper_id)
+          : (fm.papers || [])
+              .map((p) => this.resolvePaperRefToId(p) || p)
+              .filter(Boolean);
       return {
         kind: 'vault_note',
         targetId: withExt,
-        title: heading || path.basename(withExt, '.md'),
+        title: fm.title || heading || path.basename(withExt, '.md'),
+        noteKind,
+        linkedPapers: this.buildLinkedPaperBriefs(linkedIds),
+        tags: fm.tags || [],
         content,
         revision: `rev-${sha256Short(content)}`,
         absPath: abs,
@@ -2124,6 +2412,119 @@ export class VaultEngine {
     }
 
     throw new Error('Specify either paper_id or note_path.');
+  }
+
+  async createVaultNote(params: {
+    title: string;
+    kind?: NoteKind;
+    papers?: string[];
+    tags?: string[];
+    content?: string;
+    slug?: string;
+  }): Promise<NoteDocument> {
+    const title = params.title.trim();
+    if (!title) throw new Error('Note title cannot be empty.');
+    const kind: NoteKind = normalizeNoteKind(params.kind);
+    const subDir = NOTE_KIND_META[kind].dir;
+    const baseSlug = slugifyPaperId(params.slug || title);
+    const prefix = subDir ? `notes/${subDir}` : 'notes';
+
+    let notePath = `${prefix}/${baseSlug}.md`;
+    let abs = this.safeResolve(notePath);
+    let suffix = 2;
+    while (fs.existsSync(abs)) {
+      notePath = `${prefix}/${baseSlug}-${suffix++}.md`;
+      abs = this.safeResolve(notePath);
+    }
+
+    const canonicalPapers = Array.from(
+      new Set(
+        (params.papers || [])
+          .map((p) => this.resolvePaperRefToId(p) || p.trim())
+          .filter(Boolean)
+      )
+    );
+    const tags = Array.from(new Set((params.tags || []).map((t) => t.trim()).filter(Boolean)));
+    const today = new Date().toISOString().slice(0, 10);
+
+    let body = (params.content || '').trim();
+    if (!body) {
+      const paperLines =
+        canonicalPapers.length > 0
+          ? canonicalPapers.map((pid) => {
+              const p = this.getPaper(pid);
+              return `- [[${pid}|${p?.title || pid}]]`;
+            })
+          : ['- '];
+      body = `# ${title}\n\n## 关联文献\n\n${paperLines.join('\n')}\n\n## 核心内容\n\n`;
+    }
+
+    const finalMarkdown = `${upsertVaultNoteFrontmatter(body, {
+      title,
+      kind,
+      papers: canonicalPapers,
+      tags,
+      created: today,
+      updated: today,
+    }).trimEnd()}\n`;
+
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, finalMarkdown, 'utf8');
+    this.indexSingleVaultNote(notePath, true);
+    return this.readNote({ notePath });
+  }
+
+  async linkNotePapers(params: {
+    notePath: string;
+    addPaperIds?: string[];
+    removePaperIds?: string[];
+    setPaperIds?: string[];
+  }): Promise<NoteDocument> {
+    const normalized = params.notePath.startsWith('notes/')
+      ? params.notePath
+      : `notes/${params.notePath}`;
+    const withExt = normalized.endsWith('.md') ? normalized : `${normalized}.md`;
+    const abs = this.safeResolve(withExt);
+    if (!fs.existsSync(abs)) {
+      throw new Error(`Note not found: ${withExt}`);
+    }
+
+    const raw = fs.readFileSync(abs, 'utf8');
+    const fm = parseNotesFrontmatter(raw);
+    const currentSet = new Set(
+      (fm.papers || []).map((p) => this.resolvePaperRefToId(p) || p.trim()).filter(Boolean)
+    );
+
+    if (params.setPaperIds !== undefined) {
+      currentSet.clear();
+      for (const p of params.setPaperIds) {
+        const canonical = this.resolvePaperRefToId(p) || p.trim();
+        if (canonical) currentSet.add(canonical);
+      }
+    } else {
+      for (const p of params.addPaperIds || []) {
+        const canonical = this.resolvePaperRefToId(p) || p.trim();
+        if (canonical) currentSet.add(canonical);
+      }
+      for (const p of params.removePaperIds || []) {
+        const canonical = this.resolvePaperRefToId(p) || p.trim();
+        currentSet.delete(canonical);
+        currentSet.delete(p.trim());
+      }
+    }
+
+    const updatedMd = `${upsertVaultNoteFrontmatter(raw, {
+      title: fm.title || raw.match(/^#\s+(.+)$/m)?.[1]?.trim() || path.basename(withExt, '.md'),
+      kind: fm.kind || inferNoteKindFromPath(withExt),
+      papers: [...currentSet],
+      tags: fm.tags || [],
+      created: fm.created,
+      updated: new Date().toISOString().slice(0, 10),
+    }).trimEnd()}\n`;
+
+    fs.writeFileSync(abs, updatedMd, 'utf8');
+    this.indexSingleVaultNote(withExt, true);
+    return this.readNote({ notePath: withExt });
   }
 
   async updateNote(params: {
@@ -2161,7 +2562,7 @@ export class VaultEngine {
     if (doc.kind === 'paper_note') {
       await this.indexSinglePaper(doc.targetId);
     } else {
-      this.indexSingleVaultNote(doc.targetId);
+      this.indexSingleVaultNote(doc.targetId, true);
     }
 
     return this.readNote({ paperId: params.paperId, notePath: params.notePath });
@@ -2508,6 +2909,7 @@ export class VaultEngine {
         }
         fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
         fs.renameSync(srcAbs, dstAbs);
+        this.rewritePaperIdInVaultNotes(currentPaperId, nextPaperId);
         this.removePaperFromIndex(currentPaperId);
         currentPaperId = nextPaperId;
       }
@@ -2659,10 +3061,28 @@ export class VaultEngine {
     mimeType: string;
     dataUri: string;
   } {
-    const combined = path.posix.normalize(path.posix.join(baseVaultRelDir, relAssetPath));
-    const abs = this.safeResolve(combined);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
-      throw new Error(`Asset not found: ${combined}`);
+    const cleaned = relAssetPath.replace(/^\/+/, '');
+    const candidates: string[] = [
+      path.posix.normalize(path.posix.join(baseVaultRelDir, relAssetPath)),
+    ];
+    if (cleaned.startsWith('papers/') || cleaned.startsWith('notes/')) {
+      candidates.push(path.posix.normalize(cleaned));
+    }
+
+    let abs = '';
+    for (const cand of candidates) {
+      try {
+        const resolved = this.safeResolve(cand);
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+          abs = resolved;
+          break;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    if (!abs) {
+      throw new Error(`Asset not found: ${candidates[0]}`);
     }
     const ext = path.extname(abs).toLowerCase();
     const mimeMap: Record<string, string> = {

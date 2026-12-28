@@ -9,13 +9,13 @@ import { z } from 'zod';
 import type {
   BootstrapPayload,
   DuplicateResolutionMode,
+  NoteKind,
   PaperRecord,
   ParseJobStatus,
   ReadingState,
   RegionKind,
 } from '../shared/types.js';
 import { ConfigStore, resolveDataDir } from './config.js';
-import { slugifyPaperId } from './importer.js';
 import {
   buildAndSaveLayoutFromPaddleJsonl,
   downloadPaddleJsonl,
@@ -379,7 +379,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.12.0',
+    version: '1.13.0',
   });
 
   // ---- UI Resource ----
@@ -519,7 +519,7 @@ export function createPaperReadServer(options?: {
         if (args?.paper_id) {
           const p = payload.papers.find((x) => x.paperId === args.paper_id);
           summary = p
-            ? `Opened "${p.title}" (${p.paperId})${args.page ? ` at page ${args.page}` : ''}.`
+            ? `Opened "${p.title}" (${p.paperId})${args.page ? ` at page ${args.page}` : ''}${args.note_path ? ` with linked note ${args.note_path}` : ''}.`
             : `Paper "${args.paper_id}" was not found in the vault.`;
         } else if (args?.note_path) {
           summary = `Opened vault note "${args.note_path}".`;
@@ -630,6 +630,7 @@ export function createPaperReadServer(options?: {
         const paper = vault.getPaper(args.paper_id);
         if (!paper) return errResult(`Paper not found: ${args.paper_id}`);
         const marks = vault.listMarks(args.paper_id);
+        const linkedNotes = vault.listVaultNotes({ paperId: args.paper_id });
         const text = [
           `Title: ${paper.title}`,
           `ID: ${paper.paperId}`,
@@ -637,12 +638,15 @@ export function createPaperReadServer(options?: {
           `Year/Venue: ${paper.year || '?'} / ${paper.venue || '-'}`,
           `arXiv: ${paper.arxivId || '-'} | DOI: ${paper.doi || '-'}`,
           `State: ${paper.state} | Tags: ${paper.tags.join(', ') || '-'}`,
-          `PDF: ${paper.hasPdf ? `${paper.pdfFilename} (${paper.pageCount}p)` : 'Missing'} | Marks: ${marks.length}`,
+          `PDF: ${paper.hasPdf ? `${paper.pdfFilename} (${paper.pageCount}p)` : 'Missing'} | Marks: ${marks.length} | Linked Notes: ${linkedNotes.length}`,
+          linkedNotes.length > 0
+            ? `Linked Notes:\n${linkedNotes.map((n) => `  - [${n.kind}] ${n.notePath} (${n.title})`).join('\n')}`
+            : '',
           paper.abstract ? `\nAbstract:\n${paper.abstract}` : '',
         ]
           .filter(Boolean)
           .join('\n');
-        return okResult(text, { paper, marks });
+        return okResult(text, { paper, marks, linkedNotes });
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }
@@ -1099,19 +1103,139 @@ export function createPaperReadServer(options?: {
   server.registerTool(
     'list_notes',
     {
-      title: 'List Cross-Paper Notes',
-      description: 'List all cross-paper Markdown notes under notes/.',
-      inputSchema: {},
+      title: 'List Vault Notes',
+      description:
+        'List Markdown notes under notes/ with optional filtering by linked paper_id, note kind (deep-read, critique, compare, survey, idea, writing, qa, general), or tag.',
+      inputSchema: {
+        paper_id: z
+          .string()
+          .optional()
+          .describe('Only return notes linked to this paper_id'),
+        kind: z
+          .enum([
+            'deep-read',
+            'critique',
+            'compare',
+            'survey',
+            'idea',
+            'writing',
+            'qa',
+            'general',
+          ])
+          .optional()
+          .describe('Filter by note kind'),
+        tag: z.string().optional().describe('Filter by tag'),
+      },
     },
-    async () => {
+    async (args) => {
       try {
         await ensureScanned();
-        const notes = vault.listVaultNotes();
+        const notes = vault.listVaultNotes({
+          paperId: args?.paper_id,
+          kind: args?.kind as NoteKind | undefined,
+          tag: args?.tag,
+        });
         const text =
           notes.length === 0
-            ? 'No cross-paper notes yet.'
-            : notes.map((n) => `- ${n.notePath} | ${n.title}`).join('\n');
-        return okResult(text, { notes });
+            ? 'No matching vault notes yet.'
+            : notes
+                .map(
+                  (n) =>
+                    `- [${n.kind}] ${n.notePath} | ${n.title}${
+                      n.papers.length ? ` | papers: ${n.papers.join(', ')}` : ''
+                    }`
+                )
+                .join('\n');
+        return okResult(text, { count: notes.length, notes });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'create_note',
+    {
+      title: 'Create Categorized Markdown Note',
+      description:
+        'Create a new Markdown note under notes/<kind>/ (e.g. notes/deep-read/, notes/compare/, notes/survey/, notes/critique/, notes/idea/, notes/writing/, notes/qa/) with YAML frontmatter linking one or more paper_ids. Returns the created NoteDocument with note_path (targetId) and revision.',
+      inputSchema: {
+        title: z.string().min(1).describe('Human-readable note title'),
+        kind: z
+          .enum([
+            'deep-read',
+            'critique',
+            'compare',
+            'survey',
+            'idea',
+            'writing',
+            'qa',
+            'general',
+          ])
+          .optional()
+          .describe('Note category determining subfolder under notes/ (default: general)'),
+        papers: z
+          .array(z.string().min(1))
+          .optional()
+          .describe('Vault-relative paper_id(s) to link in YAML frontmatter'),
+        tags: z.array(z.string()).optional().describe('Optional tags'),
+        content: z
+          .string()
+          .optional()
+          .describe('Full Markdown body (frontmatter is added/updated automatically)'),
+        slug: z
+          .string()
+          .optional()
+          .describe('Optional filename slug (defaults to slugified title)'),
+      },
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const doc = await vault.createVaultNote({
+          title: args.title,
+          kind: args.kind as NoteKind | undefined,
+          papers: args.papers,
+          tags: args.tags,
+          content: args.content,
+          slug: args.slug,
+        });
+        return okResult(
+          `Created ${doc.noteKind || 'general'} note "${doc.title}" at ${doc.targetId} (linked papers: ${doc.linkedPapers?.length ?? 0}, revision: ${doc.revision}).`,
+          doc as unknown as Record<string, unknown>
+        );
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'link_note_papers',
+    {
+      title: 'Link or Unlink Papers on a Note',
+      description:
+        'Attach, detach, or replace linked paper_id(s) in a notes/**/*.md file YAML frontmatter and refresh the bidirectional paper-note index.',
+      inputSchema: {
+        note_path: z.string().min(1).describe('Vault-relative note path under notes/'),
+        add_paper_ids: z.array(z.string().min(1)).optional(),
+        remove_paper_ids: z.array(z.string().min(1)).optional(),
+        set_paper_ids: z.array(z.string().min(1)).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const doc = await vault.linkNotePapers({
+          notePath: args.note_path,
+          addPaperIds: args.add_paper_ids,
+          removePaperIds: args.remove_paper_ids,
+          setPaperIds: args.set_paper_ids,
+        });
+        return okResult(
+          `Updated linked papers for ${doc.targetId}: ${(doc.linkedPapers || []).map((p) => p.paperId).join(', ') || '(none)'}.`,
+          doc as unknown as Record<string, unknown>
+        );
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }
@@ -2050,9 +2174,24 @@ export function createPaperReadServer(options?: {
     'app_create_note',
     {
       title: 'Create Vault Note',
-      description: 'Create a new cross-paper Markdown note under notes/.',
+      description:
+        'Create a new categorized Markdown note under notes/ optionally linked to one or more papers.',
       inputSchema: {
         title: z.string().min(1),
+        kind: z
+          .enum([
+            'deep-read',
+            'critique',
+            'compare',
+            'survey',
+            'idea',
+            'writing',
+            'qa',
+            'general',
+          ])
+          .optional(),
+        paper_ids: z.array(z.string().min(1)).optional(),
+        tags: z.array(z.string()).optional(),
         initial_content: z.string().optional(),
       },
       _meta: APP_ONLY,
@@ -2060,15 +2199,12 @@ export function createPaperReadServer(options?: {
     async (args) => {
       try {
         await ensureScanned();
-        const slug = slugifyPaperId(args.title);
-        const notePath = `notes/${slug}.md`;
-        const content =
-          args.initial_content ||
-          `# ${args.title}\n\n## 关联论文\n\n- \n\n## 核心整理\n\n`;
-        const doc = await vault.updateNote({
-          notePath,
-          mode: 'replace',
-          content,
+        const doc = await vault.createVaultNote({
+          title: args.title,
+          kind: args.kind as NoteKind | undefined,
+          papers: args.paper_ids,
+          tags: args.tags,
+          content: args.initial_content,
         });
         return okResult(
           `Created note ${doc.targetId}`,

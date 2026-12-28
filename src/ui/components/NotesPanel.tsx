@@ -1,91 +1,66 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { marked } from 'marked';
 import {
+  BookOpen,
   Check,
   ExternalLink,
   FileCode2,
+  FilePlus2,
+  Link2,
   Paperclip,
   Plus,
   RefreshCw,
   Save,
+  Sparkles,
+  Unlink,
   X,
 } from 'lucide-react';
 import type {
   NoteDocument,
+  NoteKind,
   PaperRecord,
   ReadingState,
-  WikilinkTarget,
+  ResearchSkillId,
+  VaultNoteSummary,
 } from '../../shared/types';
+import { NOTE_KIND_META, NOTE_KIND_ORDER } from '../../shared/skills';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
+import { renderMarkdownWithLinksAndMath } from '../lib/markdown';
 
 interface NotesPanelProps {
   paper?: PaperRecord;
-  notePath?: string; // If editing a cross-paper vault note instead of paper NOTES.md
+  notePath?: string; // Standalone vault note path
+  initialLinkedNotePath?: string | null; // Optional linked note to focus when viewing a paper
+  allPapers: PaperRecord[];
+  allNotes: VaultNoteSummary[];
   bridge: PaperReadHostBridge;
   caps: HostCapabilitiesSummary;
   externalVersion: number;
   onJumpToPage?: (page: number, markId?: string) => void;
-  onOpenPaper: (paperId: string) => void;
+  onOpenPaper: (paperId: string, page?: number, markId?: string) => void;
   onOpenVaultNote: (notePath: string) => void;
   onPaperUpdated?: (paper: PaperRecord) => void;
+  onNotesChanged?: () => Promise<void> | void;
+  onLaunchSkill?: (skillId: ResearchSkillId, papers: PaperRecord[]) => void;
   onToast: (msg: string) => void;
 }
 
-function stripFrontmatter(md: string): string {
-  return md.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
-}
-
-function escapeHtmlAttr(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-function renderMarkdownWithLinks(
-  markdown: string,
-  links: WikilinkTarget[]
-): string {
-  const linkMap = new Map<string, WikilinkTarget>();
-  for (const l of links) {
-    linkMap.set(l.raw, l);
-  }
-
-  let body = stripFrontmatter(markdown);
-
-  // Replace [[wikilinks]] with custom anchor tokens before marked parses
-  body = body.replace(/\[\[([^\[\]\n]+)\]\]/g, (_match, rawInner: string) => {
-    const raw = rawInner.trim();
-    const resolved = linkMap.get(raw);
-    const label = resolved?.alias || raw.split('|')[0].trim();
-    const status = resolved?.resolvedType || 'missing';
-    const targetId = resolved?.targetId || '';
-    const cls = status === 'missing' ? 'wikilink-chip missing' : 'wikilink-chip';
-    return `<a href="#wikilink" class="${cls}" data-wikilink-raw="${escapeHtmlAttr(
-      raw
-    )}" data-wikilink-type="${escapeHtmlAttr(status)}" data-wikilink-target="${escapeHtmlAttr(
-      targetId
-    )}">${escapeHtmlAttr(label)}</a>`;
-  });
-
-  // Replace [p.X](paperread://jump?page=X&mark=ID)
-  body = body.replace(
-    /\[([^\]]+)\]\(paperread:\/\/jump\?page=(\d+)(?:&amp;|&)?(?:mark=([a-zA-Z0-9_-]+))?\)/g,
-    (_m, label: string, page: string, markId?: string) => {
-      return `<a href="#jump" class="page-cite-chip" data-jump-page="${page}" data-jump-mark="${escapeHtmlAttr(
-        markId || ''
-      )}">${escapeHtmlAttr(label)}</a>`;
-    }
-  );
-
-  const html = marked.parse(body, { gfm: true, breaks: true }) as string;
-  return html;
+function isEmptyTemplateNote(md: string): boolean {
+  const cleaned = md
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+    .replace(/^#\s+.*$/m, '')
+    .replace(/##\s*(摘要|核心问题与贡献|方法要点|实验与结论|阅读批注)/g, '')
+    .replace(/^\s*-\s*$/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length < 15;
 }
 
 export const NotesPanel: React.FC<NotesPanelProps> = ({
   paper,
   notePath,
+  initialLinkedNotePath,
+  allPapers,
+  allNotes,
   bridge,
   caps,
   externalVersion,
@@ -93,8 +68,13 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   onOpenPaper,
   onOpenVaultNote,
   onPaperUpdated,
+  onNotesChanged,
+  onLaunchSkill,
   onToast,
 }) => {
+  const [selectedSubNotePath, setSelectedSubNotePath] = useState<string | null>(
+    initialLinkedNotePath || null
+  );
   const [doc, setDoc] = useState<NoteDocument | null>(null);
   const [draft, setDraft] = useState('');
   const [dirty, setDirty] = useState(false);
@@ -103,7 +83,40 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   const [tagInput, setTagInput] = useState('');
   const [addingTag, setAddingTag] = useState(false);
   const [panelWidth, setPanelWidth] = useState(520);
+
+  // Multi-note creation / linking inline popovers
+  const [showCreateLinked, setShowCreateLinked] = useState(false);
+  const [newLinkedTitle, setNewLinkedTitle] = useState('');
+  const [newLinkedKind, setNewLinkedKind] = useState<NoteKind>('general');
+  const [creatingLinked, setCreatingLinked] = useState(false);
+
+  const [showLinkExisting, setShowLinkExisting] = useState(false);
+  const [linkFilter, setLinkFilter] = useState('');
+
+  const [showLinkPaperPicker, setShowLinkPaperPicker] = useState(false);
+  const [paperLinkFilter, setPaperLinkFilter] = useState('');
+
   const wrapRef = useRef<HTMLDivElement>(null);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const revisionRef = useRef<string>('');
+  revisionRef.current = doc?.revision || '';
+
+  // Sync external initialLinkedNotePath (e.g. from open_paper_reader after skill finishes)
+  useEffect(() => {
+    if (paper) {
+      setSelectedSubNotePath(initialLinkedNotePath || null);
+    }
+  }, [paper?.paperId, initialLinkedNotePath]);
+
+  const linkedNotesForPaper = useMemo(() => {
+    if (!paper) return [];
+    return allNotes.filter((n) => n.papers.includes(paper.paperId));
+  }, [allNotes, paper]);
+
+  // Effective note target: standalone vault notePath, or selected linked note inside paper view, or paper's NOTES.md
+  const effectiveVaultNotePath = paper ? selectedSubNotePath : notePath || null;
+  const isViewingPrimaryPaperNote = Boolean(paper && !selectedSubNotePath);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -116,23 +129,17 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  const dirtyRef = useRef(false);
-  dirtyRef.current = dirty;
-  const revisionRef = useRef<string>('');
-  revisionRef.current = doc?.revision || '';
-
   const loadNote = useCallback(
     async (silent = false) => {
       try {
-        const args = paper
-          ? { paper_id: paper.paperId }
-          : notePath
-            ? { note_path: notePath }
+        const args = effectiveVaultNotePath
+          ? { note_path: effectiveVaultNotePath }
+          : paper
+            ? { paper_id: paper.paperId }
             : null;
         if (!args) return;
         const loaded = await bridge.callTool<NoteDocument>('read_note', args);
         if (silent && dirtyRef.current) {
-          // Do not clobber active user edits during background refresh
           return;
         }
         if (!silent || loaded.revision !== revisionRef.current) {
@@ -146,15 +153,15 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
         }
       }
     },
-    [paper, notePath, bridge, onToast]
+    [paper, effectiveVaultNotePath, bridge, onToast]
   );
 
   useEffect(() => {
     setDirty(false);
     loadNote(false);
-  }, [paper?.paperId, notePath, externalVersion, loadNote]);
+  }, [paper?.paperId, effectiveVaultNotePath, externalVersion, loadNote]);
 
-  // Poll gently for AI-initiated edits to NOTES.md when user is not editing
+  // Gentle polling for AI-initiated edits to the active note when user is not editing
   useEffect(() => {
     const timer = setInterval(() => {
       if (!dirtyRef.current) {
@@ -174,19 +181,20 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
           content: contentToSave,
           expected_revision: doc.revision,
         };
-        if (paper) args.paper_id = paper.paperId;
-        else if (notePath) args.note_path = notePath;
+        if (effectiveVaultNotePath) args.note_path = effectiveVaultNotePath;
+        else if (paper) args.paper_id = paper.paperId;
 
         const updated = await bridge.callTool<NoteDocument>('update_note', args);
         setDoc(updated);
         setDirty(false);
+        await onNotesChanged?.();
       } catch (err) {
         onToast(`保存笔记失败：${err instanceof Error ? err.message : String(err)}`);
       } finally {
         setSaving(false);
       }
     },
-    [doc, paper, notePath, bridge, onToast]
+    [doc, paper, effectiveVaultNotePath, bridge, onToast, onNotesChanged]
   );
 
   // Debounced auto-save when typing
@@ -202,10 +210,10 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
 
   const renderedHtml = useMemo(() => {
     if (!doc) return '';
-    return renderMarkdownWithLinks(draft, doc.links || []);
+    return renderMarkdownWithLinksAndMath(draft, doc.links || []);
   }, [draft, doc]);
 
-  // Hydrate relative Markdown images (e.g. ./assets/fig.png) via app_read_asset under CSP
+  // Hydrate relative Markdown images via app_read_asset under CSP
   useEffect(() => {
     const container = previewRef.current;
     if (!container || !doc) return;
@@ -248,9 +256,14 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     if (jumpPage) {
       e.preventDefault();
       const pageNum = Number.parseInt(jumpPage, 10);
+      const jumpPaper = target.getAttribute('data-jump-paper') || '';
       const markId = target.getAttribute('data-jump-mark') || undefined;
       if (!Number.isNaN(pageNum)) {
-        onJumpToPage?.(pageNum, markId);
+        if (jumpPaper && (!paper || jumpPaper !== paper.paperId)) {
+          onOpenPaper(jumpPaper, pageNum, markId);
+        } else {
+          onJumpToPage?.(pageNum, markId);
+        }
       }
       return;
     }
@@ -263,16 +276,22 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
       if (wikiType === 'paper' && wikiTarget) {
         onOpenPaper(wikiTarget);
       } else if (wikiType === 'note' && wikiTarget) {
-        onOpenVaultNote(wikiTarget);
+        if (paper) {
+          setSelectedSubNotePath(wikiTarget);
+        } else {
+          onOpenVaultNote(wikiTarget);
+        }
       } else {
-        // Offer instant creation of missing cross-paper note
         const name = wikiRaw.split('|')[0].trim();
         try {
           const created = await bridge.callTool<NoteDocument>('app_create_note', {
             title: name,
+            paper_ids: paper ? [paper.paperId] : undefined,
           });
+          await onNotesChanged?.();
           onToast(`已新建双链笔记：${created.targetId}`);
-          onOpenVaultNote(created.targetId);
+          if (paper) setSelectedSubNotePath(created.targetId);
+          else onOpenVaultNote(created.targetId);
         } catch (err) {
           onToast(`无法跳转双链：${err instanceof Error ? err.message : String(err)}`);
         }
@@ -295,7 +314,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
         { paper_id: paper.paperId, state: nextState }
       );
       if (res.paper) onPaperUpdated?.(res.paper);
-      await loadNote(false);
+      if (isViewingPrimaryPaperNote) await loadNote(false);
     } catch (err) {
       onToast(`更新状态失败：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -313,7 +332,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
       if (res.paper) onPaperUpdated?.(res.paper);
       setTagInput('');
       setAddingTag(false);
-      await loadNote(false);
+      if (isViewingPrimaryPaperNote) await loadNote(false);
     } catch (err) {
       onToast(`添加标签失败：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -328,9 +347,74 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
         { paper_id: paper.paperId, tags: nextTags }
       );
       if (res.paper) onPaperUpdated?.(res.paper);
-      await loadNote(false);
+      if (isViewingPrimaryPaperNote) await loadNote(false);
     } catch (err) {
       onToast(`移除标签失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleCreateLinkedNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!paper || !newLinkedTitle.trim()) return;
+    setCreatingLinked(true);
+    try {
+      const created = await bridge.callTool<NoteDocument>('create_note', {
+        title: newLinkedTitle.trim(),
+        kind: newLinkedKind,
+        papers: [paper.paperId],
+      });
+      await onNotesChanged?.();
+      setSelectedSubNotePath(created.targetId);
+      setNewLinkedTitle('');
+      setShowCreateLinked(false);
+      onToast(`已新建关联笔记：${created.title}`);
+    } catch (err) {
+      onToast(`创建笔记失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCreatingLinked(false);
+    }
+  };
+
+  const handleTogglePaperNoteLink = async (targetNotePath: string, linked: boolean) => {
+    if (!paper) return;
+    try {
+      await bridge.callTool('link_note_papers', {
+        note_path: targetNotePath,
+        ...(linked
+          ? { remove_paper_ids: [paper.paperId] }
+          : { add_paper_ids: [paper.paperId] }),
+      });
+      await onNotesChanged?.();
+      if (linked && selectedSubNotePath === targetNotePath) {
+        setSelectedSubNotePath(null);
+      } else if (!linked) {
+        setSelectedSubNotePath(targetNotePath);
+      }
+      onToast(linked ? '已解除该笔记与本文的关联' : '已将笔记关联到本文');
+    } catch (err) {
+      onToast(`更新关联失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleTogglePaperOnActiveVaultNote = async (
+    targetPaperId: string,
+    alreadyLinked: boolean
+  ) => {
+    if (!effectiveVaultNotePath) return;
+    try {
+      const updated = await bridge.callTool<NoteDocument>('link_note_papers', {
+        note_path: effectiveVaultNotePath,
+        ...(alreadyLinked
+          ? { remove_paper_ids: [targetPaperId] }
+          : { add_paper_ids: [targetPaperId] }),
+      });
+      setDoc(updated);
+      setDraft(updated.content);
+      setDirty(false);
+      await onNotesChanged?.();
+      onToast(alreadyLinked ? '已解除文献关联' : '已关联文献到当前笔记');
+    } catch (err) {
+      onToast(`更新文献关联失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -346,7 +430,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     if (!doc) return;
     try {
       await bridge.attachContextPill({
-        label: paper ? `笔记 · ${paper.title.slice(0, 22)}` : doc.title,
+        label: `笔记 · ${doc.title.slice(0, 22)}`,
         description: doc.targetId,
         text: `[PaperRead Note]\nTarget: ${doc.targetId}\n\n${draft}`,
       });
@@ -356,8 +440,210 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     }
   };
 
+  const filteredExistingNotes = useMemo(() => {
+    const q = linkFilter.trim().toLowerCase();
+    return allNotes.filter(
+      (n) =>
+        !q ||
+        n.title.toLowerCase().includes(q) ||
+        n.notePath.toLowerCase().includes(q)
+    );
+  }, [allNotes, linkFilter]);
+
+  const activeLinkedPaperIds = useMemo(
+    () => new Set((doc?.linkedPapers || []).map((p) => p.paperId)),
+    [doc]
+  );
+
+  const filteredPapersToLink = useMemo(() => {
+    const q = paperLinkFilter.trim().toLowerCase();
+    return allPapers.filter(
+      (p) =>
+        !q ||
+        p.title.toLowerCase().includes(q) ||
+        (p.titleZh && p.titleZh.toLowerCase().includes(q)) ||
+        p.paperId.toLowerCase().includes(q)
+    );
+  }, [allPapers, paperLinkFilter]);
+
+  const showEmptyDeepReadCta =
+    isViewingPrimaryPaperNote &&
+    paper &&
+    linkedNotesForPaper.length === 0 &&
+    doc &&
+    isEmptyTemplateNote(draft) &&
+    onLaunchSkill;
+
   return (
     <div ref={wrapRef} className="notes-editor-wrap">
+      {/* Multi-Note Switcher Bar (when viewing a paper) */}
+      {paper && (
+        <div className="paper-notes-strip">
+          <div className="paper-notes-pills">
+            <button
+              type="button"
+              className={`note-switch-pill ${selectedSubNotePath === null ? 'active' : ''}`}
+              onClick={() => setSelectedSubNotePath(null)}
+              title="论文自带主笔记 ({paper}/NOTES.md)"
+            >
+              主笔记
+            </button>
+
+            {linkedNotesForPaper.map((n) => {
+              const kindMeta = NOTE_KIND_META[n.kind || 'general'];
+              const isActive = selectedSubNotePath === n.notePath;
+              return (
+                <button
+                  key={n.notePath}
+                  type="button"
+                  className={`note-switch-pill ${isActive ? 'active' : ''}`}
+                  onClick={() => setSelectedSubNotePath(n.notePath)}
+                  title={`${kindMeta.labelZh} · ${n.notePath}`}
+                >
+                  <span className={`note-kind-dot ${kindMeta.badgeClass}`}>
+                    {kindMeta.labelZh}
+                  </span>
+                  <span className="note-switch-pill-title">{n.title}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="paper-notes-strip-actions">
+            <button
+              type="button"
+              className={`btn btn-ghost btn-sm ${showCreateLinked ? 'active' : ''}`}
+              onClick={() => {
+                setShowCreateLinked((v) => !v);
+                setShowLinkExisting(false);
+              }}
+              title="为当前论文新建一篇关联 Markdown 笔记"
+            >
+              <FilePlus2 size={12} /> 新建
+            </button>
+            <button
+              type="button"
+              className={`btn btn-ghost btn-sm ${showLinkExisting ? 'active' : ''}`}
+              onClick={() => {
+                setShowLinkExisting((v) => !v);
+                setShowCreateLinked(false);
+              }}
+              title="关联或解绑已有笔记"
+            >
+              <Link2 size={12} /> 关联
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Create Linked Note Popover */}
+      {paper && showCreateLinked && (
+        <form onSubmit={handleCreateLinkedNote} className="inline-note-popover">
+          <select
+            className="select"
+            style={{ width: 'auto', height: 28, fontSize: 11.5 }}
+            value={newLinkedKind}
+            onChange={(e) => setNewLinkedKind(e.target.value as NoteKind)}
+          >
+            {NOTE_KIND_ORDER.map((k) => (
+              <option key={k} value={k}>
+                {NOTE_KIND_META[k].labelZh}
+              </option>
+            ))}
+          </select>
+          <input
+            className="input"
+            style={{ height: 28, fontSize: 12, flex: 1 }}
+            placeholder="输入新笔记标题（自动关联到本文）"
+            value={newLinkedTitle}
+            onChange={(e) => setNewLinkedTitle(e.target.value)}
+            autoFocus
+          />
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm"
+            disabled={creatingLinked || !newLinkedTitle.trim()}
+          >
+            创建
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon btn-sm"
+            onClick={() => setShowCreateLinked(false)}
+          >
+            <X size={13} />
+          </button>
+        </form>
+      )}
+
+      {/* Inline Link Existing Notes Popover */}
+      {paper && showLinkExisting && (
+        <div className="inline-link-picker">
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <input
+              className="input"
+              style={{ height: 26, fontSize: 11.5, flex: 1 }}
+              placeholder="搜索文库已有笔记以关联或解绑..."
+              value={linkFilter}
+              onChange={(e) => setLinkFilter(e.target.value)}
+              autoFocus
+            />
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              onClick={() => setShowLinkExisting(false)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <div className="inline-link-picker-list">
+            {filteredExistingNotes.length === 0 ? (
+              <div style={{ fontSize: 11.5, color: 'var(--text-3)', padding: '6px 4px' }}>
+                暂无可关联的笔记，可点「新建」或运行 AI 技能生成。
+              </div>
+            ) : (
+              filteredExistingNotes.slice(0, 20).map((n) => {
+                const isLinked = n.papers.includes(paper.paperId);
+                const meta = NOTE_KIND_META[n.kind || 'general'];
+                return (
+                  <div key={n.notePath} className="inline-link-picker-row">
+                    <span className={`badge ${meta.badgeClass}`}>{meta.labelZh}</span>
+                    <span
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        fontSize: 12,
+                      }}
+                      title={n.notePath}
+                    >
+                      {n.title}
+                    </span>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${isLinked ? 'btn-ghost' : 'btn-primary'}`}
+                      onClick={() => handleTogglePaperNoteLink(n.notePath, isLinked)}
+                    >
+                      {isLinked ? (
+                        <>
+                          <Unlink size={11} /> 解绑
+                        </>
+                      ) : (
+                        <>
+                          <Link2 size={11} /> 关联
+                        </>
+                      )}
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <div className="panel-header" style={{ flexWrap: 'wrap' }}>
         <div className="segmented">
@@ -421,19 +707,9 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
         </div>
       </div>
 
-      {/* Metadata Bar (for paper notes) */}
-      {paper && (
-        <div
-          style={{
-            padding: '7px 12px',
-            borderBottom: '1px solid var(--border-2)',
-            background: 'var(--bg-1)',
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: 6,
-          }}
-        >
+      {/* Metadata Bar: Paper state/tags when viewing primary NOTES.md */}
+      {isViewingPrimaryPaperNote && paper && (
+        <div className="notes-meta-bar">
           <select
             className="select"
             value={paper.state}
@@ -480,7 +756,11 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
                   if (!tagInput.trim()) setAddingTag(false);
                 }}
               />
-              <button type="submit" className="btn btn-primary btn-icon btn-sm" style={{ width: 22, height: 22 }}>
+              <button
+                type="submit"
+                className="btn btn-primary btn-icon btn-sm"
+                style={{ width: 22, height: 22 }}
+              >
                 <Check size={11} />
               </button>
             </form>
@@ -496,7 +776,104 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
         </div>
       )}
 
-      {/* Editor / Preview Body (auto-stacks vertically when panel is narrow in split mode) */}
+      {/* Metadata Bar: Kind & Linked Papers Chips when viewing any vault note */}
+      {effectiveVaultNotePath && doc && (
+        <div className="notes-meta-bar">
+          <span
+            className={`badge ${NOTE_KIND_META[doc.noteKind || 'general'].badgeClass}`}
+          >
+            {NOTE_KIND_META[doc.noteKind || 'general'].labelZh}
+          </span>
+          {(doc.linkedPapers || []).map((lp) => {
+            const isCurrent = paper?.paperId === lp.paperId;
+            return (
+              <span
+                key={lp.paperId}
+                className={`linked-paper-chip ${isCurrent ? 'current' : ''}`}
+              >
+                <button
+                  type="button"
+                  className="linked-paper-chip-btn"
+                  onClick={() => onOpenPaper(lp.paperId)}
+                  title={`打开论文：${lp.title} (${lp.paperId})`}
+                >
+                  <BookOpen size={10} />
+                  <span>{lp.titleZh || lp.title}</span>
+                </button>
+                <button
+                  type="button"
+                  className="linked-paper-chip-x"
+                  title="解除此文献关联"
+                  onClick={() => handleTogglePaperOnActiveVaultNote(lp.paperId, true)}
+                >
+                  <X size={10} />
+                </button>
+              </span>
+            );
+          })}
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            style={{ height: 22, fontSize: 11 }}
+            onClick={() => setShowLinkPaperPicker((v) => !v)}
+          >
+            <Plus size={11} /> 关联文献
+          </button>
+        </div>
+      )}
+
+      {effectiveVaultNotePath && showLinkPaperPicker && (
+        <div className="inline-link-picker">
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <input
+              className="input"
+              style={{ height: 26, fontSize: 11.5, flex: 1 }}
+              placeholder="搜索文库论文并关联到当前笔记..."
+              value={paperLinkFilter}
+              onChange={(e) => setPaperLinkFilter(e.target.value)}
+              autoFocus
+            />
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              onClick={() => setShowLinkPaperPicker(false)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <div className="inline-link-picker-list">
+            {filteredPapersToLink.slice(0, 18).map((p) => {
+              const linked = activeLinkedPaperIds.has(p.paperId);
+              return (
+                <div key={p.paperId} className="inline-link-picker-row">
+                  <span
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      fontSize: 12,
+                    }}
+                    title={p.title}
+                  >
+                    {p.titleZh || p.title}
+                  </span>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${linked ? 'btn-ghost' : 'btn-primary'}`}
+                    onClick={() => handleTogglePaperOnActiveVaultNote(p.paperId, linked)}
+                  >
+                    {linked ? '已关联' : '关联'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Editor / Preview Body */}
       <div
         style={{
           flex: 1,
@@ -521,7 +898,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
               setDraft(e.target.value);
               setDirty(true);
             }}
-            placeholder="使用 Markdown 记笔记，支持 [[双链]] 与页码引用..."
+            placeholder="使用 Markdown 记笔记，支持 LaTeX 公式（$...$ / $$...$$）、[[双链]] 与页码引用..."
           />
         )}
 
@@ -535,12 +912,50 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
                 : undefined
             }
             onClick={handlePreviewClick}
-            dangerouslySetInnerHTML={{
-              __html:
-                renderedHtml ||
-                '<p style="color:var(--text-3)">暂无笔记内容，点击上方「编辑」开始记录，或在对话中让反重力 AI 帮你整理。</p>',
-            }}
-          />
+          >
+            {showEmptyDeepReadCta && paper && onLaunchSkill && (
+              <div className="empty-note-skill-cta">
+                <div className="empty-note-skill-cta-title">
+                  <Sparkles size={14} style={{ color: 'var(--accent)' }} />
+                  <span>这篇论文还没有 AI 研究笔记</span>
+                </div>
+                <div className="empty-note-skill-cta-desc">
+                  所有技能都会先读取原文并按 <code>/grill-me</code> 流程追问对齐重点，再生成带精确页码跳转和 LaTeX 公式的独立 Markdown 笔记并自动关联本文。
+                </div>
+                <div className="empty-note-skill-cta-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => onLaunchSkill('paper-deep-read', [paper])}
+                  >
+                    <Sparkles size={12} /> 一键精读讲义
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onLaunchSkill('paper-critique', [paper])}
+                  >
+                    审稿人批判审查
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onLaunchSkill('paper-qa', [paper])}
+                  >
+                    向本文提问
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div
+              dangerouslySetInnerHTML={{
+                __html:
+                  renderedHtml ||
+                  '<p style="color:var(--text-3)">暂无笔记内容，点击上方「编辑」开始记录，或使用 AI 技能生成结构化笔记。</p>',
+              }}
+            />
+          </div>
         )}
       </div>
     </div>

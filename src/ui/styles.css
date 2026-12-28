@@ -2244,3 +2244,708 @@ html, body, #root {
     transition-duration: 0.01ms !important;
   }
 }
+
+
+/* ==========================================================================
+   Multi-Note Bidirectional Knowledge Base, AI Skills Workbench & LaTeX Math
+   ========================================================================== */
+
+/* Note Kind Badges */
+.note-kind-deep-read {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.11);
+  border-color: rgba(37, 99, 235, 0.22);
+}
+.note-kind-critique {
+  color: #dc2626;
+  background: rgba(220, 38, 38, 0.11);
+  border-color: rgba(220, 38, 38, 0.22);
+}
+.note-kind-compare {
+  color: #7c3aed;
+  background: rgba(124, 58, 237, 0.11);
+  border-color: rgba(124, 58, 237, 0.22);
+}
+.note-kind-survey {
+  color: #0891b2;
+  background: rgba(8, 145, 178, 0.11);
+  border-color: rgba(8, 145, 178, 0.22);
+}
+.note-kind-idea {
+  color: #d97706;
+  background: rgba(217, 119, 6, 0.12);
+  border-color: rgba(217, 119, 6, 0.24);
+}
+.note-kind-writing {
+  color: #059669;
+  background: rgba(5, 150, 105, 0.11);
+  border-color: rgba(5, 150, 105, 0.22);
+}
+.note-kind-qa {
+  color: #4f46e5;
+  background: rgba(79, 70, 229, 0.11);
+  border-color: rgba(79, 70, 229, 0.22);
+}
+.note-kind-general {
+  color: var(--text-2);
+  background: var(--bg-2);
+  border-color: var(--border-1);
+}
+
+[data-theme="dark"] .note-kind-deep-read { color: #93c5fd; background: rgba(59, 130, 246, 0.18); }
+[data-theme="dark"] .note-kind-critique { color: #fca5a5; background: rgba(239, 68, 68, 0.18); }
+[data-theme="dark"] .note-kind-compare { color: #c4b5fd; background: rgba(139, 92, 246, 0.18); }
+[data-theme="dark"] .note-kind-survey { color: #67e8f9; background: rgba(6, 182, 212, 0.18); }
+[data-theme="dark"] .note-kind-idea { color: #fcd34d; background: rgba(245, 158, 11, 0.18); }
+[data-theme="dark"] .note-kind-writing { color: #6ee7b7; background: rgba(16, 185, 129, 0.18); }
+[data-theme="dark"] .note-kind-qa { color: #a5b4fc; background: rgba(99, 102, 241, 0.18); }
+
+/* Paper Card Multi-Select */
+.paper-card.selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-1));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.paper-select-box {
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  border: 1.5px solid var(--border-1);
+  background: var(--bg-1);
+  color: var(--accent-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 2px;
+  cursor: pointer;
+  padding: 0;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.paper-select-box:hover {
+  border-color: var(--accent);
+}
+
+.paper-select-box.checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.paper-notes-count-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--accent);
+  font-weight: 500;
+}
+
+/* Floating Context-Aware Selection Action Bar */
+.library-content {
+  position: relative;
+}
+
+.selection-action-bar {
+  position: sticky;
+  bottom: 12px;
+  margin: 0 14px 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border-1));
+  background: color-mix(in srgb, var(--bg-1) 94%, var(--bg-2));
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  z-index: 20;
+  animation: dockSlideUp var(--dur-base) var(--ease-out) both;
+}
+
+.selection-action-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.selection-count-pill {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+
+.selection-action-buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+/* AI Research Workbench in Library */
+.skills-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.skills-workbench-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-1);
+  background: var(--bg-2);
+}
+
+.skills-workbench-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text-1);
+  margin-bottom: 4px;
+}
+
+.skills-workbench-desc {
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.55;
+  max-width: 680px;
+}
+
+.skills-workbench-desc code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-3);
+}
+
+.skills-workbench-selected {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.skills-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.skill-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-1);
+  background: var(--bg-1);
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+
+.skill-card:hover {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
+
+.skill-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.skill-card-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-1);
+}
+
+.skill-card-subtitle {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.skill-card-desc {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.55;
+  flex: 1;
+}
+
+.skill-card-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-2);
+}
+
+.skill-card-dir {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+/* Categorized Notes Filter Strip & Linked Paper Badges */
+.note-kind-filter-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.note-linked-paper-badge {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 240px;
+}
+
+.note-linked-paper-badge span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-linked-paper-badge:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* Reader Topbar AI Skills Dropdown */
+.reader-skills-dropdown-wrap {
+  position: relative;
+}
+
+.reader-skills-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 280px;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-1);
+  background: var(--bg-1);
+  box-shadow: var(--shadow-lg);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: modalScaleIn var(--dur-fast) var(--ease-out) both;
+}
+
+.reader-skills-menu-header {
+  font-size: 10.5px;
+  color: var(--text-3);
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid var(--border-2);
+  margin-bottom: 2px;
+}
+
+.reader-skills-menu-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-1);
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.reader-skills-menu-item:hover {
+  background: var(--bg-2);
+}
+
+.reader-skills-menu-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.reader-skills-menu-sub {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.reader-skills-menu-divider {
+  height: 1px;
+  background: var(--border-2);
+  margin: 4px 0;
+}
+
+/* Multi-Note Switcher Strip in NotesPanel */
+.paper-notes-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-2);
+  background: var(--bg-2);
+}
+
+.paper-notes-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  min-width: 0;
+  flex: 1;
+  scrollbar-width: thin;
+}
+
+.note-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-1);
+  background: var(--bg-1);
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  max-width: 200px;
+  transition: border-color var(--dur-fast), color var(--dur-fast), background var(--dur-fast);
+}
+
+.note-switch-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-1);
+}
+
+.note-switch-pill.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.note-switch-pill-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-kind-dot {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+}
+
+.paper-notes-strip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.inline-note-popover {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-2);
+  background: var(--bg-1);
+}
+
+.inline-link-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+}
+
+.inline-link-picker-list {
+  max-height: 170px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.inline-link-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-1);
+  border: 1px solid var(--border-2);
+}
+
+.notes-meta-bar {
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-2);
+  background: var(--bg-1);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.linked-paper-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-1);
+  background: var(--bg-2);
+  font-size: 11px;
+  max-width: 240px;
+}
+
+.linked-paper-chip.current {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.linked-paper-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-1);
+  cursor: pointer;
+  padding: 0;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.linked-paper-chip-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.linked-paper-chip-x {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  padding: 1px;
+  display: inline-flex;
+  border-radius: 50%;
+}
+
+.linked-paper-chip-x:hover {
+  color: var(--danger);
+}
+
+/* Empty Note AI Deep-Read CTA */
+.empty-note-skill-cta {
+  margin-bottom: 14px;
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border-1));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-2));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.empty-note-skill-cta-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.empty-note-skill-cta-desc {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.empty-note-skill-cta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Skill Launcher Modal */
+.skill-launcher-modal {
+  width: min(640px, calc(100vw - 24px));
+  max-height: calc(100vh - 36px);
+}
+
+.skill-pill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.skill-pill {
+  border: 1px solid var(--border-1);
+  background: var(--bg-2);
+  color: var(--text-2);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-out);
+}
+
+.skill-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-1);
+}
+
+.skill-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+.skill-summary-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-2);
+  background: var(--bg-2);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.skill-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.skill-selected-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.skill-empty-papers {
+  font-size: 12px;
+  color: var(--text-3);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-1);
+  background: var(--bg-2);
+}
+
+.skill-validation-err {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.skill-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.skill-preset-chip {
+  cursor: pointer;
+  transition: border-color var(--dur-fast), color var(--dur-fast);
+}
+
+.skill-preset-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.skill-global-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border-1));
+  background: color-mix(in srgb, var(--warning) 8%, var(--bg-2));
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.skill-prompt-preview {
+  margin: 6px 0 0;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-2);
+  background: var(--bg-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-2);
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Native MathML LaTeX Rendering in Markdown Preview */
+.pr-math-block {
+  display: block;
+  overflow-x: auto;
+  padding: 8px 6px;
+  margin: 10px 0;
+  text-align: center;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-2) 65%, transparent);
+}
+
+.pr-math-block math {
+  font-size: 1.08em;
+}
+
+.pr-math-inline math {
+  font-size: 1.02em;
+}
+
+.pr-math-fallback {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-2);
+}

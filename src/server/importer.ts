@@ -4,7 +4,8 @@ import {
   detectIdFromFilename,
   extractPdfFromBuffer,
 } from './pdf-extract.js';
-import type { JournalMetrics, ReadingState } from '../shared/types.js';
+import type { JournalMetrics, NoteKind, ReadingState } from '../shared/types.js';
+import { normalizeNoteKind } from '../shared/skills.js';
 
 export interface ImportedPaperMeta {
   slug: string;
@@ -468,6 +469,11 @@ export interface ParsedFrontmatter {
   journalMetrics?: JournalMetrics | null;
   tags?: string[];
   state?: ReadingState;
+  kind?: NoteKind;
+  papers?: string[];
+  aliases?: string[];
+  created?: string;
+  updated?: string;
 }
 
 function parseYamlStringValue(raw: string): string {
@@ -515,7 +521,10 @@ export function parseNotesFrontmatter(markdown: string): ParsedFrontmatter {
     const key = kv[1].toLowerCase();
     const val = kv[2].trim();
 
-    if ((key === 'tags' || key === 'authors') && !val) {
+    if (
+      (key === 'tags' || key === 'authors' || key === 'papers' || key === 'aliases') &&
+      !val
+    ) {
       const items: string[] = [];
       while (i + 1 < lines.length && /^\s*-\s+/.test(lines[i + 1])) {
         i++;
@@ -523,6 +532,8 @@ export function parseNotesFrontmatter(markdown: string): ParsedFrontmatter {
       }
       if (key === 'tags') result.tags = items.filter(Boolean);
       if (key === 'authors') result.authors = items.filter(Boolean);
+      if (key === 'papers') result.papers = items.filter(Boolean);
+      if (key === 'aliases') result.aliases = items.filter(Boolean);
       continue;
     }
 
@@ -531,6 +542,15 @@ export function parseNotesFrontmatter(markdown: string): ParsedFrontmatter {
       result.titleZh = parseYamlStringValue(val);
     }
     else if (key === 'authors' && val) result.authors = parseYamlList(val);
+    else if (key === 'papers' && val) result.papers = parseYamlList(val);
+    else if (key === 'aliases' && val) result.aliases = parseYamlList(val);
+    else if ((key === 'kind' || key === 'note_kind' || key === 'type') && val) {
+      result.kind = normalizeNoteKind(parseYamlStringValue(val));
+    } else if ((key === 'created' || key === 'created_at') && val) {
+      result.created = parseYamlStringValue(val);
+    } else if ((key === 'updated' || key === 'updated_at') && val) {
+      result.updated = parseYamlStringValue(val);
+    }
     else if (key === 'year' && val) {
       const n = Number.parseInt(parseYamlStringValue(val), 10);
       if (!Number.isNaN(n)) result.year = n;
@@ -673,6 +693,56 @@ export function upsertNotesFrontmatter(
   }
   fmLines.push(`state: ${merged.state}`);
   fmLines.push(`tags: [${merged.tags.map(yamlQuote).join(', ')}]`);
+  fmLines.push('---');
+  const newBlock = fmLines.join('\n');
+
+  if (/^---\r?\n[\s\S]*?\r?\n---/.test(markdown)) {
+    return markdown.replace(/^---\r?\n[\s\S]*?\r?\n---/, newBlock);
+  }
+  return `${newBlock}\n\n${markdown}`;
+}
+
+export function upsertVaultNoteFrontmatter(
+  markdown: string,
+  patch: Partial<{
+    title: string;
+    kind: NoteKind;
+    papers: string[];
+    tags: string[];
+    created: string;
+    updated: string;
+  }>
+): string {
+  const existing = parseNotesFrontmatter(markdown);
+  const today = new Date().toISOString().slice(0, 10);
+  const merged = {
+    title: patch.title ?? existing.title ?? '',
+    kind: patch.kind ?? existing.kind ?? 'general',
+    papers: Array.from(
+      new Set((patch.papers ?? existing.papers ?? []).map((p) => p.trim()).filter(Boolean))
+    ),
+    tags: Array.from(
+      new Set((patch.tags ?? existing.tags ?? []).map((t) => t.trim()).filter(Boolean))
+    ),
+    created: patch.created ?? existing.created ?? today,
+    updated: patch.updated ?? today,
+  };
+
+  const yamlQuote = (v: string) => JSON.stringify(v);
+  const fmLines = ['---'];
+  if (merged.title) fmLines.push(`title: ${yamlQuote(merged.title)}`);
+  fmLines.push(`kind: ${merged.kind}`);
+  if (merged.papers.length > 0) {
+    fmLines.push('papers:');
+    for (const pid of merged.papers) {
+      fmLines.push(`  - ${yamlQuote(pid)}`);
+    }
+  } else {
+    fmLines.push('papers: []');
+  }
+  fmLines.push(`tags: [${merged.tags.map(yamlQuote).join(', ')}]`);
+  fmLines.push(`created: ${yamlQuote(merged.created)}`);
+  fmLines.push(`updated: ${yamlQuote(merged.updated)}`);
   fmLines.push('---');
   const newBlock = fmLines.join('\n');
 

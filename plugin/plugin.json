@@ -1,12 +1,12 @@
 {
   "name": "paper-read",
   "displayName": "PaperRead",
-  "version": "1.12.0",
-  "description": "Local-first academic paper reader and AI research knowledge base (Agentero Vault compatible) with side-pane PDF reading, highlights, instant translation, notes, and full-text citation search.",
+  "version": "1.13.0",
+  "description": "Local-first academic paper reader and AI research knowledge base (Agentero Vault compatible) with side-pane PDF reading, multi-note bidirectional linking, 7 built-in /grill-me research skills, LaTeX rendering, highlights, instant translation, and full-text citation search.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "打开 PaperRead 论文库，帮我导入一篇 arXiv 论文并生成阅读笔记",
-    "在 PaperRead 知识库中检索某主题的论文段落并附精确页码引用",
-    "打开我最近精读的论文，结合高亮批注梳理核心方法与实验结论"
+    "打开 PaperRead，选定一篇论文按 /grill-me 追问后生成中文精读讲义笔记",
+    "在 PaperRead 中勾选多篇文献进行横向对比，生成对比矩阵 Markdown 笔记并自动关联",
+    "在 PaperRead 知识库中围绕研究主题开展深度文献综述或评估一个初步研究 Idea"
   ]
 }

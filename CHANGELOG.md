@@ -5,6 +5,16 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.13.0] - 2026-12-28
+
+### 新增 / Added
+- **内置 7 大科研 Skills 与 `/grill-me` 追问工作流 / 7 Bundled Research Skills with `/grill-me` Protocol**：插件内置打包 7 个全面适配 PaperRead MCP 工具的英文科研技能（`paper-deep-read` 一键精读讲义、`paper-critique` 审稿人批判审查、`paper-compare` 多篇横向对比、`literature-survey` 深度文献综述、`idea-evaluator` 研究 Idea 五维评估、`academic-writing` 学术写作与 Related Work、`paper-qa` 选定文献深度提问），前端全中文介绍与引导；所有技能均遵循「先读原文 → `ask_question` 自适应追问对齐 → 产出独立 `.md` 笔记并自动关联文献」协议。
+- **文库多选、悬浮动作条与「AI 研究工作台」/ Library Multi-Select, Floating Action Bar & AI Workbench**：论文卡片新增多选勾选与批量全选，选中 1 篇或多篇后底部弹出上下文感知的悬浮技能条（精读/批判/横向对比/深度综述/Related Work/多篇提问/挂载上下文）；文库侧栏新增「AI 研究工作台」集中展示 7 张技能卡片；单篇阅读器顶栏新增「AI 技能」下拉菜单，空白笔记页提供一键精读引导；内置 `SkillLauncherModal` 启动弹窗支持切换技能、增删论文、快捷焦点预设、选择发往当前对话 / 新开后台对话 / 仅挂载上下文，并在全屏无对话视图提供一键复制结构化指令回退。
+- **一篇文献关联多篇笔记的双向知识库系统 / Multi-Note Bidirectional Paper–Note Linking**：保留 `{paper}/NOTES.md` 兼容既有笔记与 Agentero Vault，同时支持在 `notes/<kind>/`（`deep-read` / `compare` / `survey` / `critique` / `idea` / `writing` / `qa`）下按类型存放独立 `.md` 笔记；后端 SQLite 新增 `note_paper_links` 双向索引，自动解析 YAML Frontmatter `papers:`、正文 `[[wikilink]]` 与 `paperread://jump?paper=` 引用，并在移动文件夹或合并重复论文时自动重写引用保持链接有效；新增 MCP 工具 `create_note` 与 `link_note_papers`，升级 `list_notes`、`get_paper` 与 `open_paper_reader`。
+- **多笔记侧栏切换、跨论文跳页与 CSP 合规 LaTeX 公式渲染 / Multi-Note Switcher, Cross-Paper Jump & MathML LaTeX**：论文右侧笔记栏升级为多笔记视图（支持切换主笔记与全部关联笔记、新建关联笔记、手动关联/解绑、点击跨论文笔记上的关联文献 Chips 直接跳转）；支持 `[短名 p.N](paperread://jump?paper=<paperId>&page=N)` 跨论文精准跳页与 Vault 相对路径配图加载；内置零外部字体依赖、完全符合 `default-src 'none'` CSP 的 LaTeX-to-MathML 渲染器（行内 `$...$` 与行间 `$$...$$`）。
+
+---
+
 ## [1.12.0] - 2026-12-27
 
 ### 新增 / Added

@@ -1,5 +1,24 @@
 export type ReadingState = 'unread' | 'reading' | 'done';
 
+export type NoteKind =
+  | 'deep-read'
+  | 'critique'
+  | 'compare'
+  | 'survey'
+  | 'idea'
+  | 'writing'
+  | 'qa'
+  | 'general';
+
+export type ResearchSkillId =
+  | 'paper-deep-read'
+  | 'paper-critique'
+  | 'paper-compare'
+  | 'literature-survey'
+  | 'idea-evaluator'
+  | 'academic-writing'
+  | 'paper-qa';
+
 export type TitleDisplayMode = 'original' | 'translated' | 'bilingual';
 
 export type ThemePreset = 'default' | 'claude' | 'codex' | 'linear' | 'paper';
@@ -136,14 +155,19 @@ export interface PaperRecord {
   state: ReadingState;
   tags: string[];
   marksCount: number;
+  linkedNotesCount: number;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface VaultNoteSummary {
-  notePath: string; // Vault-relative e.g. "notes/transformer-survey.md"
+  notePath: string; // Vault-relative e.g. "notes/deep-read/transformer.md"
   title: string;
+  kind: NoteKind;
+  papers: string[]; // Linked paperIds (from frontmatter papers + body wikilinks)
+  tags: string[];
   absPath: string;
+  createdAt?: string;
   updatedAt: string;
   sizeBytes: number;
 }
@@ -291,10 +315,20 @@ export interface WikilinkTarget {
   candidates?: Array<{ type: 'paper' | 'note'; id: string; title: string }>;
 }
 
+export interface LinkedPaperBrief {
+  paperId: string;
+  title: string;
+  titleZh?: string;
+  year?: number | null;
+}
+
 export interface NoteDocument {
   kind: 'paper_note' | 'vault_note';
   targetId: string; // paperId or notePath
   title: string;
+  noteKind?: NoteKind;
+  linkedPapers?: LinkedPaperBrief[];
+  tags?: string[];
   content: string;
   revision: string;
   absPath: string;

@@ -5,6 +5,14 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.15.1] - 2026-12-28
+
+### 修复 / Fixed
+- **彻底修复阅读页顶栏上半部被裁切（16px 上移）的问题 / Fix Reader Topbar Vertical Clipping (`scrollIntoView` Ancestor Scroll)**：定位到打开论文或跳页时 `PdfReader` 调用 `target.scrollIntoView()` 会连带滚动 `overflow: hidden` 祖先容器（导致整页上移约 16px、顶栏上半截被切、底部露出白边）。改为仅滚动 `.pdf-scroll-container` 自身，并将 `html, body, #root` 与 `.app-shell` 锁定为 `position: fixed; inset: 0; overflow: clip;` 彻底禁止外层程序化滚动。
+- **阅读页「AI 技能」与「⋯」菜单改用顶层 Fixed 浮层 / Top-Level Fixed Popover for Reader Menus**：将 `AI 技能` 与窄屏更多菜单提升至 `.app-shell` 顶层 `position: fixed; z-index: 200`（按按钮坐标动态定位），并将页面入场动画 `fill-mode` 改为 `backwards` 避免残留 `transform` 层叠上下文，确保菜单在任何宽度与分栏模式下都不会被 PDF 工具栏或正文画布遮挡。
+
+---
+
 ## [1.15.0] - 2026-12-28
 
 ### 新增 / Added

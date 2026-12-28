@@ -121,9 +121,13 @@ export const App: React.FC = () => {
     papers: PaperRecord[];
   } | null>(null);
   const [showReaderSkillsMenu, setShowReaderSkillsMenu] = useState(false);
+  const [readerSkillsMenuPos, setReaderSkillsMenuPos] = useState<{ top: number; right: number }>({ top: 46, right: 10 });
   const readerSkillsMenuRef = useRef<HTMLDivElement>(null);
+  const readerSkillsBtnRef = useRef<HTMLButtonElement>(null);
   const [showTopbarMoreMenu, setShowTopbarMoreMenu] = useState(false);
+  const [topbarMoreMenuPos, setTopbarMoreMenuPos] = useState<{ top: number; right: number }>({ top: 46, right: 10 });
   const topbarMoreMenuRef = useRef<HTMLDivElement>(null);
+  const topbarMoreBtnRef = useRef<HTMLButtonElement>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const [translatingTitleIds, setTranslatingTitleIds] = useState<Set<string>>(
@@ -512,25 +516,40 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
+    window.scrollTo(0, 0);
+    if (document.documentElement) document.documentElement.scrollTop = 0;
+    if (document.body) document.body.scrollTop = 0;
+  }, [view, activePaperId, activeNotePath]);
+
+  useEffect(() => {
     if (!showReaderSkillsMenu && !showTopbarMoreMenu) return;
     const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
       if (
         showReaderSkillsMenu &&
-        readerSkillsMenuRef.current &&
-        !readerSkillsMenuRef.current.contains(e.target as Node)
+        !readerSkillsMenuRef.current?.contains(target) &&
+        !readerSkillsBtnRef.current?.contains(target)
       ) {
         setShowReaderSkillsMenu(false);
       }
       if (
         showTopbarMoreMenu &&
-        topbarMoreMenuRef.current &&
-        !topbarMoreMenuRef.current.contains(e.target as Node)
+        !topbarMoreMenuRef.current?.contains(target) &&
+        !topbarMoreBtnRef.current?.contains(target)
       ) {
         setShowTopbarMoreMenu(false);
       }
     };
+    const onResize = () => {
+      setShowReaderSkillsMenu(false);
+      setShowTopbarMoreMenu(false);
+    };
     document.addEventListener('mousedown', onPointerDown);
-    return () => document.removeEventListener('mousedown', onPointerDown);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('resize', onResize);
+    };
   }, [showReaderSkillsMenu, showTopbarMoreMenu]);
 
   const openPaper = useCallback(
@@ -869,114 +888,30 @@ export const App: React.FC = () => {
           <div className="topbar-right">
             {view === 'paper' && activePaper && (
               <>
-                <div ref={readerSkillsMenuRef} className="reader-skills-dropdown-wrap">
-                  <button
-                    className="btn btn-primary btn-sm"
-                    onClick={() => {
-                      setShowTopbarMoreMenu(false);
-                      setShowReaderSkillsMenu((v) => !v);
-                    }}
-                    title="对当前论文运行 AI 科研技能"
-                  >
-                    <Sparkles size={12} />
-                    AI 技能
-                    <ChevronDown size={12} />
-                  </button>
-                  {showReaderSkillsMenu && (
-                    <div className="reader-skills-menu">
-                      <button
-                        type="button"
-                        className="reader-skills-menu-item"
-                        onClick={() =>
-                          handleLaunchSkill('paper-deep-read', [activePaper])
+                <button
+                  ref={readerSkillsBtnRef}
+                  className="btn btn-primary btn-sm"
+                  onClick={() => {
+                    setShowTopbarMoreMenu(false);
+                    setShowReaderSkillsMenu((prev) => {
+                      if (!prev) {
+                        const rect = readerSkillsBtnRef.current?.getBoundingClientRect();
+                        if (rect) {
+                          setReaderSkillsMenuPos({
+                            top: Math.round(rect.bottom + 6),
+                            right: Math.max(8, Math.round(window.innerWidth - rect.right)),
+                          });
                         }
-                      >
-                        <span className="reader-skills-menu-title">精读讲义</span>
-                        <span className="reader-skills-menu-sub">
-                          核心方法、主图与实验拆解
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="reader-skills-menu-item"
-                        onClick={() =>
-                          handleLaunchSkill('paper-critique', [activePaper])
-                        }
-                      >
-                        <span className="reader-skills-menu-title">批判审稿</span>
-                        <span className="reader-skills-menu-sub">
-                          假设漏洞、实验偏差与复现风险
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="reader-skills-menu-item"
-                        onClick={() => handleLaunchSkill('paper-qa', [activePaper])}
-                      >
-                        <span className="reader-skills-menu-title">原文问答</span>
-                        <span className="reader-skills-menu-sub">
-                          按页码核验并沉淀问答
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="reader-skills-menu-item"
-                        onClick={() =>
-                          handleLaunchSkill('paper-compare', [activePaper])
-                        }
-                      >
-                        <span className="reader-skills-menu-title">多篇对比</span>
-                        <span className="reader-skills-menu-sub">
-                          选择其他论文生成对比矩阵
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="reader-skills-menu-item"
-                        onClick={() =>
-                          handleLaunchSkill('idea-evaluator', [activePaper])
-                        }
-                      >
-                        <span className="reader-skills-menu-title">Idea 评估</span>
-                        <span className="reader-skills-menu-sub">
-                          致命缺陷早筛与五维评分
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="reader-skills-menu-item"
-                        onClick={() =>
-                          handleLaunchSkill('academic-writing', [activePaper])
-                        }
-                      >
-                        <span className="reader-skills-menu-title">学术写作</span>
-                        <span className="reader-skills-menu-sub">
-                          起草 Related Work 与论据核查
-                        </span>
-                      </button>
-                      {caps.canUpdateContext && (
-                        <>
-                          <div className="reader-skills-menu-divider" />
-                          <button
-                            type="button"
-                            className="reader-skills-menu-item"
-                            onClick={() => {
-                              setShowReaderSkillsMenu(false);
-                              void handleAttachPapersContext([activePaper]);
-                            }}
-                          >
-                            <span
-                              className="reader-skills-menu-title"
-                              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                            >
-                              <Paperclip size={11} /> 挂载到对话上下文
-                            </span>
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
+                      }
+                      return !prev;
+                    });
+                  }}
+                  title="对当前论文运行 AI 科研技能"
+                >
+                  <Sparkles size={12} />
+                  AI 技能
+                  <ChevronDown size={12} />
+                </button>
 
                 {isWide ? (
                   <>
@@ -1011,53 +946,28 @@ export const App: React.FC = () => {
                     </button>
                   </>
                 ) : (
-                  <div ref={topbarMoreMenuRef} className="reader-skills-dropdown-wrap">
-                    <button
-                      className="btn btn-ghost btn-icon btn-sm"
-                      onClick={() => {
-                        setShowReaderSkillsMenu(false);
-                        setShowTopbarMoreMenu((v) => !v);
-                      }}
-                      title="更多操作"
-                    >
-                      <MoreHorizontal size={14} />
-                    </button>
-                    {showTopbarMoreMenu && (
-                      <div className="topbar-more-menu">
-                        <button
-                          type="button"
-                          className="topbar-more-item"
-                          onClick={() => {
-                            setShowTopbarMoreMenu(false);
-                            setEditingMetaPaper(activePaper);
-                          }}
-                        >
-                          <Pencil size={13} /> 编辑元数据
-                        </button>
-                        <button
-                          type="button"
-                          className="topbar-more-item"
-                          onClick={() => {
-                            setShowTopbarMoreMenu(false);
-                            setShowImport(true);
-                          }}
-                        >
-                          <Plus size={13} /> 导入论文
-                        </button>
-                        <div className="reader-skills-menu-divider" />
-                        <button
-                          type="button"
-                          className="topbar-more-item danger"
-                          onClick={() => {
-                            setShowTopbarMoreMenu(false);
-                            void handleTrashPaper(activePaper);
-                          }}
-                        >
-                          <Trash2 size={13} /> 移入回收站
-                        </button>
-                      </div>
-                    )}
-                  </div>
+                  <button
+                    ref={topbarMoreBtnRef}
+                    className="btn btn-ghost btn-icon btn-sm"
+                    onClick={() => {
+                      setShowReaderSkillsMenu(false);
+                      setShowTopbarMoreMenu((prev) => {
+                        if (!prev) {
+                          const rect = topbarMoreBtnRef.current?.getBoundingClientRect();
+                          if (rect) {
+                            setTopbarMoreMenuPos({
+                              top: Math.round(rect.bottom + 6),
+                              right: Math.max(8, Math.round(window.innerWidth - rect.right)),
+                            });
+                          }
+                        }
+                        return !prev;
+                      });
+                    }}
+                    title="更多操作"
+                  >
+                    <MoreHorizontal size={14} />
+                  </button>
                 )}
               </>
             )}
@@ -1625,6 +1535,129 @@ export const App: React.FC = () => {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {view === 'paper' && activePaper && showReaderSkillsMenu && (
+        <div
+          ref={readerSkillsMenuRef}
+          className="reader-skills-menu"
+          style={{
+            top: readerSkillsMenuPos.top,
+            right: readerSkillsMenuPos.right,
+          }}
+        >
+          <button
+            type="button"
+            className="reader-skills-menu-item"
+            onClick={() => handleLaunchSkill('paper-deep-read', [activePaper])}
+          >
+            <span className="reader-skills-menu-title">精读讲义</span>
+            <span className="reader-skills-menu-sub">核心方法、主图与实验拆解</span>
+          </button>
+          <button
+            type="button"
+            className="reader-skills-menu-item"
+            onClick={() => handleLaunchSkill('paper-critique', [activePaper])}
+          >
+            <span className="reader-skills-menu-title">批判审稿</span>
+            <span className="reader-skills-menu-sub">假设漏洞、实验偏差与复现风险</span>
+          </button>
+          <button
+            type="button"
+            className="reader-skills-menu-item"
+            onClick={() => handleLaunchSkill('paper-qa', [activePaper])}
+          >
+            <span className="reader-skills-menu-title">原文问答</span>
+            <span className="reader-skills-menu-sub">按页码核验并沉淀问答</span>
+          </button>
+          <button
+            type="button"
+            className="reader-skills-menu-item"
+            onClick={() => handleLaunchSkill('paper-compare', [activePaper])}
+          >
+            <span className="reader-skills-menu-title">多篇对比</span>
+            <span className="reader-skills-menu-sub">选择其他论文生成对比矩阵</span>
+          </button>
+          <button
+            type="button"
+            className="reader-skills-menu-item"
+            onClick={() => handleLaunchSkill('idea-evaluator', [activePaper])}
+          >
+            <span className="reader-skills-menu-title">Idea 评估</span>
+            <span className="reader-skills-menu-sub">致命缺陷早筛与五维评分</span>
+          </button>
+          <button
+            type="button"
+            className="reader-skills-menu-item"
+            onClick={() => handleLaunchSkill('academic-writing', [activePaper])}
+          >
+            <span className="reader-skills-menu-title">学术写作</span>
+            <span className="reader-skills-menu-sub">起草 Related Work 与论据核查</span>
+          </button>
+          {caps.canUpdateContext && (
+            <>
+              <div className="reader-skills-menu-divider" />
+              <button
+                type="button"
+                className="reader-skills-menu-item"
+                onClick={() => {
+                  setShowReaderSkillsMenu(false);
+                  void handleAttachPapersContext([activePaper]);
+                }}
+              >
+                <span
+                  className="reader-skills-menu-title"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                >
+                  <Paperclip size={11} /> 挂载到对话上下文
+                </span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {view === 'paper' && activePaper && showTopbarMoreMenu && (
+        <div
+          ref={topbarMoreMenuRef}
+          className="topbar-more-menu"
+          style={{
+            top: topbarMoreMenuPos.top,
+            right: topbarMoreMenuPos.right,
+          }}
+        >
+          <button
+            type="button"
+            className="topbar-more-item"
+            onClick={() => {
+              setShowTopbarMoreMenu(false);
+              setEditingMetaPaper(activePaper);
+            }}
+          >
+            <Pencil size={13} /> 编辑元数据
+          </button>
+          <button
+            type="button"
+            className="topbar-more-item"
+            onClick={() => {
+              setShowTopbarMoreMenu(false);
+              setShowImport(true);
+            }}
+          >
+            <Plus size={13} /> 导入论文
+          </button>
+          <div className="reader-skills-menu-divider" />
+          <button
+            type="button"
+            className="topbar-more-item danger"
+            onClick={() => {
+              setShowTopbarMoreMenu(false);
+              void handleTrashPaper(activePaper);
+            }}
+          >
+            <Trash2 size={13} /> 移入回收站
+          </button>
         </div>
       )}
 

@@ -1353,14 +1353,21 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         `[data-page-num="${clamped}"]`
       );
       if (target) {
+        const containerRect = scrollRef.current.getBoundingClientRect();
+        const targetRect = target.getBoundingClientRect();
+        const pageTopInContainer =
+          scrollRef.current.scrollTop + (targetRect.top - containerRect.top);
         if (typeof yNorm === 'number' && yNorm > 0.02) {
           const offsetWithinPage = Math.max(0, target.offsetHeight * yNorm - 24);
           scrollRef.current.scrollTo({
-            top: Math.max(0, target.offsetTop + offsetWithinPage),
+            top: Math.max(0, pageTopInContainer + offsetWithinPage),
             behavior: 'smooth',
           });
         } else {
-          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          scrollRef.current.scrollTo({
+            top: Math.max(0, pageTopInContainer - 12),
+            behavior: 'smooth',
+          });
         }
       }
       setCurrentPage(clamped);

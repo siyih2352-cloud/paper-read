@@ -438,7 +438,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.15.0',
+    version: '1.15.1',
   });
 
   // ---- UI Resource ----

@@ -36,6 +36,24 @@ import {
   normalizeNoteKind,
 } from '../shared/skills.js';
 import { renderLatexToMathML } from '../shared/latex.js';
+import {
+  stripAnsi,
+  summarizeAiEngine,
+  testAiEngineConnection,
+} from '../server/ai-engine.js';
+import {
+  extractKeywordsFromPageText,
+  generateAutoTagsForPaper,
+  normalizeAndAlignTags,
+  parseAiTagsJson,
+} from '../server/auto-tagger.js';
+import {
+  SkillJobManager,
+  cleanGeneratedMarkdown,
+  extractNoteTitle,
+  parseInterviewQuestionsJson,
+  prepareSkillInterview,
+} from '../server/skill-runner.js';
 
 function createSampleTwoPagePdf(
   page1Content: string,
@@ -1044,6 +1062,9 @@ test('PluginUpdater: semver, checksum verification, atomic tarball install, and 
     assert.equal(reloadedCfg.getPublic().themePreset, 'codex');
     reloadedCfg.update({ themePreset: 'unknown-theme' as 'default' });
     assert.equal(reloadedCfg.getPublic().themePreset, 'default');
+    // Removed legacy 'paper' preset gracefully falls back to 'default'
+    reloadedCfg.update({ themePreset: 'paper' as 'default' });
+    assert.equal(reloadedCfg.getPublic().themePreset, 'default');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1161,16 +1182,21 @@ test('Multi-note bidirectional VaultEngine: categorized notes, many-to-many link
       compareAfterMove.linkedPapers?.some((p) => p.paperId === movedA.paperId)
     );
 
-    // 5. Vault-root asset resolution from notes/deep-read/ to papers/.../assets/regions/
+    // 5. Vault-root asset resolution (including URL-encoded paths) & saveRegionImage caching
     const figDir = path.join(engine.getPaperAbsDir(movedA.paperId), 'assets', 'regions');
     fs.mkdirSync(figDir, { recursive: true });
     fs.writeFileSync(path.join(figDir, 'p1-fig-1.png'), Buffer.from([137, 80, 78, 71]));
     const asset = engine.readAssetDataUri(
       'notes/deep-read',
-      `${movedA.paperId}/assets/regions/p1-fig-1.png`
+      encodeURI(`${movedA.paperId}/assets/regions/p1-fig-1.png`)
     );
     assert.equal(asset.mimeType, 'image/png');
     assert.ok(asset.dataUri.startsWith('data:image/png;base64,'));
+
+    const fakePngDataUri = `data:image/png;base64,${Buffer.alloc(128, 1).toString('base64')}`;
+    const savedReg = engine.saveRegionImage(movedA.paperId, 'p2-fig-1', fakePngDataUri);
+    assert.equal(savedReg.relPath, 'assets/regions/p2-fig-1.png');
+    assert.ok(fs.existsSync(path.join(engine.getPaperAbsDir(movedA.paperId), savedReg.relPath)));
 
     engine.close();
   } finally {
@@ -1334,4 +1360,299 @@ test('Built-in 7 Research Skills & CSP-safe LaTeX-to-MathML renderer', () => {
   assert.ok(inlineHtml.includes('display="inline"'));
   assert.ok(inlineHtml.includes('<msubsup>'));
   assert.ok(inlineHtml.includes('ℝ'));
+});
+
+test('Unified CLI AI Engine & Async SkillJobManager: CLI detection, dynamic /grill-me interview, background note generation & cancellation', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  try {
+    // 1. Create a realistic executable mock subscription CLI (simulates agy -p with stdin)
+    const mockCliPath = path.join(root, 'mock-agy');
+    const mockCliScript = `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  console.log('agy 2.0.0-mock');
+  process.exit(0);
+}
+const promptIdx = args.indexOf('-p');
+const directive = promptIdx >= 0 ? (args[promptIdx + 1] || '') : '';
+const stdin = fs.readFileSync(0, 'utf8');
+if (directive.includes('PaperRead AI Engine OK')) {
+  console.log('PaperRead AI Engine OK');
+  process.exit(0);
+}
+if (directive.includes('strict JSON')) {
+  console.log(JSON.stringify({
+    questions: [
+      {
+        id: 'q1',
+        question: '聚焦 Attention 哪部分推导？',
+        options: ['(推荐) Scaled Dot-Product + Multi-Head 完整推导', '仅看工程实现与复杂度'],
+        multiSelect: false,
+        allowCustom: true
+      },
+      {
+        id: 'q2',
+        question: '实验部分是否需要详细消融表格？',
+        options: ['(推荐) 附完整消融表格', '精简文字总结'],
+        multiSelect: false,
+        allowCustom: true
+      }
+    ]
+  }));
+  process.exit(0);
+}
+const sleepMs = Number(process.env.MOCK_SLEEP_MS || '0');
+setTimeout(() => {
+  const hasPage1 = stdin.includes('#p1');
+  console.log([
+    '\`\`\`markdown',
+    '# Attention 深度精读讲义',
+    '',
+    '## TL;DR',
+    hasPage1 ? '基于原论文 [Attention, p.1](paperread://jump?paper=papers/llm/mock-attn&page=1) 验证。' : 'Missing context',
+    '',
+    '$$\\\\text{Attention}(Q,K,V)=\\\\text{softmax}\\\\left(\\\\frac{QK^\\\\top}{\\\\sqrt{d_k}}\\\\right)V$$',
+    '\`\`\`'
+  ].join('\\n'));
+}, sleepMs);
+`;
+    fs.writeFileSync(mockCliPath, mockCliScript, { mode: 0o755 });
+
+    const cfgStore = new ConfigStore(dataDir);
+    cfgStore.update({
+      aiEngine: {
+        provider: 'agy',
+        cliPaths: { agy: mockCliPath },
+        timeoutSec: 30,
+        autoOpenGeneratedNote: true,
+      },
+    });
+
+    // 2. CLI detection & version probe
+    const summary = summarizeAiEngine(cfgStore.get(), { probeVersions: true });
+    assert.equal(summary.ready, true);
+    assert.equal(summary.activeProvider, 'agy');
+    const agyInfo = summary.detectedClis.find((c) => c.kind === 'agy');
+    assert.equal(agyInfo?.installed, true);
+    assert.equal(agyInfo?.version, 'agy 2.0.0-mock');
+
+    // 3. Connectivity test
+    const conn = await testAiEngineConnection(cfgStore.get(), 'agy');
+    assert.equal(conn.ok, true);
+    assert.ok(conn.reply.includes('PaperRead AI Engine OK'));
+
+    // 4. Seed one paper in Vault and test dynamic /grill-me interview + async job
+    const engine = new VaultEngine(dataDir, vaultPath);
+    const pdfBuf = createSampleTwoPagePdf(
+      'Attention Is All You Need. Scaled Dot-Product Attention.',
+      'Multi-Head Attention ablation results on WMT translation.',
+      { padBytes: 18_000 }
+    );
+    const imp = await engine.importPaper({
+      uploadedPdfBuffer: pdfBuf,
+      uploadedFilename: 'mock-attn.pdf',
+      topic: 'llm',
+      tags: ['transformer'],
+    });
+    assert.ok(imp.paper);
+    const paperId = imp.paper.paperId;
+
+    const interview = await prepareSkillInterview({
+      vault: engine,
+      settings: cfgStore.get(),
+      skillId: 'paper-deep-read',
+      paperIds: [paperId],
+      userInput: '重点解释缩放因子',
+    });
+    assert.equal(interview.questions.length, 2);
+    assert.ok(interview.questions[0].question.includes('Attention'));
+
+    const jobs = new SkillJobManager();
+    const started = jobs.startJob({
+      vault: engine,
+      settings: cfgStore.get(),
+      skillId: 'paper-deep-read',
+      paperIds: [paperId],
+      answers: [
+        {
+          questionId: 'q1',
+          question: interview.questions[0].question,
+          selected: [interview.questions[0].options[0]],
+        },
+      ],
+    });
+    assert.ok(started.jobId);
+
+    // Wait for async job completion
+    let finalJob = jobs.getJob(started.jobId)!;
+    const deadline = Date.now() + 10_000;
+    while (
+      Date.now() < deadline &&
+      finalJob.status !== 'done' &&
+      finalJob.status !== 'failed'
+    ) {
+      await new Promise((r) => setTimeout(r, 80));
+      finalJob = jobs.getJob(started.jobId)!;
+    }
+
+    assert.equal(finalJob.status, 'done', `Unexpected job error: ${finalJob.error}`);
+    assert.ok(finalJob.createdNotePath?.startsWith('notes/deep-read/'));
+    assert.equal(finalJob.createdNoteTitle, 'Attention 深度精读讲义');
+
+    // Verify note was saved with frontmatter, linked to paper, and paper marked done
+    const updatedPaper = engine.getPaper(paperId)!;
+    assert.equal(updatedPaper.linkedNotesCount, 1);
+    assert.equal(updatedPaper.state, 'done');
+    const savedNote = engine.readNote({ notePath: finalJob.createdNotePath! });
+    assert.equal(savedNote.noteKind, 'deep-read');
+    assert.equal(savedNote.linkedPapers?.[0]?.paperId, paperId);
+    assert.ok(savedNote.content.includes('Attention 深度精读讲义'));
+    assert.ok(!savedNote.content.includes('```markdown'));
+
+    // 5. Utility edge-case checks
+    assert.equal(stripAnsi('\x1b[32mOK\x1b[0m'), 'OK');
+    assert.equal(
+      cleanGeneratedMarkdown('```markdown\n---\ntitle: old\n---\n# Clean\nBody\n```'),
+      '# Clean\nBody'
+    );
+    assert.equal(extractNoteTitle('# Hello **World**\nBody', 'Fallback'), 'Hello World');
+    assert.ok(parseInterviewQuestionsJson('not json at all', 'paper-compare').length >= 1);
+
+    // 6. Verify cancellation aborts running subprocess cleanly
+    const slowCliPath = path.join(root, 'slow-agy');
+    fs.writeFileSync(
+      slowCliPath,
+      '#!/usr/bin/env node\nsetTimeout(() => console.log("# Done"), 30000);\n',
+      { mode: 0o755 }
+    );
+    cfgStore.update({ aiEngine: { cliPaths: { agy: slowCliPath } } });
+    const slowJob = jobs.startJob({
+      vault: engine,
+      settings: cfgStore.get(),
+      skillId: 'paper-critique',
+      paperIds: [paperId],
+    });
+    const cancelled = jobs.cancelJob(slowJob.jobId);
+    assert.equal(cancelled?.status, 'cancelled');
+
+    engine.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Auto-tagger: keyword extraction, Vault tag alignment, AI tier & zero-cost fallback', async () => {
+  // 1. Page-1 keyword extraction (EN + ZH)
+  const kwEn = extractKeywordsFromPageText(
+    'Abstract\nWe study airway mucus plugs.\nKeywords: Mucus Plugs, Type-2 Inflammation; Asthma, Single-Cell RNA-seq\n1. Introduction\n'
+  );
+  assert.deepEqual(kwEn, [
+    'Mucus Plugs',
+    'Type-2 Inflammation',
+    'Asthma',
+    'Single-Cell RNA-seq',
+  ]);
+
+  const kwZh = extractKeywordsFromPageText(
+    '摘要：本文提出一种高效稀疏注意力机制。\n关键词：大语言模型；KV Cache；长上下文\n1 引言'
+  );
+  assert.deepEqual(kwZh, ['大语言模型', 'KV Cache', '长上下文']);
+
+  // 2. Vault tag alignment (case-insensitive reuse + stop-word filtering + dedup)
+  const aligned = normalizeAndAlignTags(
+    ['Deep Learning', 'rag', 'KV-Cache', 'Research', 'kv-cache', '哮喘', '论文'],
+    ['RAG', 'Transformer', '哮喘'],
+    4
+  );
+  assert.deepEqual(aligned, ['RAG', 'KV-Cache', '哮喘']);
+
+  // 3. JSON parser tolerance
+  assert.deepEqual(
+    parseAiTagsJson('```json\n{"tags": ["Attention", "Transformer", "序列建模"]}\n```'),
+    ['Attention', 'Transformer', '序列建模']
+  );
+
+  // 4. End-to-end Tier 1 (mock AI CLI) and Tier 2 (PDF Keywords fallback)
+  const { root, dataDir, vaultPath } = makeTempWorkspace();
+  try {
+    const engine = new VaultEngine(dataDir, vaultPath);
+    await engine.rescan();
+
+    // Seed an existing paper with a Vault tag to verify reuse
+    const pdfSeed = createSampleTwoPagePdf(
+      'Seed Paper on Sparse Attention',
+      'Page 2 seed details'
+    );
+    await engine.importPaper({
+      uploadedPdfBuffer: pdfSeed,
+      uploadedFilename: 'seed.pdf',
+      topic: 'llm',
+      tags: ['Transformer'],
+    });
+
+    const pdfTarget = createSampleTwoPagePdf('', 'Page 2 decoding analysis', {
+      customStream1: [
+        'BT /F1 18 Tf 72 720 Td (Efficient Long Context Decoding) Tj ET',
+        'BT /F1 11 Tf 72 680 Td (Keywords: kv-cache, Speculative Decoding, Long Context) Tj ET',
+      ].join('\n'),
+    });
+    const imp = await engine.importPaper({
+      uploadedPdfBuffer: pdfTarget,
+      uploadedFilename: 'long-context.pdf',
+      topic: 'llm',
+    });
+    assert.ok(imp.paper);
+
+    const cfgStore = new ConfigStore(dataDir);
+    assert.equal(cfgStore.get().autoTagOnImport, true);
+
+    // Tier 1: Mock AI CLI returns tags aligning with existing Vault tag 'Transformer'
+    const mockCli = path.join(root, 'mock-tag-cli');
+    fs.writeFileSync(
+      mockCli,
+      [
+        '#!/usr/bin/env node',
+        'const fs = require("node:fs");',
+        'fs.readFileSync(0, "utf8");',
+        'process.stdout.write(JSON.stringify({ tags: ["transformer", "KV-Cache", "长上下文"] }));',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    cfgStore.update({
+      aiEngine: {
+        provider: 'agy',
+        cliPaths: { agy: mockCli },
+        useTranslationApiFallback: false,
+      },
+    });
+    const aiRes = await generateAutoTagsForPaper({
+      vault: engine,
+      settings: cfgStore.get(),
+      paper: imp.paper,
+    });
+    assert.deepEqual(aiRes.tags, ['Transformer', 'KV-Cache', '长上下文']);
+    assert.ok(aiRes.source.length > 0 && aiRes.source !== 'metadata');
+
+    // Tier 2: Disable AI engine -> falls back cleanly to PDF page 1 Keywords
+    cfgStore.update({
+      aiEngine: {
+        provider: 'ollama',
+        ollama: { baseUrl: 'http://127.0.0.1:1', model: '' },
+        useTranslationApiFallback: false,
+      },
+    });
+    const metaRes = await generateAutoTagsForPaper({
+      vault: engine,
+      settings: cfgStore.get(),
+      paper: imp.paper,
+    });
+    assert.equal(metaRes.source, 'metadata');
+    assert.ok(metaRes.tags.includes('kv-cache'));
+    assert.ok(metaRes.tags.includes('Speculative Decoding'));
+
+    engine.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

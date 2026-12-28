@@ -64,7 +64,10 @@ try {
   fs.copyFileSync(path.join(projectRoot, 'package.json'), path.join(stageRoot, 'package.json'));
 
   // 4. Copy only production runtime dependencies into stageRoot/node_modules
-  const prodDeps = collectProductionDeps();
+  // Skip platform-specific @napi-rs/canvas* (unused by Node text extraction; UI renders in browser)
+  const prodDeps = collectProductionDeps().filter(
+    (rel) => !rel.startsWith('@napi-rs/canvas') && rel !== '@napi-rs'
+  );
   const nmSrc = path.join(projectRoot, 'node_modules');
   const nmDst = path.join(stageRoot, 'node_modules');
   fs.mkdirSync(nmDst, { recursive: true });
@@ -75,6 +78,30 @@ try {
       copyRecursive(src, dst);
     }
   }
+
+  // 4b. Stability-safe pruning: remove ONLY verified non-runtime files (sourcemaps, .d.ts, unused pdfjs-dist browser bundles)
+  // Strictly preserves pdfjs-dist/legacy/build/, cmaps/, and standard_fonts/ for full CJK/PDF text fidelity.
+  const pdfjsDst = path.join(nmDst, 'pdfjs-dist');
+  for (const unusedSub of ['web', 'build', 'image_decoders', 'wasm', path.join('legacy', 'web'), path.join('legacy', 'image_decoders')]) {
+    fs.rmSync(path.join(pdfjsDst, unusedSub), { recursive: true, force: true });
+  }
+  const pruneNonRuntimeFiles = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        pruneNonRuntimeFiles(full);
+      } else if (
+        entry.name.endsWith('.map') ||
+        entry.name.endsWith('.d.ts') ||
+        entry.name.endsWith('.d.mts') ||
+        entry.name.endsWith('.d.cts')
+      ) {
+        fs.rmSync(full, { force: true });
+      }
+    }
+  };
+  pruneNonRuntimeFiles(nmDst);
 
   // 5. Ensure launcher is executable
   const launcher = path.join(stageRoot, 'bin', 'paper-read-server');

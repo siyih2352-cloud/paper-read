@@ -21,7 +21,7 @@ export type ResearchSkillId =
 
 export type TitleDisplayMode = 'original' | 'translated' | 'bilingual';
 
-export type ThemePreset = 'default' | 'claude' | 'codex' | 'linear' | 'paper';
+export type ThemePreset = 'default' | 'claude' | 'codex' | 'linear';
 
 export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink';
 
@@ -246,6 +246,89 @@ export interface UpdateConfig {
   lastCheckedAt?: string;
 }
 
+export type CliEngineKind = 'agy' | 'claude' | 'codex' | 'gemini';
+
+export type AiEngineProvider = 'auto' | CliEngineKind | 'openai' | 'ollama';
+
+export interface CliBinaryStatus {
+  kind: CliEngineKind;
+  label: string;
+  subscriptionHint: string;
+  installed: boolean;
+  resolvedPath: string;
+  version?: string;
+  installCmd: string;
+  loginCmd: string;
+  loginHint: string;
+}
+
+export interface CliInstallJobStatus {
+  kind: CliEngineKind;
+  status: 'idle' | 'running' | 'done' | 'failed' | 'cancelled';
+  progress: number; // 0..100
+  stageMessage: string;
+  logTail: string;
+  startedAt?: string;
+  completedAt?: string;
+  error?: string;
+}
+
+export interface AiEngineConfig {
+  provider: AiEngineProvider;
+  cliPaths: Partial<Record<CliEngineKind, string>>;
+  cliModels: Partial<Record<CliEngineKind, string>>;
+  timeoutSec: number;
+  autoOpenGeneratedNote: boolean;
+  useTranslationApiFallback: boolean;
+  openai: {
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+  };
+  ollama: {
+    baseUrl: string;
+    model: string;
+  };
+}
+
+export interface AiEngineSummary {
+  ready: boolean;
+  activeProvider: string;
+  activeLabel: string;
+  detectedClis: CliBinaryStatus[];
+}
+
+export interface SkillInterviewQuestion {
+  id: string;
+  question: string;
+  options: string[];
+  multiSelect?: boolean;
+  allowCustom?: boolean;
+}
+
+export interface SkillInterviewAnswer {
+  questionId: string;
+  question: string;
+  selected: string[];
+  customText?: string;
+}
+
+export interface SkillJobStatus {
+  jobId: string;
+  skillId: ResearchSkillId;
+  skillTitleZh: string;
+  paperIds: string[];
+  status: 'preparing' | 'generating' | 'saving' | 'done' | 'failed' | 'cancelled';
+  providerUsed?: string;
+  stageMessage: string;
+  startedAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  createdNotePath?: string;
+  createdNoteTitle?: string;
+  error?: string;
+}
+
 export interface UpdateStatus {
   currentVersion: string;
   autoUpdate: boolean;
@@ -275,19 +358,29 @@ export interface PluginSettings {
   vaultPath: string;
   defaultTopic: string;
   translation: TranslationConfig;
+  aiEngine: AiEngineConfig;
   parser: ParserConfig;
   easyscholar: EasyScholarConfig;
   update: UpdateConfig;
   translationFontSize?: number;
   titleDisplayMode?: TitleDisplayMode;
   themePreset?: ThemePreset;
+  autoTagOnImport?: boolean;
   lastOpenedPaperId?: string;
   lastOpenedPage?: number;
 }
 
 export interface PublicPluginSettings
-  extends Omit<PluginSettings, 'translation' | 'parser' | 'easyscholar'> {
+  extends Omit<PluginSettings, 'translation' | 'aiEngine' | 'parser' | 'easyscholar'> {
   translation: Omit<TranslationConfig, 'openai'> & {
+    openai: {
+      baseUrl: string;
+      apiKeyMasked: string;
+      hasApiKey: boolean;
+      model: string;
+    };
+  };
+  aiEngine: Omit<AiEngineConfig, 'openai'> & {
     openai: {
       baseUrl: string;
       apiKeyMasked: string;
@@ -347,6 +440,7 @@ export interface BootstrapPayload {
   trashCount: number;
   duplicateGroupCount: number;
   updateStatus?: UpdateStatus;
+  aiEngineSummary?: AiEngineSummary;
   activeCommand?: {
     paperId?: string;
     notePath?: string;

@@ -2,10 +2,14 @@ import React, { useEffect, useState } from 'react';
 import {
   Blocks,
   Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
   Download,
   ExternalLink,
   Languages,
   Loader2,
+  LogIn,
   Palette,
   RefreshCw,
   SlidersHorizontal,
@@ -13,7 +17,11 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiEngineProvider,
+  AiEngineSummary,
   BilibiliTranslateModel,
+  CliEngineKind,
+  CliInstallJobStatus,
   JournalMetrics,
   PublicPluginSettings,
   ThemePreset,
@@ -25,14 +33,14 @@ import type {
 import type { PaperReadHostBridge } from '../lib/mcp';
 import { THEME_PRESETS } from '../lib/themes';
 
-export type SettingsTab = 'general' | 'appearance' | 'translation' | 'services';
+export type SettingsTab = 'general' | 'appearance' | 'ai_engine' | 'translation' | 'services';
 
 interface SettingsModalProps {
   settings: PublicPluginSettings;
   initialTab?: SettingsTab;
   bridge: PaperReadHostBridge;
   onClose: () => void;
-  onSaved: (next: PublicPluginSettings) => void;
+  onSaved: (next: PublicPluginSettings, engineSummary?: AiEngineSummary) => void;
   onThemePresetChange?: (preset: ThemePreset) => void;
   onTitleDisplayModeChange?: (mode: TitleDisplayMode) => void;
   onTranslationFontSizeChange?: (size: number) => void;
@@ -77,6 +85,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [vaultPath, setVaultPath] = useState(settings.vaultPath);
   const [defaultTopic, setDefaultTopic] = useState(settings.defaultTopic);
+  const [autoTagOnImport, setAutoTagOnImport] = useState(
+    settings.autoTagOnImport !== false
+  );
 
   // Appearance (live preview + immediate persist)
   const [themePreset, setThemePreset] = useState<ThemePreset>(
@@ -100,6 +111,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     obs.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
     return () => obs.disconnect();
   }, []);
+
+  // AI Engine (Subscription CLIs + OpenAI/Ollama)
+  const [aiProvider, setAiProvider] = useState<AiEngineProvider>(
+    settings.aiEngine?.provider || 'auto'
+  );
+  const [cliPaths, setCliPaths] = useState<Partial<Record<CliEngineKind, string>>>(
+    () => ({ ...(settings.aiEngine?.cliPaths || {}) })
+  );
+  const [cliModels, setCliModels] = useState<Partial<Record<CliEngineKind, string>>>(
+    () => ({ ...(settings.aiEngine?.cliModels || {}) })
+  );
+  const [aiTimeoutSec, setAiTimeoutSec] = useState<number>(
+    settings.aiEngine?.timeoutSec ?? 240
+  );
+  const [autoOpenGeneratedNote, setAutoOpenGeneratedNote] = useState<boolean>(
+    settings.aiEngine?.autoOpenGeneratedNote !== false
+  );
+  const [useTranslationApiFallback, setUseTranslationApiFallback] = useState<boolean>(
+    settings.aiEngine?.useTranslationApiFallback !== false
+  );
+  const [aiOpenaiBaseUrl, setAiOpenaiBaseUrl] = useState(
+    settings.aiEngine?.openai?.baseUrl || 'https://api.openai.com/v1'
+  );
+  const [aiOpenaiApiKey, setAiOpenaiApiKey] = useState('');
+  const [clearAiOpenaiKey, setClearAiOpenaiKey] = useState(false);
+  const [aiOpenaiModel, setAiOpenaiModel] = useState(
+    settings.aiEngine?.openai?.model || 'gpt-4o'
+  );
+  const [aiOllamaBaseUrl, setAiOllamaBaseUrl] = useState(
+    settings.aiEngine?.ollama?.baseUrl || 'http://127.0.0.1:11434'
+  );
+  const [aiOllamaModel, setAiOllamaModel] = useState(
+    settings.aiEngine?.ollama?.model || ''
+  );
+  const [engineSummary, setEngineSummary] = useState<AiEngineSummary | null>(null);
+  const [detectingClis, setDetectingClis] = useState(false);
+  const [testingEngine, setTestingEngine] = useState(false);
+  const [engineTestResult, setEngineTestResult] = useState<string | null>(null);
+  const [showAdvancedEngine, setShowAdvancedEngine] = useState(false);
+  const [cliInstallJobs, setCliInstallJobs] = useState<
+    Partial<Record<CliEngineKind, CliInstallJobStatus>>
+  >({});
+  const [loginFeedback, setLoginFeedback] = useState<string | null>(null);
 
   // Translation
   const [provider, setProvider] = useState(settings.translation.provider);
@@ -173,6 +227,150 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       cancelled = true;
     };
   }, [activeTab, bridge]);
+
+  const refreshCliDetection = async () => {
+    setDetectingClis(true);
+    try {
+      const res = await bridge.callTool<{ summary: AiEngineSummary }>(
+        'app_detect_ai_engines',
+        { probe_versions: true }
+      );
+      if (res?.summary) setEngineSummary(res.summary);
+    } catch {
+      // ignore
+    } finally {
+      setDetectingClis(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab !== 'ai_engine') return;
+    void refreshCliDetection();
+    bridge
+      .callTool<{ statuses: Record<CliEngineKind, CliInstallJobStatus> }>(
+        'app_poll_cli_install',
+        {}
+      )
+      .then((res) => {
+        if (res?.statuses) setCliInstallJobs(res.statuses);
+      })
+      .catch(() => {});
+  }, [activeTab]);
+
+  // Poll active CLI install jobs for real-time progress bar
+  const hasRunningCliInstall = Object.values(cliInstallJobs).some(
+    (j) => j?.status === 'running'
+  );
+
+  useEffect(() => {
+    if (activeTab !== 'ai_engine' || !hasRunningCliInstall) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await bridge.callTool<{
+          statuses: Record<CliEngineKind, CliInstallJobStatus>;
+        }>('app_poll_cli_install', {});
+        if (res?.statuses) {
+          setCliInstallJobs(res.statuses);
+          const anyDone = Object.values(res.statuses).some(
+            (j) => j?.status === 'done'
+          );
+          if (anyDone) {
+            void refreshCliDetection();
+          }
+        }
+      } catch {
+        // retry next tick
+      }
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [activeTab, hasRunningCliInstall, bridge]);
+
+  const handleStartCliInstall = async (kind: CliEngineKind) => {
+    setError(null);
+    setLoginFeedback(null);
+    try {
+      const res = await bridge.callTool<{ job: CliInstallJobStatus }>(
+        'app_start_cli_install',
+        { kind }
+      );
+      if (res?.job) {
+        setCliInstallJobs((prev) => ({ ...prev, [kind]: res.job }));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCancelCliInstall = async (kind: CliEngineKind) => {
+    try {
+      const res = await bridge.callTool<{ job: CliInstallJobStatus }>(
+        'app_cancel_cli_install',
+        { kind }
+      );
+      if (res?.job) {
+        setCliInstallJobs((prev) => ({ ...prev, [kind]: res.job }));
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleOpenCliLogin = async (kind: CliEngineKind) => {
+    setLoginFeedback(null);
+    try {
+      const res = await bridge.callTool<{
+        launched: boolean;
+        command: string;
+        message: string;
+      }>('app_open_cli_login', { kind });
+      if (res?.message) setLoginFeedback(res.message);
+    } catch (err) {
+      setLoginFeedback(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleTestAiEngine = async () => {
+    setTestingEngine(true);
+    setEngineTestResult(null);
+    setError(null);
+    try {
+      const aiOpenaiPatch: Record<string, string> = {
+        baseUrl: aiOpenaiBaseUrl,
+        model: aiOpenaiModel,
+      };
+      if (clearAiOpenaiKey) aiOpenaiPatch.apiKey = '';
+      else if (aiOpenaiApiKey.trim()) aiOpenaiPatch.apiKey = aiOpenaiApiKey.trim();
+
+      await bridge.callTool('app_update_settings', {
+        aiEngine: {
+          provider: aiProvider,
+          cliPaths,
+          cliModels,
+          timeoutSec: aiTimeoutSec,
+          autoOpenGeneratedNote,
+          useTranslationApiFallback,
+          openai: aiOpenaiPatch,
+          ollama: { baseUrl: aiOllamaBaseUrl, model: aiOllamaModel },
+        },
+      });
+      const res = await bridge.callTool<{
+        ok: boolean;
+        providerLabel: string;
+        reply: string;
+        elapsedMs: number;
+      }>('app_test_ai_engine', { provider: aiProvider });
+      setEngineTestResult(
+        `✓ ${res.providerLabel}（${(res.elapsedMs / 1000).toFixed(1)}s）`
+      );
+      await refreshCliDetection();
+    } catch (err) {
+      setEngineTestResult(
+        `✗ ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setTestingEngine(false);
+    }
+  };
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
@@ -301,29 +499,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (clearEasyScholarKey) easyscholarPatch.secretKey = '';
       else if (easyScholarKey.trim()) easyscholarPatch.secretKey = easyScholarKey.trim();
 
-      const res = await bridge.callTool<{ settings: PublicPluginSettings }>(
-        'app_update_settings',
-        {
-          vaultPath,
-          defaultTopic,
-          themePreset,
-          titleDisplayMode,
-          translationFontSize,
-          translation: {
-            provider,
-            targetLang,
-            bilibiliModel,
-            openai: openaiPatch,
-            ollama: { baseUrl: ollamaBaseUrl, model: ollamaModel },
-          },
-          parser: parserPatch,
-          ...(Object.keys(easyscholarPatch).length > 0
-            ? { easyscholar: easyscholarPatch }
-            : {}),
-          update: { autoUpdate, githubProxy: githubProxy.trim() },
-        }
-      );
-      onSaved(res.settings);
+      const aiOpenaiPatch: Record<string, string> = {
+        baseUrl: aiOpenaiBaseUrl,
+        model: aiOpenaiModel,
+      };
+      if (clearAiOpenaiKey) aiOpenaiPatch.apiKey = '';
+      else if (aiOpenaiApiKey.trim()) aiOpenaiPatch.apiKey = aiOpenaiApiKey.trim();
+
+      const res = await bridge.callTool<{
+        settings: PublicPluginSettings;
+        aiEngineSummary?: AiEngineSummary;
+      }>('app_update_settings', {
+        vaultPath,
+        defaultTopic,
+        autoTagOnImport,
+        themePreset,
+        titleDisplayMode,
+        translationFontSize,
+        translation: {
+          provider,
+          targetLang,
+          bilibiliModel,
+          openai: openaiPatch,
+          ollama: { baseUrl: ollamaBaseUrl, model: ollamaModel },
+        },
+        aiEngine: {
+          provider: aiProvider,
+          cliPaths,
+          cliModels,
+          timeoutSec: aiTimeoutSec,
+          autoOpenGeneratedNote,
+          useTranslationApiFallback,
+          openai: aiOpenaiPatch,
+          ollama: { baseUrl: aiOllamaBaseUrl, model: aiOllamaModel },
+        },
+        parser: parserPatch,
+        ...(Object.keys(easyscholarPatch).length > 0
+          ? { easyscholar: easyscholarPatch }
+          : {}),
+        update: { autoUpdate, githubProxy: githubProxy.trim() },
+      });
+      onSaved(res.settings, res.aiEngineSummary);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -363,6 +579,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => setActiveTab('appearance')}
             >
               <Palette size={12} /> 外观
+            </button>
+            <button
+              type="button"
+              className={activeTab === 'ai_engine' ? 'active' : ''}
+              onClick={() => setActiveTab('ai_engine')}
+            >
+              <Cpu size={12} /> AI 引擎
             </button>
             <button
               type="button"
@@ -409,12 +632,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                     </div>
                   </div>
+                  <div className="settings-switch-row">
+                    <span>导入论文时自动生成标签（优先复用已有标签）</span>
+                    <ToggleSwitch
+                      checked={autoTagOnImport}
+                      onChange={setAutoTagOnImport}
+                      ariaLabel="导入论文时自动生成标签"
+                    />
+                  </div>
                 </div>
 
                 <div className="settings-card">
                   <div className="settings-card-head">
                     <span>自动更新</span>
-                    <span className="badge">v{updateStatus?.currentVersion || '1.12.0'}</span>
+                    <span className="badge">v{updateStatus?.currentVersion || '1.15.0'}</span>
                   </div>
 
                   <div className="settings-switch-row">
@@ -672,6 +903,294 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </button>
                     </div>
                   </div>
+                </div>
+              </>
+            )}
+
+            {activeTab === 'ai_engine' && (
+              <>
+                {/* Compact Engine Selector Row */}
+                <div className="settings-card">
+                  <div className="ai-engine-top-row">
+                    <select
+                      className="select"
+                      style={{ flex: 1, minWidth: 160 }}
+                      value={aiProvider}
+                      onChange={(e) => setAiProvider(e.target.value as AiEngineProvider)}
+                    >
+                      <option value="auto">自动选择（优先订阅 CLI）</option>
+                      <option value="agy">Antigravity CLI</option>
+                      <option value="claude">Claude Code</option>
+                      <option value="codex">Codex CLI</option>
+                      <option value="gemini">Gemini CLI</option>
+                      <option value="openai">OpenAI API</option>
+                      <option value="ollama">Ollama</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={testingEngine}
+                      onClick={handleTestAiEngine}
+                    >
+                      {testingEngine ? <Loader2 size={12} className="spin" /> : '测试'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon btn-sm"
+                      disabled={detectingClis}
+                      onClick={refreshCliDetection}
+                      title="重新检测"
+                    >
+                      <RefreshCw size={12} className={detectingClis ? 'spin' : ''} />
+                    </button>
+                  </div>
+
+                  {(engineTestResult || loginFeedback) && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: engineTestResult?.startsWith('✗')
+                          ? 'var(--danger)'
+                          : 'var(--success)',
+                      }}
+                    >
+                      {engineTestResult || loginFeedback}
+                    </div>
+                  )}
+                </div>
+
+                {/* Clean 4-row Subscription CLI List */}
+                <div className="settings-card" style={{ gap: 6 }}>
+                  <div className="settings-card-head">
+                    <span>订阅 CLI</span>
+                    <span
+                      className={`badge ${engineSummary?.ready ? 'badge-done' : ''}`}
+                    >
+                      {engineSummary?.ready ? engineSummary.activeLabel : '未就绪'}
+                    </span>
+                  </div>
+
+                  <div className="cli-compact-list">
+                    {(engineSummary?.detectedClis || []).map((cli) => {
+                      const installJob = cliInstallJobs[cli.kind];
+                      const isInstalling = installJob?.status === 'running';
+                      return (
+                        <div key={cli.kind} className="cli-compact-row">
+                          <div className="cli-compact-main">
+                            <span
+                              className={`status-dot ${
+                                cli.installed ? 'ready' : isInstalling ? 'busy' : ''
+                              }`}
+                            />
+                            <span className="cli-compact-name">{cli.label}</span>
+                            <span className="cli-compact-sub">{cli.subscriptionHint}</span>
+                            <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 5 }}>
+                              {isInstalling ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  style={{ color: 'var(--danger)' }}
+                                  onClick={() => handleCancelCliInstall(cli.kind)}
+                                >
+                                  取消
+                                </button>
+                              ) : cli.installed ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => handleOpenCliLogin(cli.kind)}
+                                  title="打开终端完成订阅授权登录"
+                                >
+                                  <LogIn size={11} /> 去登录
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() => handleStartCliInstall(cli.kind)}
+                                >
+                                  <Download size={11} /> 安装
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {isInstalling && installJob && (
+                            <div className="cli-progress-wrap">
+                              <div className="cli-progress-track">
+                                <div
+                                  className="cli-progress-fill"
+                                  style={{ width: `${Math.max(8, installJob.progress)}%` }}
+                                />
+                              </div>
+                              <div className="cli-progress-meta">
+                                <span>{installJob.stageMessage}</span>
+                                <span>{installJob.progress}%</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {installJob?.status === 'failed' && installJob.error && (
+                            <div style={{ fontSize: 11, color: 'var(--danger)' }}>
+                              {installJob.error}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Collapsible Advanced Configuration */}
+                <div className="settings-card">
+                  <button
+                    type="button"
+                    className="settings-advanced-toggle"
+                    onClick={() => setShowAdvancedEngine((v) => !v)}
+                  >
+                    <span>高级配置（模型 / 路径 / API / Ollama）</span>
+                    {showAdvancedEngine ? (
+                      <ChevronDown size={13} />
+                    ) : (
+                      <ChevronRight size={13} />
+                    )}
+                  </button>
+
+                  {showAdvancedEngine && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 4 }}>
+                      <div className="settings-switch-row">
+                        <span>生成完成后自动打开笔记</span>
+                        <ToggleSwitch
+                          checked={autoOpenGeneratedNote}
+                          onChange={setAutoOpenGeneratedNote}
+                        />
+                      </div>
+
+                      <div className="settings-switch-row">
+                        <span>复用「翻译」页 API 配置</span>
+                        <ToggleSwitch
+                          checked={useTranslationApiFallback}
+                          onChange={setUseTranslationApiFallback}
+                        />
+                      </div>
+
+                      <div className="form-grid-2">
+                        <div>
+                          <label className="field-label">超时（秒）</label>
+                          <input
+                            className="input"
+                            type="number"
+                            min={30}
+                            max={900}
+                            value={aiTimeoutSec}
+                            onChange={(e) =>
+                              setAiTimeoutSec(
+                                Math.max(30, Math.min(900, Number(e.target.value) || 240))
+                              )
+                            }
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">OpenAI 推理模型</label>
+                          <input
+                            className="input"
+                            value={aiOpenaiModel}
+                            onChange={(e) => setAiOpenaiModel(e.target.value)}
+                            placeholder="gpt-4o"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-grid-2">
+                        <div>
+                          <label className="field-label">OpenAI Base URL</label>
+                          <input
+                            className="input"
+                            value={aiOpenaiBaseUrl}
+                            onChange={(e) => setAiOpenaiBaseUrl(e.target.value)}
+                            placeholder="https://api.openai.com/v1"
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">OpenAI API Key</label>
+                          <input
+                            className="input"
+                            type="password"
+                            value={aiOpenaiApiKey}
+                            onChange={(e) => {
+                              setAiOpenaiApiKey(e.target.value);
+                              setClearAiOpenaiKey(false);
+                            }}
+                            placeholder={
+                              settings.aiEngine?.openai?.hasApiKey
+                                ? settings.aiEngine.openai.apiKeyMasked
+                                : 'sk-...'
+                            }
+                          />
+                        </div>
+                      </div>
+
+                      {settings.aiEngine?.openai?.hasApiKey && (
+                        <div className="settings-switch-row">
+                          <span style={{ color: 'var(--text-2)' }}>清除引擎 API Key</span>
+                          <ToggleSwitch
+                            checked={clearAiOpenaiKey}
+                            onChange={setClearAiOpenaiKey}
+                          />
+                        </div>
+                      )}
+
+                      <div className="form-grid-2">
+                        <div>
+                          <label className="field-label">Ollama URL</label>
+                          <input
+                            className="input"
+                            value={aiOllamaBaseUrl}
+                            onChange={(e) => setAiOllamaBaseUrl(e.target.value)}
+                            placeholder="http://127.0.0.1:11434"
+                          />
+                        </div>
+                        <div>
+                          <label className="field-label">Ollama 模型</label>
+                          <input
+                            className="input"
+                            value={aiOllamaModel}
+                            onChange={(e) => setAiOllamaModel(e.target.value)}
+                            placeholder="qwen2.5:14b"
+                          />
+                        </div>
+                      </div>
+
+                      {(engineSummary?.detectedClis || []).map((cli) => (
+                        <div key={cli.kind} className="form-grid-2">
+                          <input
+                            className="input"
+                            style={{ height: 26, fontSize: 11.5 }}
+                            value={cliPaths[cli.kind] || ''}
+                            onChange={(e) =>
+                              setCliPaths((prev) => ({
+                                ...prev,
+                                [cli.kind]: e.target.value,
+                              }))
+                            }
+                            placeholder={`${cli.kind} 自定义路径`}
+                          />
+                          <input
+                            className="input"
+                            style={{ height: 26, fontSize: 11.5 }}
+                            value={cliModels[cli.kind] || ''}
+                            onChange={(e) =>
+                              setCliModels((prev) => ({
+                                ...prev,
+                                [cli.kind]: e.target.value,
+                              }))
+                            }
+                            placeholder={`${cli.kind} 指定模型`}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </>
             )}

@@ -104,27 +104,6 @@ export const THEME_PRESETS: ThemePresetDefinition[] = [
       accentFg: '#ffffff',
     },
   },
-  {
-    id: 'paper',
-    name: '护眼墨纸',
-    subtitle: '低眩光宣纸 · 墨绿舒读',
-    light: {
-      bg1: '#f7f4ec',
-      bg2: '#efeae0',
-      border: '#dad4c5',
-      text: '#232622',
-      accent: '#2e6f5e',
-      accentFg: '#ffffff',
-    },
-    dark: {
-      bg1: '#171b18',
-      bg2: '#1f2521',
-      border: '#2f3831',
-      text: '#e8ece7',
-      accent: '#4ca98e',
-      accentFg: '#0e1714',
-    },
-  },
 ];
 
 export function applyThemePreset(preset?: ThemePreset): void {

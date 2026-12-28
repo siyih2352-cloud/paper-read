@@ -8,18 +8,24 @@ import {
   CheckSquare,
   Circle,
   Clock,
+  Columns3,
+  Compass,
   CopyCheck,
+  FilePenLine,
   FileText,
   Folder,
   FolderInput,
   FolderPlus,
   Hash,
   Languages,
+  Lightbulb,
   Loader2,
+  MessageCircleQuestion,
   Paperclip,
   Pencil,
   Plus,
   RefreshCw,
+  Scale,
   Search,
   Settings,
   Sparkles,
@@ -124,6 +130,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [ftsHits, setFtsHits] = useState<SearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [rescanning, setRescanning] = useState(false);
+  const [autoTaggingBatch, setAutoTaggingBatch] = useState(false);
   const [newNoteTitle, setNewNoteTitle] = useState('');
   const [newNoteKind, setNewNoteKind] = useState<NoteKind>('general');
   const [creatingNote, setCreatingNote] = useState(false);
@@ -320,6 +327,33 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       await onRescan();
     } finally {
       setRescanning(false);
+    }
+  };
+
+  const untaggedCount = useMemo(
+    () => papers.filter((p) => p.tags.length === 0).length,
+    [papers]
+  );
+
+  const handleBatchAutoTag = async () => {
+    if (autoTaggingBatch || untaggedCount === 0) return;
+    setAutoTaggingBatch(true);
+    try {
+      const res = await bridge.callTool<{
+        totalTargeted: number;
+        updatedCount: number;
+      }>('app_auto_tag_papers', { limit: 30 });
+      await onFoldersChanged?.(
+        res.updatedCount > 0
+          ? `已自动为 ${res.updatedCount} 篇论文补齐标签`
+          : '未能为无标签论文提取到新标签，请检查 AI 引擎或论文摘要'
+      );
+    } catch (err) {
+      await onFoldersChanged?.(
+        `自动补标失败：${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setAutoTaggingBatch(false);
     }
   };
 
@@ -596,25 +630,50 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             )}
           </div>
 
-          {allTags.length > 0 && (
+          {(allTags.length > 0 || untaggedCount > 0) && (
             <div>
-              <div className="sidebar-section-title">标签</div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '0 6px' }}>
-                {allTags.map((tag) => (
+              <div className="sidebar-section-title">
+                <span>标签</span>
+                {untaggedCount > 0 && (
                   <button
-                    key={tag}
-                    className={`badge ${selectedTag === tag ? 'badge-reading' : ''}`}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => {
-                      setSection('papers');
-                      setSelectedTag(selectedTag === tag ? '' : tag);
-                      setFtsHits(null);
-                    }}
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ height: 20, padding: '0 5px', fontSize: 10.5, textTransform: 'none' }}
+                    disabled={autoTaggingBatch}
+                    onClick={handleBatchAutoTag}
+                    title={`为 ${untaggedCount} 篇无标签论文自动补齐标签`}
                   >
-                    <Hash size={10} /> {tag}
+                    {autoTaggingBatch ? (
+                      <Loader2 size={10} className="spin" />
+                    ) : (
+                      <Sparkles size={10} />
+                    )}
+                    补标 ({untaggedCount})
                   </button>
-                ))}
+                )}
               </div>
+              {allTags.length > 0 ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '0 6px' }}>
+                  {allTags.map((tag) => (
+                    <button
+                      key={tag}
+                      className={`badge ${selectedTag === tag ? 'badge-reading' : ''}`}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => {
+                        setSection('papers');
+                        setSelectedTag(selectedTag === tag ? '' : tag);
+                        setFtsHits(null);
+                      }}
+                    >
+                      <Hash size={10} /> {tag}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: 11, color: 'var(--text-3)', padding: '2px 8px' }}>
+                  点击右上角自动为已有论文打标
+                </div>
+              )}
             </div>
           )}
 
@@ -1042,43 +1101,42 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             )
           ) : section === 'skills' ? (
             <div className="skills-workbench">
-              <div className="skills-workbench-header">
-                <div>
-                  <div className="skills-workbench-title">
-                    <Sparkles size={16} style={{ color: 'var(--accent)' }} />
-                    <span>AI 科研技能工作台</span>
-                  </div>
-                  <div className="skills-workbench-desc">
-                    内置 7 个适配 PaperRead MCP 工具的精选科研技能。所有技能均内置 <code>/grill-me</code> 先读后问对齐流程，追问确认后统一产出独立 Markdown 笔记存入 <code>notes/</code> 并自动双向关联论文。
-                  </div>
+              {selectedPapers.length > 0 && (
+                <div className="skills-workbench-bar">
+                  <span className="selection-count-pill">
+                    已选 {selectedPapers.length} 篇论文
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setSelectedPaperIds(new Set())}
+                  >
+                    清空
+                  </button>
                 </div>
-                {selectedPapers.length > 0 && (
-                  <div className="skills-workbench-selected">
-                    <span>已带入 {selectedPapers.length} 篇已勾选论文</span>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => setSelectedPaperIds(new Set())}
-                    >
-                      清空勾选
-                    </button>
-                  </div>
-                )}
-              </div>
+              )}
 
-              <div className="skills-grid">
+              <div className="skills-grid-minimal">
                 {RESEARCH_SKILLS.map((skill) => {
-                  const kindMeta = NOTE_KIND_META[skill.noteKind];
-                  const scopeLabel =
-                    skill.scope === 'single'
-                      ? '单篇论文'
-                      : skill.scope === 'multi'
-                        ? '2+ 篇论文'
-                        : '单篇 / 多篇 / 主题';
+                  const IconComp =
+                    skill.id === 'paper-deep-read'
+                      ? BookOpen
+                      : skill.id === 'paper-compare'
+                        ? Columns3
+                        : skill.id === 'paper-qa'
+                          ? MessageCircleQuestion
+                          : skill.id === 'literature-survey'
+                            ? Compass
+                            : skill.id === 'paper-critique'
+                              ? Scale
+                              : skill.id === 'idea-evaluator'
+                                ? Lightbulb
+                                : FilePenLine;
                   return (
-                    <div
+                    <button
                       key={skill.id}
-                      className="skill-card"
+                      type="button"
+                      className="skill-card-minimal"
                       onClick={() =>
                         onLaunchSkill(
                           skill.id,
@@ -1088,35 +1146,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         )
                       }
                     >
-                      <div className="skill-card-head">
+                      <span className={`skill-card-icon ${NOTE_KIND_META[skill.noteKind].badgeClass}`}>
+                        <IconComp size={16} />
+                      </span>
+                      <span className="skill-card-text">
                         <span className="skill-card-title">{skill.titleZh}</span>
-                        <span className={`badge ${kindMeta.badgeClass}`}>
-                          {scopeLabel}
-                        </span>
-                      </div>
-                      <div className="skill-card-subtitle">{skill.subtitleZh}</div>
-                      <div className="skill-card-desc">{skill.descriptionZh}</div>
-                      <div className="skill-card-footer">
-                        <span className="badge">/grill-me · {skill.grillRoundsHintZh}</span>
-                        <span className="skill-card-dir">{skill.outputDir}/</span>
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          style={{ marginLeft: 'auto' }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onLaunchSkill(
-                              skill.id,
-                              skill.maxPapers === 1
-                                ? selectedPapers.slice(0, 1)
-                                : selectedPapers
-                            );
-                          }}
-                        >
-                          <Sparkles size={11} /> 启动
-                        </button>
-                      </div>
-                    </div>
+                        <span className="skill-card-sub">{skill.subtitleZh}</span>
+                      </span>
+                    </button>
                   );
                 })}
               </div>
@@ -1370,38 +1407,40 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       <span className={`badge badge-${p.state}`}>
                         {STATE_LABEL[p.state]}
                       </span>
-                      <button
-                        className="btn btn-ghost btn-icon btn-sm"
-                        title="移动到文件夹"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setMovingPaper(p);
-                          setMoveTargetFolder(p.topic || '');
-                          setFolderError(null);
-                        }}
-                      >
-                        <FolderInput size={12} />
-                      </button>
-                      <button
-                        className="btn btn-ghost btn-icon btn-sm"
-                        title="编辑元数据 / 联网重拉 / 补挂 PDF"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onEditMetadata(p);
-                        }}
-                      >
-                        <Pencil size={12} />
-                      </button>
-                      <button
-                        className="btn btn-ghost btn-icon btn-sm"
-                        title="移入回收站"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onTrashPaper(p);
-                        }}
-                      >
-                        <Trash2 size={12} />
-                      </button>
+                      <span className="paper-card-hover-actions">
+                        <button
+                          className="btn btn-ghost btn-icon btn-sm"
+                          title="移动到文件夹"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setMovingPaper(p);
+                            setMoveTargetFolder(p.topic || '');
+                            setFolderError(null);
+                          }}
+                        >
+                          <FolderInput size={12} />
+                        </button>
+                        <button
+                          className="btn btn-ghost btn-icon btn-sm"
+                          title="编辑元数据 / 联网重拉 / 补挂 PDF"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onEditMetadata(p);
+                          }}
+                        >
+                          <Pencil size={12} />
+                        </button>
+                        <button
+                          className="btn btn-ghost btn-icon btn-sm"
+                          title="移入回收站"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onTrashPaper(p);
+                          }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </span>
                     </div>
                   </div>
 

@@ -5,6 +5,24 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.15.0] - 2026-12-28
+
+### 新增 / Added
+- **本地订阅 CLI + API 统一内置执行引擎与一键后台安装 / Built-In Local CLI & API AI Engine with One-Click Installer**：在全屏文库与侧边栏阅读视图均可直接运行 7 大科研技能并后台生成笔记，打破全屏视图无宿主对话通道的限制。支持复用本机已订阅的 `agy` / `claude` / `codex` / `gemini` CLI、OpenAI 兼容 API 与本地 Ollama；「设置 → AI 引擎」支持自动探测、点击「安装」在后端异步执行官方安装并展示实时进度条，装完后可一键拉起终端完成登录授权。
+- **插件内动态 `/grill-me` 追问卡片与非阻塞后台任务胶囊 / In-App Dynamic `/grill-me` Interview & Background Job Dock**：启动技能时由后端预读论文内容动态生成 2–3 道贴合本文的单选题（支持推荐预设、补充说明或一键跳过直出）；确认后在后台异步执行（综述与 Idea 评估自动结合 OpenAlex 检索），支持收起为右下角悬浮任务胶囊继续看论文，完成后自动刷新并打开新生成的 `.md` 笔记。
+- **混合自动论文打标系统 / Hybrid Automatic Paper Tagging**：导入论文时默认自动生成 2–4 个高信号中英混合标签并**优先复用文库已有标签**避免同义碎片（优先调用本地 AI 引擎，无引擎时零成本自动回退至 PDF 首页 `Keywords`/`关键词`、OpenAlex 主题与 arXiv 分类）；支持「设置 → 常规」开关、文库侧栏一键批量「补标」与元数据编辑页单篇「自动」重新生成。
+- **笔记内联高清图表渲染与未解析前置提示 / Inline Region Figures, Lightbox & Pre-Parse Notice**：`NotesPanel` 原生渲染 `paperread://region?...` 与本地相对路径图片（复用 `pdfDoc` 画布高清裁切并自动落盘缓存，点击支持灯箱放大与跳原 PDF 页）；运行精读/批判/对比/问答前如存在未版面解析的论文，启动弹窗顶部先行提示并提供「一键解析」或「跳过」。
+
+### 优化 / Changed
+- **7 大科研 Skills 全面去 AI 味与自适应篇幅改革 / Anti-AI-Slop Skill Overhaul**：废除刻板的「四大模块」套话模板，改为由论文技术主线驱动的自然小标题与连贯段落，严禁车轱辘重复，按论文类型（方法/理论/实证/系统）与实际信息密度自适应篇幅。
+- **全站精简与视觉精修 / Minimalist UI Refinement & 4-Theme Consolidation**：移除「护眼墨纸」主题，精简保留「跟随反重力 / Claude / Codex / Linear」4 套双模主题；删减设置「AI 引擎」、文库「AI 工作台」与启动弹窗冗余文案（高级配置折叠收拢、工作台精简为图标+标题+短说明）；论文卡片次要操作改为悬停显现；升级笔记预览区学术排版（74ch 舒适栏宽、三线表与图卡片）。
+- **稳定性优先的性能与发布包瘦身 / Stability-First Performance & Bundle Slimming**：`VaultEngine` 新增 `has_layout` SQLite 持久化与表索引、批处理双链解析、按变更版本缓存 `findDuplicates()` 避免每次刷新重跑 $O(N^2)$ 查重；`NotesPanel` 页面隐藏时暂停轮询；发布打包裁剪运行期未使用的 `.map` SourceMap、`pdfjs-dist/web` 与平台原生 `@napi-rs/canvas`（内置纯 JS `DOMMatrix` 垫片并严格保留 `cmaps/` 与 `standard_fonts/` 保障中文 PDF 零退化），发布包体积由 ~24 MB 降至 ~5.9 MB。
+
+### 修复 / Fixed
+- **阅读器顶栏遮挡与窄屏截断修复 / Reader Topbar Stacking & Narrow-Pane Overflow Fix**：修复阅读页「AI 技能」下拉菜单因层叠上下文被下方 PDF 画布覆盖无法点击的问题（`.topbar` 独立提升层级并移除触发层叠上下文的过渡类）；修复窄侧栏下顶栏按钮显示不全被截断的问题，窄屏自动将次要操作收拢至「⋯」更多菜单并压缩返回按钮宽度。
+
+---
+
 ## [1.13.0] - 2026-12-28
 
 ### 新增 / Added

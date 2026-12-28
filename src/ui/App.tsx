@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type * as pdfjsLib from 'pdfjs-dist';
 import {
+  AlertCircle,
   ArrowLeft,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
   Columns2,
   Download,
@@ -10,15 +12,19 @@ import {
   FileText,
   Highlighter,
   Image,
+  Loader2,
+  MoreHorizontal,
   Paperclip,
   Pencil,
   Plus,
   Settings,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  AiEngineSummary,
   BootstrapPayload,
   NoteDocument,
   NoteKind,
@@ -28,6 +34,7 @@ import type {
   ParseJobStatus,
   PublicPluginSettings,
   ResearchSkillId,
+  SkillJobStatus,
   ThemePreset,
   TitleDisplayMode,
   UpdateStatus,
@@ -75,6 +82,10 @@ export const App: React.FC = () => {
   const [duplicateGroupCount, setDuplicateGroupCount] = useState(0);
   const [agenteroCatalogDetected, setAgenteroCatalogDetected] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [aiEngineSummary, setAiEngineSummary] = useState<AiEngineSummary | null>(null);
+  const [skillJobs, setSkillJobs] = useState<SkillJobStatus[]>([]);
+  const [dismissedJobIds, setDismissedJobIds] = useState<Set<string>>(() => new Set());
+  const handledDoneJobsRef = useRef<Set<string>>(new Set());
   const [dismissedUpdateBanner, setDismissedUpdateBanner] = useState(false);
   const [installingFromBanner, setInstallingFromBanner] = useState(false);
   const [booting, setBooting] = useState(true);
@@ -111,6 +122,8 @@ export const App: React.FC = () => {
   } | null>(null);
   const [showReaderSkillsMenu, setShowReaderSkillsMenu] = useState(false);
   const readerSkillsMenuRef = useRef<HTMLDivElement>(null);
+  const [showTopbarMoreMenu, setShowTopbarMoreMenu] = useState(false);
+  const topbarMoreMenuRef = useRef<HTMLDivElement>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const [translatingTitleIds, setTranslatingTitleIds] = useState<Set<string>>(
@@ -310,6 +323,9 @@ export const App: React.FC = () => {
     if (payload.updateStatus) {
       setUpdateStatus(payload.updateStatus);
     }
+    if (payload.aiEngineSummary) {
+      setAiEngineSummary(payload.aiEngineSummary);
+    }
     setBooting(false);
   }, []);
 
@@ -496,18 +512,26 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
-    if (!showReaderSkillsMenu) return;
+    if (!showReaderSkillsMenu && !showTopbarMoreMenu) return;
     const onPointerDown = (e: MouseEvent) => {
       if (
+        showReaderSkillsMenu &&
         readerSkillsMenuRef.current &&
         !readerSkillsMenuRef.current.contains(e.target as Node)
       ) {
         setShowReaderSkillsMenu(false);
       }
+      if (
+        showTopbarMoreMenu &&
+        topbarMoreMenuRef.current &&
+        !topbarMoreMenuRef.current.contains(e.target as Node)
+      ) {
+        setShowTopbarMoreMenu(false);
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
     return () => document.removeEventListener('mousedown', onPointerDown);
-  }, [showReaderSkillsMenu]);
+  }, [showReaderSkillsMenu, showTopbarMoreMenu]);
 
   const openPaper = useCallback(
     (paperId: string, page?: number, markId?: string, regionId?: string) => {
@@ -515,6 +539,7 @@ export const App: React.FC = () => {
       setActiveNotePath(null);
       setActiveLinkedNotePath(null);
       setShowReaderSkillsMenu(false);
+      setShowTopbarMoreMenu(false);
       setView('paper');
       setNarrowTab('pdf');
       if (page || markId || regionId) {
@@ -540,6 +565,120 @@ export const App: React.FC = () => {
     setActiveLinkedNotePath(null);
     setView('vault_note');
   }, []);
+
+  const openGeneratedNote = useCallback(
+    (paperId: string | undefined, notePath: string) => {
+      if (paperId) {
+        setActivePaperId(paperId);
+        setActiveNotePath(null);
+        setActiveLinkedNotePath(notePath);
+        setView('paper');
+        setNarrowTab('notes');
+        setSplitRightTab('notes');
+        setNoteRefreshVersion((v) => v + 1);
+      } else {
+        setActiveNotePath(notePath);
+        setActiveLinkedNotePath(null);
+        setView('vault_note');
+        setNoteRefreshVersion((v) => v + 1);
+      }
+    },
+    []
+  );
+
+  // Poll active background skill jobs & auto-refresh / auto-open generated notes
+  const hasRunningSkillJob = useMemo(
+    () =>
+      skillJobs.some(
+        (j) =>
+          j.status === 'preparing' ||
+          j.status === 'generating' ||
+          j.status === 'saving'
+      ),
+    [skillJobs]
+  );
+
+  useEffect(() => {
+    if (!hasRunningSkillJob) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await bridge.callTool<{ jobs: SkillJobStatus[] }>(
+          'app_list_skill_jobs',
+          {}
+        );
+        const list = res?.jobs || [];
+        setSkillJobs(list);
+        for (const job of list) {
+          if (job.status === 'done' && !handledDoneJobsRef.current.has(job.jobId)) {
+            handledDoneJobsRef.current.add(job.jobId);
+            await refreshBootstrap(true);
+            setNoteRefreshVersion((v) => v + 1);
+            showToast(
+              `「${job.createdNoteTitle || job.skillTitleZh}」已生成并保存到 ${job.createdNotePath}`
+            );
+            if (
+              job.createdNotePath &&
+              settings?.aiEngine?.autoOpenGeneratedNote !== false
+            ) {
+              openGeneratedNote(job.paperIds[0], job.createdNotePath);
+            }
+          } else if (
+            job.status === 'failed' &&
+            !handledDoneJobsRef.current.has(job.jobId)
+          ) {
+            handledDoneJobsRef.current.add(job.jobId);
+            showToast(`技能「${job.skillTitleZh}」生成失败：${job.error || '请检查 AI 引擎配置'}`);
+          }
+        }
+      } catch {
+        // retry on next tick
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningSkillJob, bridge, refreshBootstrap, showToast, openGeneratedNote, settings]);
+
+  const handleJobStarted = useCallback((job: SkillJobStatus) => {
+    setSkillJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)]);
+    setDismissedJobIds((prev) => {
+      const next = new Set(prev);
+      next.delete(job.jobId);
+      return next;
+    });
+  }, []);
+
+  const handleCancelSkillJob = useCallback(
+    async (jobId: string) => {
+      try {
+        const res = await bridge.callTool<{ job: SkillJobStatus }>(
+          'app_cancel_skill_job',
+          { job_id: jobId }
+        );
+        if (res?.job) {
+          setSkillJobs((prev) =>
+            prev.map((j) => (j.jobId === jobId ? res.job : j))
+          );
+          showToast('已取消后台生成任务');
+        }
+      } catch (err) {
+        showToast(`取消失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [bridge, showToast]
+  );
+
+  const visibleBackgroundJobs = useMemo(
+    () =>
+      skillJobs.filter(
+        (j) =>
+          !dismissedJobIds.has(j.jobId) &&
+          (j.status === 'preparing' ||
+            j.status === 'generating' ||
+            j.status === 'saving' ||
+            j.status === 'done' ||
+            j.status === 'failed')
+      ),
+    [skillJobs, dismissedJobIds]
+  );
 
   const handleLaunchSkill = useCallback(
     (skillId: ResearchSkillId, selectedPapers: PaperRecord[]) => {
@@ -691,18 +830,21 @@ export const App: React.FC = () => {
   return (
     <div ref={shellRef} className="app-shell">
       {view !== 'library' && (
-        <header className="topbar view-fade-in">
+        <header className="topbar">
           <div className="topbar-left">
             <button
-              className="btn btn-ghost btn-sm"
+              className={`btn btn-ghost btn-sm${isWide ? '' : ' btn-icon'}`}
               onClick={() => {
+                setShowReaderSkillsMenu(false);
+                setShowTopbarMoreMenu(false);
                 setView('library');
                 refreshBootstrap(true);
               }}
               title="返回论文库"
+              style={{ flexShrink: 0 }}
             >
               <ArrowLeft size={14} />
-              文库
+              {isWide && '文库'}
             </button>
 
             {view === 'paper' && activePaper && (
@@ -730,8 +872,11 @@ export const App: React.FC = () => {
                 <div ref={readerSkillsMenuRef} className="reader-skills-dropdown-wrap">
                   <button
                     className="btn btn-primary btn-sm"
-                    onClick={() => setShowReaderSkillsMenu((v) => !v)}
-                    title="对当前论文启动内置 AI 科研技能（内置 /grill-me 追问并生成 Markdown 笔记）"
+                    onClick={() => {
+                      setShowTopbarMoreMenu(false);
+                      setShowReaderSkillsMenu((v) => !v);
+                    }}
+                    title="对当前论文运行 AI 科研技能"
                   >
                     <Sparkles size={12} />
                     AI 技能
@@ -739,9 +884,6 @@ export const App: React.FC = () => {
                   </button>
                   {showReaderSkillsMenu && (
                     <div className="reader-skills-menu">
-                      <div className="reader-skills-menu-header">
-                        先读原文 + /grill-me 追问后生成 .md 笔记
-                      </div>
                       <button
                         type="button"
                         className="reader-skills-menu-item"
@@ -749,9 +891,9 @@ export const App: React.FC = () => {
                           handleLaunchSkill('paper-deep-read', [activePaper])
                         }
                       >
-                        <span className="reader-skills-menu-title">一键精读讲义</span>
+                        <span className="reader-skills-menu-title">精读讲义</span>
                         <span className="reader-skills-menu-sub">
-                          核心方法、主图公式与消融 → notes/deep-read/
+                          核心方法、主图与实验拆解
                         </span>
                       </button>
                       <button
@@ -761,9 +903,9 @@ export const App: React.FC = () => {
                           handleLaunchSkill('paper-critique', [activePaper])
                         }
                       >
-                        <span className="reader-skills-menu-title">审稿人批判审查</span>
+                        <span className="reader-skills-menu-title">批判审稿</span>
                         <span className="reader-skills-menu-sub">
-                          假设漏洞、实验偏差与复现风险 → notes/critique/
+                          假设漏洞、实验偏差与复现风险
                         </span>
                       </button>
                       <button
@@ -771,9 +913,9 @@ export const App: React.FC = () => {
                         className="reader-skills-menu-item"
                         onClick={() => handleLaunchSkill('paper-qa', [activePaper])}
                       >
-                        <span className="reader-skills-menu-title">向本文提问</span>
+                        <span className="reader-skills-menu-title">原文问答</span>
                         <span className="reader-skills-menu-sub">
-                          附精确页码核验并沉淀问答笔记 → notes/qa/
+                          按页码核验并沉淀问答
                         </span>
                       </button>
                       <button
@@ -783,11 +925,9 @@ export const App: React.FC = () => {
                           handleLaunchSkill('paper-compare', [activePaper])
                         }
                       >
-                        <span className="reader-skills-menu-title">
-                          多篇横向对比（再选对比论文…）
-                        </span>
+                        <span className="reader-skills-menu-title">多篇对比</span>
                         <span className="reader-skills-menu-sub">
-                          生成结构化对比矩阵 → notes/compare/
+                          选择其他论文生成对比矩阵
                         </span>
                       </button>
                       <button
@@ -797,11 +937,9 @@ export const App: React.FC = () => {
                           handleLaunchSkill('idea-evaluator', [activePaper])
                         }
                       >
-                        <span className="reader-skills-menu-title">
-                          研究 Idea 评估（结合本文）
-                        </span>
+                        <span className="reader-skills-menu-title">Idea 评估</span>
                         <span className="reader-skills-menu-sub">
-                          五维打分 + 致命缺陷早筛 → notes/idea/
+                          致命缺陷早筛与五维评分
                         </span>
                       </button>
                       <button
@@ -811,11 +949,9 @@ export const App: React.FC = () => {
                           handleLaunchSkill('academic-writing', [activePaper])
                         }
                       >
-                        <span className="reader-skills-menu-title">
-                          学术写作 / Related Work
-                        </span>
+                        <span className="reader-skills-menu-title">学术写作</span>
                         <span className="reader-skills-menu-sub">
-                          起草段落 + Claim-Evidence 核查 → notes/writing/
+                          起草 Related Work 与论据核查
                         </span>
                       </button>
                       {caps.canUpdateContext && (
@@ -833,7 +969,7 @@ export const App: React.FC = () => {
                               className="reader-skills-menu-title"
                               style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                             >
-                              <Paperclip size={11} /> 挂载本文到对话上下文
+                              <Paperclip size={11} /> 挂载到对话上下文
                             </span>
                           </button>
                         </>
@@ -841,42 +977,104 @@ export const App: React.FC = () => {
                     </div>
                   )}
                 </div>
-                <button
-                  className="btn btn-ghost btn-icon btn-sm"
-                  onClick={() => setEditingMetaPaper(activePaper)}
-                  title="编辑元数据 / 中文标题 / 补挂 PDF"
-                >
-                  <Pencil size={13} />
-                </button>
-                <button
-                  className="btn btn-ghost btn-icon btn-sm"
-                  onClick={() => handleTrashPaper(activePaper)}
-                  title="移入回收站"
-                >
-                  <Trash2 size={13} />
-                </button>
+
+                {isWide ? (
+                  <>
+                    <button
+                      className="btn btn-ghost btn-icon btn-sm"
+                      onClick={() => setEditingMetaPaper(activePaper)}
+                      title="编辑元数据 / 标签 / 补挂 PDF"
+                    >
+                      <Pencil size={13} />
+                    </button>
+                    <button
+                      className="btn btn-ghost btn-icon btn-sm"
+                      onClick={() => handleTrashPaper(activePaper)}
+                      title="移入回收站"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                    <button
+                      className={`btn btn-sm ${splitEnabled ? 'btn-primary' : 'btn-ghost'}`}
+                      onClick={() => setSplitEnabled((v) => !v)}
+                      title="切换 PDF + 侧栏左右双栏"
+                    >
+                      <Columns2 size={13} />
+                      {splitEnabled ? '双栏' : '单栏'}
+                    </button>
+                    <button
+                      className="btn btn-ghost btn-icon btn-sm"
+                      onClick={() => setShowImport(true)}
+                      title="导入论文"
+                    >
+                      <Plus size={14} />
+                    </button>
+                  </>
+                ) : (
+                  <div ref={topbarMoreMenuRef} className="reader-skills-dropdown-wrap">
+                    <button
+                      className="btn btn-ghost btn-icon btn-sm"
+                      onClick={() => {
+                        setShowReaderSkillsMenu(false);
+                        setShowTopbarMoreMenu((v) => !v);
+                      }}
+                      title="更多操作"
+                    >
+                      <MoreHorizontal size={14} />
+                    </button>
+                    {showTopbarMoreMenu && (
+                      <div className="topbar-more-menu">
+                        <button
+                          type="button"
+                          className="topbar-more-item"
+                          onClick={() => {
+                            setShowTopbarMoreMenu(false);
+                            setEditingMetaPaper(activePaper);
+                          }}
+                        >
+                          <Pencil size={13} /> 编辑元数据
+                        </button>
+                        <button
+                          type="button"
+                          className="topbar-more-item"
+                          onClick={() => {
+                            setShowTopbarMoreMenu(false);
+                            setShowImport(true);
+                          }}
+                        >
+                          <Plus size={13} /> 导入论文
+                        </button>
+                        <div className="reader-skills-menu-divider" />
+                        <button
+                          type="button"
+                          className="topbar-more-item danger"
+                          onClick={() => {
+                            setShowTopbarMoreMenu(false);
+                            void handleTrashPaper(activePaper);
+                          }}
+                        >
+                          <Trash2 size={13} /> 移入回收站
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </>
             )}
-            {view === 'paper' && isWide && (
+            {view !== 'paper' && (
               <button
-                className={`btn btn-sm ${splitEnabled ? 'btn-primary' : 'btn-ghost'}`}
-                onClick={() => setSplitEnabled((v) => !v)}
-                title="切换 PDF + 侧栏左右双栏"
+                className="btn btn-ghost btn-icon btn-sm"
+                onClick={() => setShowImport(true)}
+                title="导入论文"
               >
-                <Columns2 size={13} />
-                {splitEnabled ? '双栏' : '单栏'}
+                <Plus size={14} />
               </button>
             )}
             <button
               className="btn btn-ghost btn-icon btn-sm"
-              onClick={() => setShowImport(true)}
-              title="导入论文"
-            >
-              <Plus size={14} />
-            </button>
-            <button
-              className="btn btn-ghost btn-icon btn-sm"
               onClick={() => {
+                setShowReaderSkillsMenu(false);
+                setShowTopbarMoreMenu(false);
                 setSettingsTab('general');
                 setShowSettings(true);
               }}
@@ -1173,6 +1371,8 @@ export const App: React.FC = () => {
                   {(showSplit ? splitRightTab : narrowTab) === 'notes' ? (
                     <NotesPanel
                       paper={activePaper}
+                      pdfDoc={pdfDoc}
+                      layout={layout}
                       initialLinkedNotePath={activeLinkedNotePath}
                       allPapers={papers}
                       allNotes={notes}
@@ -1282,8 +1482,9 @@ export const App: React.FC = () => {
             setUpdateStatus(st);
             if (st.state === 'updated_pending_reload') setDismissedUpdateBanner(false);
           }}
-          onSaved={async (next) => {
+          onSaved={async (next, nextEngineSummary) => {
             setSettings(next);
+            if (nextEngineSummary) setAiEngineSummary(nextEngineSummary);
             applyThemePreset(next.themePreset);
             setShowSettings(false);
             await refreshBootstrap(false);
@@ -1337,11 +1538,94 @@ export const App: React.FC = () => {
           initialSkillId={skillModal.skillId}
           initialPapers={skillModal.papers}
           allPapers={papers}
+          aiEngineSummary={aiEngineSummary}
+          hasParserToken={Boolean(settings?.parser?.hasAccessToken)}
+          activeSkillJobs={skillJobs}
           bridge={bridge}
           caps={caps}
+          onJobStarted={handleJobStarted}
+          onCancelJob={handleCancelSkillJob}
+          onOpenGeneratedNote={openGeneratedNote}
+          onOpenAiEngineSettings={() => {
+            setSkillModal(null);
+            setSettingsTab('ai_engine');
+            setShowSettings(true);
+          }}
+          onOpenParserSettings={() => {
+            setSkillModal(null);
+            setSettingsTab('services');
+            setShowSettings(true);
+          }}
+          onPapersRefreshed={() => refreshBootstrap(true)}
           onClose={() => setSkillModal(null)}
           onToast={showToast}
         />
+      )}
+
+      {/* Non-blocking Floating Background Skill Jobs Pill */}
+      {visibleBackgroundJobs.length > 0 && !skillModal && (
+        <div className="bg-jobs-dock" aria-live="polite">
+          {visibleBackgroundJobs.slice(0, 3).map((job) => {
+            const running =
+              job.status === 'preparing' ||
+              job.status === 'generating' ||
+              job.status === 'saving';
+            return (
+              <div key={job.jobId} className={`bg-job-pill status-${job.status}`}>
+                {running ? (
+                  <Loader2 size={13} className="spin" style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                ) : job.status === 'done' ? (
+                  <CheckCircle2 size={13} style={{ color: 'var(--success)', flexShrink: 0 }} />
+                ) : (
+                  <AlertCircle size={13} style={{ color: 'var(--danger)', flexShrink: 0 }} />
+                )}
+                <div className="bg-job-pill-text">
+                  <div className="bg-job-pill-title">{job.skillTitleZh}</div>
+                  <div className="bg-job-pill-sub">
+                    {job.status === 'done'
+                      ? job.createdNoteTitle || job.createdNotePath
+                      : job.status === 'failed'
+                        ? job.error || '生成失败'
+                        : job.stageMessage}
+                  </div>
+                </div>
+                {running ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon btn-sm"
+                    title="取消任务"
+                    onClick={() => handleCancelSkillJob(job.jobId)}
+                  >
+                    <Square size={11} />
+                  </button>
+                ) : job.status === 'done' && job.createdNotePath ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      openGeneratedNote(job.paperIds[0], job.createdNotePath!);
+                      setDismissedJobIds((prev) => new Set(prev).add(job.jobId));
+                    }}
+                  >
+                    查看笔记
+                  </button>
+                ) : null}
+                {!running && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon btn-sm"
+                    title="关闭提示"
+                    onClick={() =>
+                      setDismissedJobIds((prev) => new Set(prev).add(job.jobId))
+                    }
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
       )}
 
       {toast && <div className="toast">{toast}</div>}

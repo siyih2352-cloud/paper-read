@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type * as pdfjsLib from 'pdfjs-dist';
 import {
   BookOpen,
   Check,
@@ -6,6 +7,7 @@ import {
   FileCode2,
   FilePlus2,
   Link2,
+  MapPin,
   Paperclip,
   Plus,
   RefreshCw,
@@ -17,7 +19,9 @@ import {
 import type {
   NoteDocument,
   NoteKind,
+  PaperLayout,
   PaperRecord,
+  PaperRegion,
   ReadingState,
   ResearchSkillId,
   VaultNoteSummary,
@@ -25,9 +29,12 @@ import type {
 import { NOTE_KIND_META, NOTE_KIND_ORDER } from '../../shared/skills';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
 import { renderMarkdownWithLinksAndMath } from '../lib/markdown';
+import { renderPdfRegionCrop } from '../lib/pdfCrop';
 
 interface NotesPanelProps {
   paper?: PaperRecord;
+  pdfDoc?: pdfjsLib.PDFDocumentProxy | null;
+  layout?: PaperLayout | null;
   notePath?: string; // Standalone vault note path
   initialLinkedNotePath?: string | null; // Optional linked note to focus when viewing a paper
   allPapers: PaperRecord[];
@@ -57,6 +64,8 @@ function isEmptyTemplateNote(md: string): boolean {
 
 export const NotesPanel: React.FC<NotesPanelProps> = ({
   paper,
+  pdfDoc,
+  layout,
   notePath,
   initialLinkedNotePath,
   allPapers,
@@ -83,6 +92,12 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   const [tagInput, setTagInput] = useState('');
   const [addingTag, setAddingTag] = useState(false);
   const [panelWidth, setPanelWidth] = useState(520);
+  const [lightboxImg, setLightboxImg] = useState<{
+    src: string;
+    caption: string;
+    paperId?: string;
+    page?: number;
+  } | null>(null);
 
   // Multi-note creation / linking inline popovers
   const [showCreateLinked, setShowCreateLinked] = useState(false);
@@ -161,13 +176,13 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     loadNote(false);
   }, [paper?.paperId, effectiveVaultNotePath, externalVersion, loadNote]);
 
-  // Gentle polling for AI-initiated edits to the active note when user is not editing
+  // Visibility-aware gentle polling for AI-initiated edits when user is not editing
   useEffect(() => {
     const timer = setInterval(() => {
-      if (!dirtyRef.current) {
+      if (!dirtyRef.current && !document.hidden) {
         loadNote(true);
       }
-    }, 4500);
+    }, 5000);
     return () => clearInterval(timer);
   }, [loadNote]);
 
@@ -213,16 +228,90 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     return renderMarkdownWithLinksAndMath(draft, doc.links || []);
   }, [draft, doc]);
 
-  // Hydrate relative Markdown images via app_read_asset under CSP
+  // Hydrate both paperread://region inline crops and relative Markdown images under CSP
   useEffect(() => {
     const container = previewRef.current;
     if (!container || !doc) return;
+    let cancelled = false;
+
     const baseDir =
       doc.kind === 'paper_note'
         ? doc.targetId
         : doc.targetId.split('/').slice(0, -1).join('/') || 'notes';
+
     const imgs = container.querySelectorAll<HTMLImageElement>('img');
     imgs.forEach((img) => {
+      const regionId = img.getAttribute('data-region-id') || '';
+      const regionPaper =
+        img.getAttribute('data-region-paper') || paper?.paperId || '';
+
+      if (regionId && regionPaper) {
+        const hydrateRegion = async () => {
+          // 1. Live high-res crop from loaded pdfDoc if same paper & layout available
+          if (
+            paper &&
+            regionPaper === paper.paperId &&
+            pdfDoc &&
+            layout
+          ) {
+            const reg = layout.regions.find((r) => r.id === regionId);
+            if (reg && reg.bbox.w > 0.01 && reg.bbox.h > 0.01) {
+              img.setAttribute('data-region-page', String(reg.page));
+              try {
+                const cropped = await renderPdfRegionCrop({
+                  pdfDoc,
+                  cacheNamespace: regionPaper,
+                  pageNum: reg.page,
+                  bbox: reg.bbox,
+                  targetWidth: 880,
+                });
+                if (!cancelled && cropped) {
+                  img.src = cropped;
+                  img.classList.add('loaded');
+                  if (!reg.imageRelPath) {
+                    bridge
+                      .callTool('app_save_region_image', {
+                        paper_id: regionPaper,
+                        region_id: regionId,
+                        data_uri: cropped,
+                      })
+                      .catch(() => {});
+                  }
+                  return;
+                }
+              } catch {
+                // fall through to saved asset lookup
+              }
+            }
+          }
+
+          // 2. Fetch region metadata from server & load persisted imageRelPath
+          try {
+            const res = await bridge.callTool<{ region: PaperRegion }>(
+              'get_paper_region',
+              { paper_id: regionPaper, region_id: regionId }
+            );
+            const reg = res?.region;
+            if (!reg || cancelled) return;
+            img.setAttribute('data-region-page', String(reg.page));
+            if (reg.imageRelPath) {
+              const asset = await bridge.callTool<{ dataUri: string }>(
+                'app_read_asset',
+                { base_dir: regionPaper, rel_path: reg.imageRelPath }
+              );
+              if (!cancelled && asset?.dataUri) {
+                img.src = asset.dataUri;
+                img.classList.add('loaded');
+              }
+            }
+          } catch {
+            // ignore missing region
+          }
+        };
+        void hydrateRegion();
+        return;
+      }
+
       const rawSrc = img.getAttribute('src') || '';
       if (
         !rawSrc ||
@@ -238,17 +327,35 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
           rel_path: rawSrc,
         })
         .then((res) => {
-          if (res?.dataUri) {
+          if (!cancelled && res?.dataUri) {
             img.src = res.dataUri;
-            img.style.maxWidth = '100%';
-            img.style.borderRadius = '6px';
+            img.classList.add('loaded');
           }
         })
         .catch(() => {});
     });
-  }, [renderedHtml, doc, bridge]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [renderedHtml, doc, bridge, paper, pdfDoc, layout]);
 
   const handlePreviewClick = async (e: React.MouseEvent<HTMLDivElement>) => {
+    const imgEl = (e.target as HTMLElement).closest('img');
+    if (imgEl && imgEl.getAttribute('src')) {
+      e.preventDefault();
+      const pageRaw = imgEl.getAttribute('data-region-page');
+      const regPaper = imgEl.getAttribute('data-region-paper') || paper?.paperId;
+      const pageNum = pageRaw ? Number.parseInt(pageRaw, 10) : undefined;
+      setLightboxImg({
+        src: imgEl.src,
+        caption: imgEl.alt || '论文插图',
+        paperId: regPaper || undefined,
+        page: pageNum && !Number.isNaN(pageNum) ? pageNum : undefined,
+      });
+      return;
+    }
+
     const target = (e.target as HTMLElement).closest('a');
     if (!target) return;
 
@@ -917,10 +1024,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
               <div className="empty-note-skill-cta">
                 <div className="empty-note-skill-cta-title">
                   <Sparkles size={14} style={{ color: 'var(--accent)' }} />
-                  <span>这篇论文还没有 AI 研究笔记</span>
-                </div>
-                <div className="empty-note-skill-cta-desc">
-                  所有技能都会先读取原文并按 <code>/grill-me</code> 流程追问对齐重点，再生成带精确页码跳转和 LaTeX 公式的独立 Markdown 笔记并自动关联本文。
+                  <span>开始整理这篇论文的笔记</span>
                 </div>
                 <div className="empty-note-skill-cta-actions">
                   <button
@@ -928,36 +1032,90 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
                     className="btn btn-primary btn-sm"
                     onClick={() => onLaunchSkill('paper-deep-read', [paper])}
                   >
-                    <Sparkles size={12} /> 一键精读讲义
+                    <Sparkles size={12} /> 深度精读
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm"
                     onClick={() => onLaunchSkill('paper-critique', [paper])}
                   >
-                    审稿人批判审查
+                    审稿批判
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm"
                     onClick={() => onLaunchSkill('paper-qa', [paper])}
                   >
-                    向本文提问
+                    文献提问
                   </button>
                 </div>
               </div>
             )}
 
             <div
+              className="markdown-reading-column"
               dangerouslySetInnerHTML={{
                 __html:
                   renderedHtml ||
-                  '<p style="color:var(--text-3)">暂无笔记内容，点击上方「编辑」开始记录，或使用 AI 技能生成结构化笔记。</p>',
+                  '<p style="color:var(--text-3)">暂无笔记内容。</p>',
               }}
             />
           </div>
         )}
       </div>
+
+      {/* HD Image Lightbox Zoom */}
+      {lightboxImg && (
+        <div className="modal-backdrop" onClick={() => setLightboxImg(null)}>
+          <div
+            className="modal-card note-img-lightbox"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <span
+                style={{
+                  fontSize: 13,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {lightboxImg.caption}
+              </span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                {lightboxImg.page && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      const targetPaper = lightboxImg.paperId;
+                      const targetPage = lightboxImg.page!;
+                      setLightboxImg(null);
+                      if (targetPaper && (!paper || targetPaper !== paper.paperId)) {
+                        onOpenPaper(targetPaper, targetPage);
+                      } else {
+                        onJumpToPage?.(targetPage);
+                      }
+                    }}
+                  >
+                    <MapPin size={12} /> 跳到第 {lightboxImg.page} 页
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon btn-sm"
+                  onClick={() => setLightboxImg(null)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+            <div className="note-img-lightbox-body">
+              <img src={lightboxImg.src} alt={lightboxImg.caption} />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

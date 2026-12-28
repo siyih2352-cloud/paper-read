@@ -7,15 +7,26 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import type {
+  AiEngineProvider,
   BootstrapPayload,
+  CliEngineKind,
   DuplicateResolutionMode,
   NoteKind,
   PaperRecord,
   ParseJobStatus,
   ReadingState,
   RegionKind,
+  ResearchSkillId,
+  SkillInterviewAnswer,
 } from '../shared/types.js';
 import { ConfigStore, resolveDataDir } from './config.js';
+import {
+  CliInstallManager,
+  launchCliTerminalLogin,
+  summarizeAiEngine,
+  testAiEngineConnection,
+} from './ai-engine.js';
+import { SkillJobManager, prepareSkillInterview } from './skill-runner.js';
 import {
   buildAndSaveLayoutFromPaddleJsonl,
   downloadPaddleJsonl,
@@ -33,6 +44,7 @@ import {
   resolveEffectiveModelKey,
 } from './translation-cache.js';
 import { EasyScholarClient } from './easyscholar.js';
+import { generateAutoTagsForPaper } from './auto-tagger.js';
 import { PluginUpdater } from './updater.js';
 import { VaultEngine } from './vault.js';
 
@@ -129,6 +141,10 @@ export function createPaperReadServer(options?: {
     string,
     Promise<{ paper: PaperRecord; translated: boolean; providerUsed?: string }>
   >();
+  const inFlightAutoTags = new Map<
+    string,
+    Promise<{ paper: PaperRecord; tags: string[]; updated: boolean; source: string }>
+  >();
   let initialScanPromise: Promise<void> | null = null;
 
   const translateAndPersistPaperTitle = async (
@@ -181,6 +197,45 @@ export function createPaperReadServer(options?: {
     });
 
     inFlightTitleTranslations.set(dedupKey, job);
+    return job;
+  };
+
+  const autoTagAndPersistPaper = async (
+    paperId: string,
+    force = false
+  ): Promise<{ paper: PaperRecord; tags: string[]; updated: boolean; source: string }> => {
+    await ensureScanned();
+    const existing = vault.getPaper(paperId);
+    if (!existing) {
+      throw new Error(`Paper not found: ${paperId}`);
+    }
+    if (!force && existing.tags.length > 0) {
+      return { paper: existing, tags: existing.tags, updated: false, source: 'existing' };
+    }
+
+    const dedupKey = `${paperId}::${force ? 'force' : 'auto'}`;
+    const pending = inFlightAutoTags.get(dedupKey);
+    if (pending) return pending;
+
+    const job = (async () => {
+      const res = await generateAutoTagsForPaper({
+        vault,
+        settings: configStore.get(),
+        paper: existing,
+      });
+      if (res.tags.length === 0) {
+        return { paper: existing, tags: existing.tags, updated: false, source: res.source };
+      }
+      const updated = await vault.updatePaperMetadata({
+        paperId: existing.paperId,
+        tags: res.tags,
+      });
+      return { paper: updated, tags: updated.tags, updated: true, source: res.source };
+    })().finally(() => {
+      inFlightAutoTags.delete(dedupKey);
+    });
+
+    inFlightAutoTags.set(dedupKey, job);
     return job;
   };
 
@@ -346,6 +401,9 @@ export function createPaperReadServer(options?: {
     }
   };
 
+  const skillJobs = new SkillJobManager();
+  const cliInstaller = new CliInstallManager();
+
   const ensureScanned = async () => {
     if (!initialScanPromise) {
       initialScanPromise = vault.rescan().then(() => undefined);
@@ -373,13 +431,14 @@ export function createPaperReadServer(options?: {
       trashCount: trash.length,
       duplicateGroupCount: dupGroups.length,
       updateStatus: updater.getStatus(),
+      aiEngineSummary: summarizeAiEngine(configStore.get(), { probeVersions: false }),
       activeCommand,
     };
   };
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.13.0',
+    version: '1.15.0',
   });
 
   // ---- UI Resource ----
@@ -783,6 +842,12 @@ export function createPaperReadServer(options?: {
         if (res.paper) {
           res.paper = await enrichPaperWithEasyScholar(res.paper);
           void translateAndPersistPaperTitle(res.paper.paperId, false).catch(() => {});
+          if (
+            configStore.get().autoTagOnImport !== false &&
+            (!args.tags || args.tags.length === 0)
+          ) {
+            void autoTagAndPersistPaper(res.paper.paperId, false).catch(() => {});
+          }
         }
         return okResult(res.message, res as unknown as Record<string, unknown>);
       } catch (err) {
@@ -1809,6 +1874,12 @@ export function createPaperReadServer(options?: {
         if (res.paper) {
           res.paper = await enrichPaperWithEasyScholar(res.paper);
           void translateAndPersistPaperTitle(res.paper.paperId, false).catch(() => {});
+          if (
+            configStore.get().autoTagOnImport !== false &&
+            (!args.tags || args.tags.length === 0)
+          ) {
+            void autoTagAndPersistPaper(res.paper.paperId, false).catch(() => {});
+          }
         }
 
         // Keep upload session alive on duplicate_conflict so user can click Replace/Force without re-uploading
@@ -1854,6 +1925,12 @@ export function createPaperReadServer(options?: {
         if (res.paper) {
           res.paper = await enrichPaperWithEasyScholar(res.paper);
           void translateAndPersistPaperTitle(res.paper.paperId, false).catch(() => {});
+          if (
+            configStore.get().autoTagOnImport !== false &&
+            (!args.tags || args.tags.length === 0)
+          ) {
+            void autoTagAndPersistPaper(res.paper.paperId, false).catch(() => {});
+          }
         }
         return okResult(res.message, res as unknown as Record<string, unknown>);
       } catch (err) {
@@ -1955,9 +2032,10 @@ export function createPaperReadServer(options?: {
       inputSchema: {
         vaultPath: z.string().optional(),
         defaultTopic: z.string().optional(),
+        autoTagOnImport: z.boolean().optional(),
         translationFontSize: z.number().int().min(12).max(22).optional(),
         titleDisplayMode: z.enum(['original', 'translated', 'bilingual']).optional(),
-        themePreset: z.enum(['default', 'claude', 'codex', 'linear', 'paper']).optional(),
+        themePreset: z.enum(['default', 'claude', 'codex', 'linear']).optional(),
         lastOpenedPaperId: z.string().optional(),
         lastOpenedPage: z.number().int().min(1).optional(),
         translation: z
@@ -1967,6 +2045,45 @@ export function createPaperReadServer(options?: {
             bilibiliModel: z
               .enum(['Index-Translate-2B', 'Index-Translate-9B', 'Index-Translate-35B-A3B'])
               .optional(),
+            openai: z
+              .object({
+                baseUrl: z.string().optional(),
+                apiKey: z.string().optional(),
+                model: z.string().optional(),
+              })
+              .optional(),
+            ollama: z
+              .object({
+                baseUrl: z.string().optional(),
+                model: z.string().optional(),
+              })
+              .optional(),
+          })
+          .optional(),
+        aiEngine: z
+          .object({
+            provider: z
+              .enum(['auto', 'agy', 'claude', 'codex', 'gemini', 'openai', 'ollama'])
+              .optional(),
+            cliPaths: z
+              .object({
+                agy: z.string().optional(),
+                claude: z.string().optional(),
+                codex: z.string().optional(),
+                gemini: z.string().optional(),
+              })
+              .optional(),
+            cliModels: z
+              .object({
+                agy: z.string().optional(),
+                claude: z.string().optional(),
+                codex: z.string().optional(),
+                gemini: z.string().optional(),
+              })
+              .optional(),
+            timeoutSec: z.number().int().min(30).max(900).optional(),
+            autoOpenGeneratedNote: z.boolean().optional(),
+            useTranslationApiFallback: z.boolean().optional(),
             openai: z
               .object({
                 baseUrl: z.string().optional(),
@@ -2012,7 +2129,77 @@ export function createPaperReadServer(options?: {
           initialScanPromise = vault.rescan().then(() => undefined);
           await initialScanPromise;
         }
-        return okResult('Settings updated.', { settings: configStore.getPublic() });
+        return okResult('Settings updated.', {
+          settings: configStore.getPublic(),
+          aiEngineSummary: summarizeAiEngine(configStore.get(), { probeVersions: false }),
+        });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_auto_tag_papers',
+    {
+      title: 'Auto-Tag Papers',
+      description:
+        'Generate and persist 2-4 concise, Vault-aligned tags for one paper or batch-tag untagged papers.',
+      inputSchema: {
+        paper_id: z.string().optional(),
+        force: z.boolean().optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        if (args.paper_id) {
+          const res = await autoTagAndPersistPaper(
+            args.paper_id,
+            args.force !== false
+          );
+          return okResult(
+            res.updated
+              ? `已生成标签：${res.tags.join(', ')}`
+              : '未能提取到新标签',
+            res as unknown as Record<string, unknown>
+          );
+        }
+
+        const cap = args.limit ?? 30;
+        const targets = vault
+          .listPapers()
+          .filter((p) => (args.force ? true : p.tags.length === 0))
+          .slice(0, cap);
+
+        const updatedPaperIds: string[] = [];
+        const concurrency = 2;
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < targets.length) {
+            const p = targets[cursor++];
+            try {
+              const r = await autoTagAndPersistPaper(p.paperId, Boolean(args.force));
+              if (r.updated) updatedPaperIds.push(p.paperId);
+            } catch {
+              // continue with remaining papers
+            }
+          }
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(concurrency, targets.length) }, () => worker())
+        );
+
+        return okResult(
+          `已为 ${updatedPaperIds.length}/${targets.length} 篇论文补齐标签。`,
+          {
+            totalTargeted: targets.length,
+            updatedCount: updatedPaperIds.length,
+            updatedPaperIds,
+          }
+        );
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }
@@ -2171,6 +2358,304 @@ export function createPaperReadServer(options?: {
   );
 
   server.registerTool(
+    'app_detect_ai_engines',
+    {
+      title: 'Detect Local Subscription CLIs & AI Engines',
+      description:
+        'Detect installed local subscription CLIs (agy, claude, codex, gemini) and report active AI engine summary.',
+      inputSchema: {
+        probe_versions: z.boolean().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const summary = summarizeAiEngine(configStore.get(), {
+          probeVersions: args?.probe_versions !== false,
+        });
+        return okResult(summary.activeLabel, { summary });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_save_region_image',
+    {
+      title: 'Save Cropped Region Image',
+      description:
+        'Persist a canvas-cropped Figure/Table JPEG into {paper}/assets/regions/ so standalone notes and Obsidian can display it directly.',
+      inputSchema: {
+        paper_id: z.string().min(1),
+        region_id: z.string().min(1),
+        data_uri: z.string().min(64),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const res = vault.saveRegionImage(args.paper_id, args.region_id, args.data_uri);
+        return okResult('ok', res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_start_cli_install',
+    {
+      title: 'Install Subscription CLI in Background',
+      description:
+        'Run the official installer for agy, claude, codex, or gemini asynchronously with progress tracking.',
+      inputSchema: {
+        kind: z.enum(['agy', 'claude', 'codex', 'gemini']),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const job = cliInstaller.startInstall(args.kind as CliEngineKind);
+        return okResult(job.stageMessage, { job });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_poll_cli_install',
+    {
+      title: 'Poll Subscription CLI Install Progress',
+      description:
+        'Poll background install progress for subscription CLIs and return updated engine summary when finished.',
+      inputSchema: {
+        kind: z.enum(['agy', 'claude', 'codex', 'gemini']).optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const statuses = cliInstaller.listStatuses();
+        const job = args?.kind ? statuses[args.kind as CliEngineKind] : undefined;
+        const summary =
+          job?.status === 'done'
+            ? summarizeAiEngine(configStore.get(), { probeVersions: true })
+            : undefined;
+        return okResult('ok', { job, statuses, summary });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_cancel_cli_install',
+    {
+      title: 'Cancel Subscription CLI Install',
+      description: 'Cancel an active background CLI installation.',
+      inputSchema: {
+        kind: z.enum(['agy', 'claude', 'codex', 'gemini']),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const job = cliInstaller.cancelInstall(args.kind as CliEngineKind);
+        return okResult(job.stageMessage, { job });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_open_cli_login',
+    {
+      title: 'Open System Terminal for Subscription CLI Login',
+      description:
+        'Launch the OS terminal running the subscription CLI login flow so the user can complete OAuth authorization in browser without copying commands.',
+      inputSchema: {
+        kind: z.enum(['agy', 'claude', 'codex', 'gemini']),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const customPath = configStore.get().aiEngine?.cliPaths?.[args.kind as CliEngineKind];
+        const res = launchCliTerminalLogin(args.kind as CliEngineKind, customPath);
+        return okResult(res.message, res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_test_ai_engine',
+    {
+      title: 'Test Local AI Engine Connectivity',
+      description:
+        'Send a lightweight connectivity test to the configured or specified subscription CLI / OpenAI / Ollama provider.',
+      inputSchema: {
+        provider: z
+          .enum(['auto', 'agy', 'claude', 'codex', 'gemini', 'openai', 'ollama'])
+          .optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const result = await testAiEngineConnection(
+          configStore.get(),
+          args?.provider as AiEngineProvider | undefined
+        );
+        return okResult(
+          `${result.providerLabel} 连接成功 (${result.elapsedMs}ms): ${result.reply}`,
+          result as unknown as Record<string, unknown>
+        );
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_prepare_skill_interview',
+    {
+      title: 'Prepare Dynamic /grill-me Interview Questions',
+      description:
+        'Read previews of the selected paper(s) and generate 2-3 paper-specific /grill-me clarifying questions using the local AI engine.',
+      inputSchema: {
+        skill_id: z.enum([
+          'paper-deep-read',
+          'paper-critique',
+          'paper-compare',
+          'literature-survey',
+          'idea-evaluator',
+          'academic-writing',
+          'paper-qa',
+        ]),
+        paper_ids: z.array(z.string()).default([]),
+        user_input: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const result = await prepareSkillInterview({
+          vault,
+          settings: configStore.get(),
+          skillId: args.skill_id as ResearchSkillId,
+          paperIds: args.paper_ids || [],
+          userInput: args.user_input,
+        });
+        return okResult('ok', result as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_start_skill_job',
+    {
+      title: 'Start Async Skill Note Generation Job',
+      description:
+        'Launch an asynchronous background skill job using the local subscription CLI / API engine to generate and save a categorized Markdown note.',
+      inputSchema: {
+        skill_id: z.enum([
+          'paper-deep-read',
+          'paper-critique',
+          'paper-compare',
+          'literature-survey',
+          'idea-evaluator',
+          'academic-writing',
+          'paper-qa',
+        ]),
+        paper_ids: z.array(z.string()).default([]),
+        user_input: z.string().optional(),
+        answers: z
+          .array(
+            z.object({
+              questionId: z.string(),
+              question: z.string(),
+              selected: z.array(z.string()),
+              customText: z.string().optional(),
+            })
+          )
+          .optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const job = skillJobs.startJob({
+          vault,
+          settings: configStore.get(),
+          skillId: args.skill_id as ResearchSkillId,
+          paperIds: args.paper_ids || [],
+          userInput: args.user_input,
+          answers: args.answers as SkillInterviewAnswer[] | undefined,
+        });
+        return okResult(job.stageMessage, { job });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_poll_skill_job',
+    {
+      title: 'Poll Async Skill Job Status',
+      description: 'Check current progress, status, or created note of a background skill job.',
+      inputSchema: {
+        job_id: z.string().min(1),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      const job = skillJobs.getJob(args.job_id);
+      if (!job) return errResult(`Skill job not found: ${args.job_id}`);
+      return okResult(job.stageMessage, { job });
+    }
+  );
+
+  server.registerTool(
+    'app_list_skill_jobs',
+    {
+      title: 'List Active and Recent Skill Jobs',
+      description: 'Return all active and recently completed background skill jobs.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      return okResult('ok', { jobs: skillJobs.listJobs() });
+    }
+  );
+
+  server.registerTool(
+    'app_cancel_skill_job',
+    {
+      title: 'Cancel Running Skill Job',
+      description: 'Abort a running background skill job and terminate its subprocess.',
+      inputSchema: {
+        job_id: z.string().min(1),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      const job = skillJobs.cancelJob(args.job_id);
+      if (!job) return errResult(`Skill job not found: ${args.job_id}`);
+      return okResult(job.stageMessage, { job });
+    }
+  );
+
+  server.registerTool(
     'app_create_note',
     {
       title: 'Create Vault Note',
@@ -2230,9 +2715,14 @@ async function main() {
   await server.connect(transport);
 }
 
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(__filename);
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  }
+})();
 if (isMain) {
   main().catch((err) => {
     console.error('[paper-read] fatal error:', err);

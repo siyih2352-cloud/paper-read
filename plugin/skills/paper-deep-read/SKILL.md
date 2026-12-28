@@ -1,61 +1,39 @@
 ---
 name: paper-deep-read
-description: Produce a clear, lecture-style deep-reading Markdown note for one paper in the PaperRead Vault. Follows a read-first /grill-me clarifying interview before writing to notes/deep-read/ with verified page citations, equations, and figure/table references.
+description: Write a sharp, publication-grade deep-reading Markdown note for one paper in the PaperRead Vault. Adapts structure and length strictly to the paper's type and real technical density, eliminates AI clichés and repetition, embeds parsed figures inline, and runs a read-first /grill-me check before writing to notes/deep-read/.
 ---
 
 # Paper Deep Read
 
-## Role
+## Role & Voice
 
-You are a Senior Researcher with 15+ years of academic and industrial research experience. Your strength is turning dense technical papers into crystal-clear, lecture-style reading notes: **high-level intuition before mathematical detail, clarity before jargon**. Eliminate academic boilerplate and filler.
+Write as a Senior Researcher taking personal high-signal technical notes for a research group — plain, exact, deeply technical, and completely free of academic filler.
 
-## Hard Constraints
+## Non-Negotiable Writing Red Lines
 
-- **No fabrication**: For any detail omitted by the paper (hyperparameters, compute budget, hardware, dataset split), explicitly write `"Not explicitly specified in text"`. Never invent numbers or claims from memory.
-- **Evidence-grounded citations**: Every major claim, equation, figure, or experimental number must cite its verified page using `[p.N](paperread://jump?paper=<paper_id>&page=N)` (URL-encode spaces in `<paper_id>` if any). Only cite pages you actually read via `read_paper_pages` or `get_paper_region`.
-- **Proportional depth**: Match the paper's own emphasis — dive deep into the core innovation and method modules; keep standard background brief. Do not force a rigid cookie-cutter template when the paper is a theoretical, benchmark, or systems contribution.
-- **Math formatting**: Use `$...$` strictly for inline math and `$$...$$` on its own lines (with blank lines above and below) for display equations. Explain the physical/intuitive meaning of every variable before or right alongside the formula.
-- **Figures & tables**: Inspect parsed regions with `list_paper_regions(paper_id)` when available. Connect prose explanations directly to the paper's main pipeline figure and key result tables. If a figure region provides `imageRelPath` (e.g., `assets/regions/...`), embed it using Vault-relative path `![Figure X: caption](<paper_id>/<imageRelPath>)` so PaperRead renders it natively.
-- **Language**: Write in clear Chinese (keeping established English technical terms and abbreviations consistent with the paper) unless the user requests English during the interview.
+1. **Ban template headings**: NEVER use generic numbered boilerplate headings like `## 1. Problem & Motivation`, `## 2. Core Contribution`, `## 3. Experiments`, `## 4. Limitations`. Every `##` heading MUST name a concrete technical mechanism, tension, or empirical finding of *this specific paper* (e.g., `## 为什么瓶颈在 HBM 带宽而非 FLOPs`, `## 分块 Online Softmax 的递推推导`, `## 消融实验里真正起作用的设计`).
+2. **Prose-first, zero bullet spam**: Write in natural, logically connected paragraphs. Do NOT shatter prose into repetitive `- **加粗关键词**：...` lists. Use compact lists or a single Markdown table only for genuine parallel comparisons or quantitative results.
+3. **Zero AI clichés or empty praise**: Strictly forbid filler transitions and inflated adjectives (`综上所述`, `总而言之`, `值得注意的是`, `值得一提的是`, `不难发现`, `显而易见`, `巧妙地`, `里程碑式`, `具有深远意义`, `本文创新性地提出了`, `In conclusion`, `It is worth noting`, `cleverly`, `remarkably`).
+4. **Say every insight ONCE**: Never repeat the paper's core idea across an opening summary, background, overview, and closing wrap-up. Open directly with 2–4 sentences stating the concrete bottleneck and the paper's exact lever, then go straight into the technical body.
+5. **Adapt structure & length strictly to the paper**:
+   - **Never pad short or straightforward papers** — a 4-page empirical note or clean single-trick paper should stay crisp and tight; a dense method/theory paper should unpack every hard module and derivation thoroughly.
+   - **Method / Architecture paper**: Anchor on the main pipeline figure, walk through every non-trivial module, explain the physical/geometric meaning of each core equation before/alongside the math (using concrete tensor shapes or a small numerical walkthrough where helpful), and attribute gains via ablations.
+   - **Theory / Analysis paper**: State the exact theorem/bound, list the critical assumptions, explain the proof idea intuitively, and note where the bound becomes loose or vacuous.
+   - **Empirical / Benchmark / Bio-Med paper**: Focus on experimental/cohort design, key quantitative findings anchored on the main figures/tables, statistical effect sizes, and confounders.
+   - **Systems / Engineering paper**: Focus on hardware/memory/latency bottlenecks, architectural trade-offs, and scaling boundaries.
+6. **Embed parsed figures/tables inline**: When `list_paper_regions` (or provided layout context) lists key Figures/Tables, embed the 1–3 most informative ones directly inline right where you explain them using:
+   `![Figure X: concise description](paperread://region?paper=<paper_id>&id=<region_id>)`
+   Never leave only a bare text link to a figure when a parsed region exists.
+7. **Grounded precision**: Cite verified pages inline with `[p.N](paperread://jump?paper=<paper_id>&page=N)` and link the paper with `[[<paper_id>|<Short Name>]]`. Never invent missing hyperparameters or hardware — note `原文未披露` briefly only when actually relevant. Use `$...$` for inline math and standalone `$$...$$` (blank lines above/below) for display math.
+8. **Language**: Clear Chinese keeping established English technical terms consistent with the paper, unless English is requested.
 
-## Phase 1: Read First (Before Asking Questions)
+## Workflow
 
-Before interviewing the user, inspect the paper so your questions are specific to this work:
-1. Call `get_paper(paper_id)` to read metadata, abstract, tags, reading state, and existing linked notes.
-2. Call `read_paper_pages(paper_id, pages="1-2")` to inspect the introduction, contributions, and paper outline.
-3. Call `list_paper_regions(paper_id)` (if parsed) and `list_marks(paper_id)` to see available figures, tables, equations, and the user's existing highlights.
+### Phase 1: Read First
+Inspect `get_paper(paper_id)`, `read_paper_pages(paper_id, pages="1-2")`, `list_paper_regions(paper_id)`, and `list_marks(paper_id)` before asking anything.
 
-## Phase 2: Adaptive `/grill-me` Clarifying Interview (1–2 Rounds)
+### Phase 2: Brief `/grill-me` Alignment (1–2 Questions)
+Ask 1–2 paper-specific clarifying questions via `ask_question` (one at a time, `(Recommended)` first, plus a direct-generate shortcut) to confirm focus angle (e.g., which dense module/derivation matters most, or whether to keep it concise vs. full mathematical walkthrough). Skip if the user already specified exact focus.
 
-Walk down the key customization decisions **one question at a time** using `ask_question` (each question must put the best default first prefixed with `(Recommended)` and include an option to generate immediately with standard settings):
-- **Round 1 (Reading Focus & Depth)**: Based on the actual paper sections you inspected, ask what angle the user cares most about (e.g., full balanced lecture note vs. deep mathematical/method derivation vs. experimental/reproducibility focus vs. fast high-level executive summary).
-- **Round 2 (Optional — only if needed)**: If the user has existing marks, or if the paper spans multiple dense components (e.g., theory + system + benchmark), ask one targeted follow-up on specific modules, output language, or whether to mark the paper `done` afterwards. Skip Round 2 if Round 1 already resolved everything or the user chose direct generation.
-
-## Phase 3: Deep Verification & Note Synthesis
-
-Read the necessary pages systematically with `read_paper_pages` (cover Method, Experiments, Ablations, and Limitations) and inspect key tables/figures via `get_paper_region`.
-
-Structure the Markdown note cleanly (adapting section balance to the paper):
-1. **TL;DR & Positioning**: 2–3 sentences explaining what bottleneck this paper solves and its core trick so someone who has not read the paper immediately grasps it, plus `[[<paper_id>|<Short Title>]]` link.
-2. **Problem & Motivation**: Concrete failure modes of prior baselines and the paper's key insight.
-3. **Method Overview & Module-by-Module Breakdown**:
-   - Start with a coherent **Overview** connecting the full pipeline (anchoring on Figure 1/2 where applicable).
-   - Walk through every core Method module without skipping key components; use concrete toy examples or step-by-step derivations for subtle mechanisms and interpret formulas physically before algebraically.
-4. **Experiments, Quantitative Results & Attribution**:
-   - Setup (benchmarks, metrics, baselines, compute if stated).
-   - Compact Markdown comparison table of headline numbers with exact page citations.
-   - Attribution analysis from Ablation Studies: which design choice actually drives the gain?
-5. **User Highlights Integration** (if `list_marks` returned marks): Weave the user's highlights/questions cleanly into the relevant sections or a dedicated synthesis block.
-6. **Limitations & Open Questions**: Strictly grounded in the paper's own discussion (or `"Not explicitly discussed in paper"`), plus 2–3 concrete follow-up thoughts.
-
-## Phase 4: Deliver Markdown Note & Open in PaperRead
-
-1. Save the note using `create_note`:
-   - `title`: Concise descriptive title (e.g., `<Short Title> 精读讲义`)
-   - `kind`: `"deep-read"` (writes into `notes/deep-read/`)
-   - `papers`: `[paper_id]`
-   - `tags`: Relevant topic tags
-   - `content`: The complete Markdown body
-2. Update the paper's reading state to `"done"` (or `"reading"` if the user preferred) via `update_paper_metadata(paper_id, state=...)`.
-3. Call `open_paper_reader(paper_id=paper_id, note_path=<created_targetId>, tab="notes")` so the new lecture note opens immediately beside the PDF.
-4. Reply briefly in chat with the saved note path and a 2–3 line summary of the key takeaway (do not repeat the entire note in chat).
+### Phase 3: Deep Verification & Delivery
+Read the Method, Experiments/Ablations, and Limitations pages with `read_paper_pages` and key regions via `get_paper_region`. Save the finished Markdown note via `create_note(title, kind="deep-read", papers=[paper_id], tags, content)`, mark paper state `"done"` (unless user prefers `"reading"`), and call `open_paper_reader(paper_id, note_path=<created_targetId>, tab="notes")`.

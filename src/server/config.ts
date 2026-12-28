@@ -2,19 +2,36 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  AiEngineProvider,
   BilibiliTranslateModel,
+  CliEngineKind,
   PluginSettings,
   PublicPluginSettings,
   ThemePreset,
   TitleDisplayMode,
 } from '../shared/types.js';
 
+const VALID_AI_ENGINE_PROVIDERS: ReadonlySet<AiEngineProvider> = new Set([
+  'auto',
+  'agy',
+  'claude',
+  'codex',
+  'gemini',
+  'openai',
+  'ollama',
+]);
+
+function normalizeAiEngineProvider(val: unknown): AiEngineProvider {
+  return typeof val === 'string' && VALID_AI_ENGINE_PROVIDERS.has(val as AiEngineProvider)
+    ? (val as AiEngineProvider)
+    : 'auto';
+}
+
 const VALID_THEME_PRESETS: ReadonlySet<ThemePreset> = new Set([
   'default',
   'claude',
   'codex',
   'linear',
-  'paper',
 ]);
 
 function normalizeThemePreset(val: unknown): ThemePreset {
@@ -52,6 +69,23 @@ export function getDefaultSettings(): PluginSettings {
         model: '',
       },
     },
+    aiEngine: {
+      provider: 'auto',
+      cliPaths: {},
+      cliModels: {},
+      timeoutSec: 240,
+      autoOpenGeneratedNote: true,
+      useTranslationApiFallback: true,
+      openai: {
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: '',
+        model: 'gpt-4o',
+      },
+      ollama: {
+        baseUrl: 'http://127.0.0.1:11434',
+        model: '',
+      },
+    },
     parser: {
       accessToken: process.env.PADDLEOCR_ACCESS_TOKEN || '',
       model: 'PaddleOCR-VL-1.5',
@@ -67,6 +101,7 @@ export function getDefaultSettings(): PluginSettings {
     translationFontSize: 14,
     titleDisplayMode: 'original',
     themePreset: 'default',
+    autoTagOnImport: true,
   };
 }
 
@@ -108,6 +143,38 @@ export class ConfigStore {
             ollama: {
               ...defaults.translation.ollama,
               ...(raw.translation?.ollama || {}),
+            },
+          },
+          aiEngine: {
+            ...defaults.aiEngine,
+            ...(raw.aiEngine || {}),
+            provider: normalizeAiEngineProvider(raw.aiEngine?.provider),
+            cliPaths: {
+              ...(raw.aiEngine?.cliPaths || {}),
+            },
+            cliModels: {
+              ...(raw.aiEngine?.cliModels || {}),
+            },
+            timeoutSec:
+              typeof raw.aiEngine?.timeoutSec === 'number' &&
+              Number.isFinite(raw.aiEngine.timeoutSec)
+                ? Math.max(30, Math.min(900, Math.round(raw.aiEngine.timeoutSec)))
+                : defaults.aiEngine.timeoutSec,
+            autoOpenGeneratedNote:
+              typeof raw.aiEngine?.autoOpenGeneratedNote === 'boolean'
+                ? raw.aiEngine.autoOpenGeneratedNote
+                : defaults.aiEngine.autoOpenGeneratedNote,
+            useTranslationApiFallback:
+              typeof raw.aiEngine?.useTranslationApiFallback === 'boolean'
+                ? raw.aiEngine.useTranslationApiFallback
+                : defaults.aiEngine.useTranslationApiFallback,
+            openai: {
+              ...defaults.aiEngine.openai,
+              ...(raw.aiEngine?.openai || {}),
+            },
+            ollama: {
+              ...defaults.aiEngine.ollama,
+              ...(raw.aiEngine?.ollama || {}),
             },
           },
           parser: {
@@ -159,6 +226,7 @@ export class ConfigStore {
   getPublic(): PublicPluginSettings {
     const s = this.settings;
     const key = s.translation.openai.apiKey || '';
+    const engineKey = s.aiEngine?.openai?.apiKey || '';
     const token = s.parser.accessToken || '';
     const esKey = s.easyscholar?.secretKey || '';
     return {
@@ -173,6 +241,7 @@ export class ConfigStore {
           ? s.titleDisplayMode
           : 'original',
       themePreset: normalizeThemePreset(s.themePreset),
+      autoTagOnImport: s.autoTagOnImport !== false,
       lastOpenedPaperId: s.lastOpenedPaperId,
       lastOpenedPage: s.lastOpenedPage,
       translation: {
@@ -188,6 +257,24 @@ export class ConfigStore {
         ollama: {
           baseUrl: s.translation.ollama.baseUrl,
           model: s.translation.ollama.model,
+        },
+      },
+      aiEngine: {
+        provider: normalizeAiEngineProvider(s.aiEngine?.provider),
+        cliPaths: { ...(s.aiEngine?.cliPaths || {}) },
+        cliModels: { ...(s.aiEngine?.cliModels || {}) },
+        timeoutSec: s.aiEngine?.timeoutSec ?? 240,
+        autoOpenGeneratedNote: s.aiEngine?.autoOpenGeneratedNote !== false,
+        useTranslationApiFallback: s.aiEngine?.useTranslationApiFallback !== false,
+        openai: {
+          baseUrl: s.aiEngine?.openai?.baseUrl || 'https://api.openai.com/v1',
+          apiKeyMasked: maskSecret(engineKey),
+          hasApiKey: engineKey.length > 0,
+          model: s.aiEngine?.openai?.model || 'gpt-4o',
+        },
+        ollama: {
+          baseUrl: s.aiEngine?.ollama?.baseUrl || 'http://127.0.0.1:11434',
+          model: s.aiEngine?.ollama?.model || '',
         },
       },
       parser: {
@@ -214,12 +301,30 @@ export class ConfigStore {
     translationFontSize?: number;
     titleDisplayMode?: TitleDisplayMode;
     themePreset?: ThemePreset;
+    autoTagOnImport?: boolean;
     lastOpenedPaperId?: string;
     lastOpenedPage?: number;
     translation?: {
       provider?: 'auto' | 'bilibili' | 'free' | 'openai' | 'ollama';
       targetLang?: string;
       bilibiliModel?: BilibiliTranslateModel;
+      openai?: {
+        baseUrl?: string;
+        apiKey?: string;
+        model?: string;
+      };
+      ollama?: {
+        baseUrl?: string;
+        model?: string;
+      };
+    };
+    aiEngine?: {
+      provider?: AiEngineProvider;
+      cliPaths?: Partial<Record<CliEngineKind, string>>;
+      cliModels?: Partial<Record<CliEngineKind, string>>;
+      timeoutSec?: number;
+      autoOpenGeneratedNote?: boolean;
+      useTranslationApiFallback?: boolean;
       openai?: {
         baseUrl?: string;
         apiKey?: string;
@@ -268,6 +373,10 @@ export class ConfigStore {
         patch.themePreset !== undefined
           ? normalizeThemePreset(patch.themePreset)
           : normalizeThemePreset(cur.themePreset),
+      autoTagOnImport:
+        patch.autoTagOnImport !== undefined
+          ? Boolean(patch.autoTagOnImport)
+          : cur.autoTagOnImport !== false,
       lastOpenedPaperId:
         patch.lastOpenedPaperId !== undefined
           ? patch.lastOpenedPaperId
@@ -304,6 +413,71 @@ export class ConfigStore {
             patch.translation?.ollama?.model !== undefined
               ? patch.translation.ollama.model.trim()
               : cur.translation.ollama.model,
+        },
+      },
+      aiEngine: {
+        provider:
+          patch.aiEngine?.provider !== undefined
+            ? normalizeAiEngineProvider(patch.aiEngine.provider)
+            : normalizeAiEngineProvider(cur.aiEngine?.provider),
+        cliPaths: {
+          ...(cur.aiEngine?.cliPaths || {}),
+          ...(patch.aiEngine?.cliPaths
+            ? Object.fromEntries(
+                Object.entries(patch.aiEngine.cliPaths).map(([k, v]) => [
+                  k,
+                  typeof v === 'string' ? v.trim() : '',
+                ])
+              )
+            : {}),
+        },
+        cliModels: {
+          ...(cur.aiEngine?.cliModels || {}),
+          ...(patch.aiEngine?.cliModels
+            ? Object.fromEntries(
+                Object.entries(patch.aiEngine.cliModels).map(([k, v]) => [
+                  k,
+                  typeof v === 'string' ? v.trim() : '',
+                ])
+              )
+            : {}),
+        },
+        timeoutSec:
+          typeof patch.aiEngine?.timeoutSec === 'number' &&
+          Number.isFinite(patch.aiEngine.timeoutSec)
+            ? Math.max(30, Math.min(900, Math.round(patch.aiEngine.timeoutSec)))
+            : cur.aiEngine?.timeoutSec ?? 240,
+        autoOpenGeneratedNote:
+          patch.aiEngine?.autoOpenGeneratedNote !== undefined
+            ? Boolean(patch.aiEngine.autoOpenGeneratedNote)
+            : cur.aiEngine?.autoOpenGeneratedNote !== false,
+        useTranslationApiFallback:
+          patch.aiEngine?.useTranslationApiFallback !== undefined
+            ? Boolean(patch.aiEngine.useTranslationApiFallback)
+            : cur.aiEngine?.useTranslationApiFallback !== false,
+        openai: {
+          baseUrl:
+            patch.aiEngine?.openai?.baseUrl !== undefined
+              ? patch.aiEngine.openai.baseUrl.trim()
+              : cur.aiEngine?.openai?.baseUrl || 'https://api.openai.com/v1',
+          apiKey:
+            patch.aiEngine?.openai?.apiKey !== undefined
+              ? patch.aiEngine.openai.apiKey.trim()
+              : cur.aiEngine?.openai?.apiKey || '',
+          model:
+            patch.aiEngine?.openai?.model !== undefined
+              ? patch.aiEngine.openai.model.trim()
+              : cur.aiEngine?.openai?.model || 'gpt-4o',
+        },
+        ollama: {
+          baseUrl:
+            patch.aiEngine?.ollama?.baseUrl !== undefined
+              ? patch.aiEngine.ollama.baseUrl.trim()
+              : cur.aiEngine?.ollama?.baseUrl || 'http://127.0.0.1:11434',
+          model:
+            patch.aiEngine?.ollama?.model !== undefined
+              ? patch.aiEngine.ollama.model.trim()
+              : cur.aiEngine?.ollama?.model || '',
         },
       },
       parser: {

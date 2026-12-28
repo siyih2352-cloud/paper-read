@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Languages, Loader2, RefreshCw, Upload, X } from 'lucide-react';
+import { Languages, Loader2, RefreshCw, Sparkles, Upload, X } from 'lucide-react';
 import type { PaperRecord, ReadingState } from '../../shared/types';
 import type { PaperReadHostBridge } from '../lib/mcp';
 import { uploadPdfChunked } from '../lib/upload';
@@ -37,6 +37,7 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [translatingTitle, setTranslatingTitle] = useState(false);
+  const [autoTagging, setAutoTagging] = useState(false);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -83,6 +84,30 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleAutoTag = async () => {
+    setAutoTagging(true);
+    setError(null);
+    try {
+      const res = await bridge.callTool<{
+        paper: PaperRecord;
+        tags: string[];
+        updated: boolean;
+      }>('app_auto_tag_papers', {
+        paper_id: paper.paperId,
+        force: true,
+      });
+      if (res?.tags?.length) {
+        setTagsRaw(res.tags.join(', '));
+      } else {
+        setError('未能从本文提取到合适标签，请手动填写。');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAutoTagging(false);
     }
   };
 
@@ -379,11 +404,38 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
                 </datalist>
               </div>
               <div>
-                <label className="field-label">标签</label>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    marginBottom: 4,
+                  }}
+                >
+                  <label className="field-label" style={{ marginBottom: 0 }}>
+                    标签
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ height: 20, padding: '0 5px', fontSize: 11 }}
+                    disabled={autoTagging || busy}
+                    onClick={handleAutoTag}
+                    title="结合 AI 与原文关键词自动生成标签（优先复用文库已有标签）"
+                  >
+                    {autoTagging ? (
+                      <Loader2 size={10} className="spin" />
+                    ) : (
+                      <Sparkles size={10} />
+                    )}
+                    自动
+                  </button>
+                </div>
                 <input
                   className="input"
                   value={tagsRaw}
                   onChange={(e) => setTagsRaw(e.target.value)}
+                  placeholder="逗号分隔"
                 />
               </div>
               <div>

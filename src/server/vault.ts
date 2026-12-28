@@ -67,6 +67,7 @@ interface PaperRow {
   has_pdf: number;
   has_notes: number;
   has_paper_md: number;
+  has_layout?: number;
   page_count: number;
   state: string;
   tags_json: string;
@@ -198,6 +199,8 @@ export class VaultEngine {
   private vaultPath: string;
   private db!: DatabaseSync;
   private agenteroCatalogDetected = false;
+  private papersMutationVersion = 0;
+  private cachedDuplicates: { version: number; groups: DuplicateGroup[] } | null = null;
 
   constructor(dataDir: string, vaultPath: string) {
     this.dataDir = dataDir;
@@ -227,6 +230,8 @@ export class VaultEngine {
       // ignore close errors
     }
     this.vaultPath = resolved;
+    this.papersMutationVersion++;
+    this.cachedDuplicates = null;
     this.ensureVaultSkeleton();
     this.openDb();
   }
@@ -291,6 +296,7 @@ export class VaultEngine {
         has_pdf INTEGER NOT NULL DEFAULT 0,
         has_notes INTEGER NOT NULL DEFAULT 0,
         has_paper_md INTEGER NOT NULL DEFAULT 0,
+        has_layout INTEGER NOT NULL DEFAULT 0,
         page_count INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL DEFAULT 'unread',
         tags_json TEXT NOT NULL DEFAULT '[]',
@@ -330,6 +336,9 @@ export class VaultEngine {
       );
       CREATE INDEX IF NOT EXISTS idx_npl_paper ON note_paper_links(paper_id);
       CREATE INDEX IF NOT EXISTS idx_npl_note ON note_paper_links(note_path);
+      CREATE INDEX IF NOT EXISTS idx_papers_topic ON papers(topic);
+      CREATE INDEX IF NOT EXISTS idx_papers_state ON papers(state);
+      CREATE INDEX IF NOT EXISTS idx_papers_updated ON papers(updated_at DESC);
     `);
 
     try {
@@ -381,6 +390,23 @@ export class VaultEngine {
     }
     if (!cols.has('title_zh')) {
       this.db.exec("ALTER TABLE papers ADD COLUMN title_zh TEXT NOT NULL DEFAULT '';");
+    }
+    if (!cols.has('has_layout')) {
+      this.db.exec('ALTER TABLE papers ADD COLUMN has_layout INTEGER NOT NULL DEFAULT 0;');
+      // Backfill has_layout for existing rows cleanly on migration
+      const existingIds = this.db
+        .prepare('SELECT paper_id FROM papers')
+        .all() as Array<{ paper_id: string }>;
+      const upd = this.db.prepare('UPDATE papers SET has_layout = 1 WHERE paper_id = ?');
+      for (const r of existingIds) {
+        try {
+          if (fs.existsSync(path.join(this.safeResolve(r.paper_id), 'source', 'layout.json'))) {
+            upd.run(r.paper_id);
+          }
+        } catch {
+          // ignore
+        }
+      }
     }
 
     const noteCols = new Set(
@@ -681,6 +707,8 @@ export class VaultEngine {
   }
 
   private removePaperFromIndex(paperId: string): void {
+    this.papersMutationVersion++;
+    this.cachedDuplicates = null;
     this.db.prepare('DELETE FROM papers WHERE paper_id = ?').run(paperId);
     this.db.prepare('DELETE FROM paper_pages WHERE paper_id = ?').run(paperId);
     this.db.prepare('DELETE FROM fts_chunks WHERE source_id = ?').run(paperId);
@@ -916,15 +944,17 @@ export class VaultEngine {
         .run(title, paperId);
     }
 
+    const hasLayoutNow = fs.existsSync(path.join(absDir, 'source', 'layout.json')) ? 1 : 0;
+
     this.db
       .prepare(
         `INSERT INTO papers (
           paper_id, title, title_zh, authors_json, year, venue, arxiv_id, doi, abstract,
           impact_factor, journal_metrics_json,
           topic, pdf_filename, pdf_size_bytes, pdf_sha256, has_pdf, has_notes,
-          has_paper_md, page_count, state, tags_json, marks_count, pdf_mtime_ms,
+          has_paper_md, has_layout, page_count, state, tags_json, marks_count, pdf_mtime_ms,
           notes_mtime_ms, paper_md_mtime_ms, marks_mtime_ms, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(paper_id) DO UPDATE SET
           title = excluded.title,
           title_zh = excluded.title_zh,
@@ -943,6 +973,7 @@ export class VaultEngine {
           has_pdf = excluded.has_pdf,
           has_notes = excluded.has_notes,
           has_paper_md = excluded.has_paper_md,
+          has_layout = excluded.has_layout,
           page_count = excluded.page_count,
           state = excluded.state,
           tags_json = excluded.tags_json,
@@ -972,6 +1003,7 @@ export class VaultEngine {
         validPdf ? 1 : 0,
         notesMtime > 0 ? 1 : 0,
         paperMdMtime > 0 ? 1 : 0,
+        hasLayoutNow,
         pageCount,
         state,
         JSON.stringify(tags),
@@ -984,6 +1016,8 @@ export class VaultEngine {
         nowIso
       );
 
+    this.papersMutationVersion++;
+    this.cachedDuplicates = null;
     return true;
   }
 
@@ -1166,7 +1200,7 @@ export class VaultEngine {
       hasPdf: row.has_pdf === 1,
       hasNotes: row.has_notes === 1,
       hasPaperMd: row.has_paper_md === 1,
-      hasLayout: fs.existsSync(path.join(absDir, 'source', 'layout.json')),
+      hasLayout: row.has_layout === 1,
       pageCount: row.page_count,
       state: (row.state as ReadingState) || 'unread',
       tags: safeJsonParse<string[]>(row.tags_json, []),
@@ -1842,8 +1876,17 @@ export class VaultEngine {
   }
 
   findDuplicates(): DuplicateGroup[] {
+    if (
+      this.cachedDuplicates &&
+      this.cachedDuplicates.version === this.papersMutationVersion
+    ) {
+      return this.cachedDuplicates.groups;
+    }
     const papers = this.listPapers();
-    if (papers.length < 2) return [];
+    if (papers.length < 2) {
+      this.cachedDuplicates = { version: this.papersMutationVersion, groups: [] };
+      return [];
+    }
 
     // Union-Find over paper indices
     const parent = papers.map((_, i) => i);
@@ -1938,6 +1981,7 @@ export class VaultEngine {
       });
     }
 
+    this.cachedDuplicates = { version: this.papersMutationVersion, groups };
     return groups;
   }
 
@@ -2260,7 +2304,11 @@ export class VaultEngine {
 
   // ---- Notes & Wikilinks ----
 
-  resolveWikilink(rawTarget: string): WikilinkTarget {
+  resolveWikilink(
+    rawTarget: string,
+    cachedPapers?: PaperRecord[],
+    cachedNotes?: VaultNoteSummary[]
+  ): WikilinkTarget {
     const [rawPathPart, aliasPart] = rawTarget.split('|');
     const target = rawPathPart.trim().split('#')[0].trim();
     const alias = aliasPart?.trim();
@@ -2271,8 +2319,8 @@ export class VaultEngine {
     const targetLower = target.toLowerCase();
     const targetNoExt = targetLower.replace(/\.md$/i, '');
 
-    const papers = this.listPapers();
-    const notes = this.listVaultNotes();
+    const papers = cachedPapers ?? this.listPapers();
+    const notes = cachedNotes ?? this.listVaultNotes();
 
     const matches: Array<{ type: 'paper' | 'note'; id: string; title: string }> = [];
 
@@ -2323,11 +2371,19 @@ export class VaultEngine {
   extractWikilinks(markdown: string): WikilinkTarget[] {
     const found = new Map<string, WikilinkTarget>();
     const regex = /\[\[([^\[\]\n]+)\]\]/g;
+    const rawTargets: string[] = [];
     let m: RegExpExecArray | null;
     while ((m = regex.exec(markdown)) !== null) {
       const raw = m[1].trim();
       if (!raw || found.has(raw)) continue;
-      found.set(raw, this.resolveWikilink(raw));
+      found.set(raw, { raw, resolvedType: 'missing' });
+      rawTargets.push(raw);
+    }
+    if (rawTargets.length === 0) return [];
+    const papers = this.listPapers();
+    const notes = this.listVaultNotes();
+    for (const raw of rawTargets) {
+      found.set(raw, this.resolveWikilink(raw, papers, notes));
     }
     return [...found.values()];
   }
@@ -2997,6 +3053,53 @@ export class VaultEngine {
     return layout.regions.find((r) => r.id === regionId) || null;
   }
 
+  markPaperHasLayout(paperId: string): void {
+    this.db.prepare('UPDATE papers SET has_layout = 1 WHERE paper_id = ?').run(paperId);
+  }
+
+  saveRegionImage(
+    paperId: string,
+    regionId: string,
+    dataUri: string
+  ): { relPath: string } {
+    const match = dataUri.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!match) {
+      throw new Error('Invalid image data URI.');
+    }
+    const ext = match[1].toLowerCase() === 'png' ? 'png' : 'jpg';
+    const buf = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+    if (buf.byteLength < 64 || buf.byteLength > 10 * 1024 * 1024) {
+      throw new Error('Region image size out of bounds.');
+    }
+    const absDir = this.safeResolve(paperId);
+    const regionsDir = path.join(absDir, 'assets', 'regions');
+    fs.mkdirSync(regionsDir, { recursive: true });
+    const safeId = regionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const relPath = `assets/regions/${safeId}.${ext}`;
+    fs.writeFileSync(path.join(absDir, relPath), buf);
+
+    // Persist imageRelPath into layout.json if missing so standalone views & Obsidian reuse it
+    const layoutPath = path.join(absDir, 'source', 'layout.json');
+    if (fs.existsSync(layoutPath)) {
+      const layout = safeJsonParse<PaperLayout | null>(
+        fs.readFileSync(layoutPath, 'utf8'),
+        null
+      );
+      if (layout) {
+        const reg = layout.regions.find((r) => r.id === regionId);
+        if (reg && !reg.imageRelPath) {
+          reg.imageRelPath = relPath;
+          try {
+            fs.writeFileSync(layoutPath, JSON.stringify(layout, null, 2), 'utf8');
+          } catch {
+            // non-fatal
+          }
+        }
+      }
+    }
+    return { relPath };
+  }
+
   // ---- PDF Binary Chunk Streaming & Assets ----
 
   getPdfInfo(
@@ -3061,9 +3164,15 @@ export class VaultEngine {
     mimeType: string;
     dataUri: string;
   } {
-    const cleaned = relAssetPath.replace(/^\/+/, '');
+    let decoded = relAssetPath;
+    try {
+      decoded = decodeURIComponent(relAssetPath);
+    } catch {
+      // keep raw
+    }
+    const cleaned = decoded.replace(/^\/+/, '').replace(/^\.\//, '');
     const candidates: string[] = [
-      path.posix.normalize(path.posix.join(baseVaultRelDir, relAssetPath)),
+      path.posix.normalize(path.posix.join(baseVaultRelDir, decoded)),
     ];
     if (cleaned.startsWith('papers/') || cleaned.startsWith('notes/')) {
       candidates.push(path.posix.normalize(cleaned));

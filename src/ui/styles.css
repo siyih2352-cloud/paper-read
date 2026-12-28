@@ -146,38 +146,6 @@
   --accent-soft: rgba(124, 133, 242, 0.16);
 }
 
-/* Paper (护眼墨纸): low-glare soft paper + serene emerald ink */
-[data-preset="paper"] {
-  --bg-1: #f7f4ec;
-  --bg-2: #efeae0;
-  --bg-3: #e4ded0;
-  --text-1: #232622;
-  --text-2: #596056;
-  --text-3: #878e83;
-  --border-1: #dad4c5;
-  --border-2: #e7e2d5;
-  --accent: #2e6f5e;
-  --accent-fg: #ffffff;
-  --accent-soft: rgba(46, 111, 94, 0.12);
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 13px;
-}
-
-[data-theme="dark"][data-preset="paper"] {
-  --bg-1: #171b18;
-  --bg-2: #1f2521;
-  --bg-3: #121513;
-  --text-1: #e8ece7;
-  --text-2: #9ea89e;
-  --text-3: #6f7970;
-  --border-1: #2f3831;
-  --border-2: #242b26;
-  --accent: #4ca98e;
-  --accent-fg: #0e1714;
-  --accent-soft: rgba(76, 169, 142, 0.16);
-}
-
 * {
   box-sizing: border-box;
 }
@@ -206,6 +174,8 @@ html, body, #root {
 
 /* Top bar */
 .topbar {
+  position: relative;
+  z-index: 50;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -248,7 +218,13 @@ html, body, #root {
 
 .topbar-left {
   flex: 1;
+  min-width: 0;
   overflow: hidden;
+}
+
+.topbar-right {
+  flex-shrink: 0;
+  gap: 4px;
 }
 
 .brand-chip {
@@ -445,6 +421,7 @@ html, body, #root {
   display: flex;
   overflow: hidden;
   position: relative;
+  z-index: 1;
 }
 
 /* Library layout */
@@ -2544,17 +2521,66 @@ html, body, #root {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  width: 280px;
+  width: 248px;
+  max-width: calc(100vw - 20px);
+  max-height: calc(100vh - 64px);
+  overflow-y: auto;
   padding: 6px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-1);
   background: var(--bg-1);
   box-shadow: var(--shadow-lg);
-  z-index: 60;
+  z-index: 80;
   display: flex;
   flex-direction: column;
   gap: 2px;
   animation: modalScaleIn var(--dur-fast) var(--ease-out) both;
+}
+
+.topbar-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 164px;
+  max-width: calc(100vw - 20px);
+  padding: 5px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-1);
+  background: var(--bg-1);
+  box-shadow: var(--shadow-lg);
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: modalScaleIn var(--dur-fast) var(--ease-out) both;
+}
+
+.topbar-more-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-1);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.topbar-more-item:hover {
+  background: var(--bg-2);
+}
+
+.topbar-more-item.danger {
+  color: var(--danger);
+}
+
+.topbar-more-item.danger:hover {
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 
 .reader-skills-menu-header {
@@ -2948,4 +2974,587 @@ html, body, #root {
   padding: 1px 4px;
   border-radius: 4px;
   background: var(--bg-2);
+}
+
+
+/* ==========================================================================
+   Local Subscription CLI / API Engine, Dynamic /grill-me Cards & Job Dock
+   ========================================================================== */
+
+.cli-status-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cli-status-item {
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-2);
+  background: var(--bg-1);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cli-status-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cli-install-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  border: 1px solid var(--border-2);
+}
+
+.cli-install-box code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-1);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.engine-ready-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--success) 32%, var(--border-1));
+  background: color-mix(in srgb, var(--success) 8%, var(--bg-2));
+  font-size: 12px;
+  color: var(--text-1);
+  line-height: 1.45;
+}
+
+.grill-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border-1));
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-2));
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.grill-question-card {
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-1);
+  background: var(--bg-1);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.grill-question-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.grill-q-num {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.grill-options-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.grill-option-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-1);
+  background: var(--bg-2);
+  color: var(--text-1);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background var(--dur-fast);
+}
+
+.grill-option-btn:hover {
+  border-color: var(--accent);
+}
+
+.grill-option-btn.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-1));
+  font-weight: 500;
+}
+
+.grill-option-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-1);
+  background: var(--bg-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent-fg);
+}
+
+.grill-option-dot.active {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.skill-job-stage-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-1);
+  background: var(--bg-2);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.skill-stage-steps {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.skill-stage-step {
+  flex: 1;
+  min-width: 130px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-1);
+  background: var(--bg-1);
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.skill-stage-step.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+
+.skill-stage-step.done {
+  border-color: color-mix(in srgb, var(--success) 40%, var(--border-1));
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 9%, var(--bg-1));
+}
+
+.skill-job-done-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--success) 35%, var(--border-1));
+  background: var(--bg-1);
+}
+
+.bg-jobs-dock {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 70;
+  max-width: min(360px, calc(100vw - 32px));
+}
+
+.bg-job-pill {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-1);
+  background: color-mix(in srgb, var(--bg-1) 96%, var(--bg-2));
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow-lg);
+  animation: dockSlideUp var(--dur-base) var(--ease-out) both;
+}
+
+.bg-job-pill.status-done {
+  border-color: color-mix(in srgb, var(--success) 45%, var(--border-1));
+}
+
+.bg-job-pill.status-failed {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border-1));
+}
+
+.bg-job-pill-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.bg-job-pill-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.bg-job-pill-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+
+/* ==========================================================================
+   v1.15.0 Minimalist Craft: CLI Installer, Clean Workbench, Hover Cards,
+   Academic Reading Typography & Inline Region Figures
+   ========================================================================== */
+
+/* Hover-revealed paper card secondary actions for cleaner visual breathing room */
+.paper-card-hover-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.paper-card:hover .paper-card-hover-actions,
+.paper-card:focus-within .paper-card-hover-actions,
+.paper-card.selected .paper-card-hover-actions {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .paper-card-hover-actions {
+    opacity: 1;
+  }
+}
+
+/* Minimalist AI Workbench Cards */
+.skills-workbench-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0 4px;
+}
+
+.skills-grid-minimal {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.skill-card-minimal {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+  width: 100%;
+  padding: 14px 15px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-2);
+  background: var(--bg-1);
+  color: var(--text-1);
+  cursor: pointer;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.skill-card-minimal:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-1));
+  background: color-mix(in srgb, var(--accent) 3%, var(--bg-1));
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
+}
+
+.skill-card-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.skill-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.skill-card-sub {
+  font-size: 12px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Streamlined Settings AI Engine Tab */
+.ai-engine-top-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cli-compact-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cli-compact-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-2);
+  background: var(--bg-1);
+}
+
+.cli-compact-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--border-1);
+  flex-shrink: 0;
+}
+
+.status-dot.ready {
+  background: var(--success);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--success) 20%, transparent);
+}
+
+.status-dot.busy {
+  background: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.cli-compact-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.cli-compact-sub {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.cli-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cli-progress-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  overflow: hidden;
+}
+
+.cli-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 300ms var(--ease-out);
+}
+
+.cli-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.settings-advanced-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.settings-advanced-toggle:hover {
+  color: var(--text-1);
+}
+
+/* Pre-run Layout Parse Notice Bar */
+.parse-precheck-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border-1));
+  background: color-mix(in srgb, var(--warning) 7%, var(--bg-2));
+}
+
+/* Refined Academic Reading Typography inside NotesPanel */
+.markdown-reading-column {
+  max-width: 74ch;
+  margin: 0 auto;
+  line-height: 1.74;
+  letter-spacing: 0.005em;
+}
+
+.markdown-reading-column h1 {
+  font-family: var(--font-heading);
+  font-size: 1.38em;
+  line-height: 1.32;
+  letter-spacing: -0.015em;
+  margin: 0.2em 0 0.75em;
+  padding-bottom: 0.4em;
+  border-bottom: 1px solid var(--border-2);
+}
+
+.markdown-reading-column h2 {
+  font-family: var(--font-heading);
+  font-size: 1.14em;
+  line-height: 1.38;
+  margin: 1.55em 0 0.55em;
+  color: var(--text-1);
+}
+
+.markdown-reading-column h3 {
+  font-size: 1.02em;
+  margin: 1.2em 0 0.45em;
+  color: var(--text-1);
+}
+
+/* Minimal-ink academic three-line tables */
+.markdown-reading-column table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 14px 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  border-top: 1.5px solid var(--text-2);
+  border-bottom: 1.5px solid var(--text-2);
+}
+
+.markdown-reading-column th {
+  text-align: left;
+  font-weight: 600;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--border-1);
+  background: color-mix(in srgb, var(--bg-2) 60%, transparent);
+}
+
+.markdown-reading-column td {
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--border-2);
+  vertical-align: top;
+}
+
+.markdown-reading-column tbody tr:last-child td {
+  border-bottom: none;
+}
+
+/* Inline Region Figure Card & Zoomable Images */
+.pr-region-figure {
+  margin: 14px 0;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-2);
+  background: var(--bg-2);
+  text-align: center;
+}
+
+.pr-region-figure img,
+.markdown-reading-column img {
+  max-width: 100%;
+  border-radius: 6px;
+  cursor: zoom-in;
+  background: #ffffff;
+  box-shadow: var(--shadow-sm);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.pr-region-figure img:hover,
+.markdown-reading-column img:hover {
+  transform: scale(1.005);
+}
+
+.pr-region-figure figcaption {
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.45;
+}
+
+.note-img-lightbox {
+  width: min(920px, calc(100vw - 28px));
+  max-height: calc(100vh - 28px);
+}
+
+.note-img-lightbox-body {
+  padding: 14px;
+  overflow: auto;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  background: var(--bg-2);
+}
+
+.note-img-lightbox-body img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+  background: #ffffff;
+  box-shadow: var(--shadow-md);
 }

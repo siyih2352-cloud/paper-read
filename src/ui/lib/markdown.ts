@@ -96,6 +96,25 @@ export function renderMarkdownWithLinksAndMath(
     )}">${escapeHtmlAttr(label)}</a>`;
   });
 
+  // Replace ![caption](paperread://region?paper=...&id=...) before marked parses
+  body = body.replace(
+    /!\[([^\]]*)\]\(paperread:\/\/region\?([^)\s]+)\)/g,
+    (_m, alt: string, rawQuery: string) => {
+      const params = new URLSearchParams(rawQuery.replace(/&amp;/g, '&'));
+      const paper = params.get('paper') || '';
+      const regionId = params.get('id') || '';
+      if (!regionId) return _m;
+      const cap = alt.trim();
+      return `\n\n<figure class="pr-region-figure" data-region-paper="${escapeHtmlAttr(
+        paper
+      )}" data-region-id="${escapeHtmlAttr(regionId)}"><img class="pr-region-img" data-region-paper="${escapeHtmlAttr(
+        paper
+      )}" data-region-id="${escapeHtmlAttr(regionId)}" alt="${escapeHtmlAttr(
+        cap || regionId
+      )}" />${cap ? `<figcaption>${escapeHtmlAttr(cap)}</figcaption>` : ''}</figure>\n\n`;
+    }
+  );
+
   // Replace [label](paperread://jump?paper=...&page=X&mark=ID) and [p.X](paperread://jump?page=X)
   body = body.replace(
     /\[([^\]]+)\]\(paperread:\/\/jump\?([^)\s]+)\)/g,

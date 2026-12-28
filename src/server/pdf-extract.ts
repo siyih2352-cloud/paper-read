@@ -275,11 +275,142 @@ export function detectIdFromFilename(filename: string): {
   return { arxivId: '', doi: '' };
 }
 
+/**
+ * Minimal standards-compliant 2D DOMMatrix / ImageData / Path2D polyfill for Node.js
+ * so pdfjs-dist text extraction runs 100% pure-JS cross-platform without needing
+ * OS-specific native @napi-rs/canvas binaries.
+ */
+function ensurePdfJsDomGlobals(): void {
+  const g = globalThis as Record<string, unknown>;
+  if (typeof g.DOMMatrix === 'undefined') {
+    class SimpleDOMMatrix {
+      a = 1;
+      b = 0;
+      c = 0;
+      d = 1;
+      e = 0;
+      f = 0;
+      get m11() { return this.a; }
+      set m11(v: number) { this.a = v; }
+      get m12() { return this.b; }
+      set m12(v: number) { this.b = v; }
+      get m21() { return this.c; }
+      set m21(v: number) { this.c = v; }
+      get m22() { return this.d; }
+      set m22(v: number) { this.d = v; }
+      get m41() { return this.e; }
+      set m41(v: number) { this.e = v; }
+      get m42() { return this.f; }
+      set m42(v: number) { this.f = v; }
+      get is2D() { return true; }
+
+      constructor(init?: number[] | SimpleDOMMatrix) {
+        if (Array.isArray(init)) {
+          if (init.length >= 6) {
+            [this.a, this.b, this.c, this.d, this.e, this.f] = init;
+          }
+        } else if (init && typeof init === 'object') {
+          this.a = init.a ?? 1;
+          this.b = init.b ?? 0;
+          this.c = init.c ?? 0;
+          this.d = init.d ?? 1;
+          this.e = init.e ?? 0;
+          this.f = init.f ?? 0;
+        }
+      }
+
+      multiplySelf(other: SimpleDOMMatrix): this {
+        const a = this.a * other.a + this.c * other.b;
+        const b = this.b * other.a + this.d * other.b;
+        const c = this.a * other.c + this.c * other.d;
+        const d = this.b * other.c + this.d * other.d;
+        const e = this.a * other.e + this.c * other.f + this.e;
+        const f = this.b * other.e + this.d * other.f + this.f;
+        this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; this.f = f;
+        return this;
+      }
+
+      preMultiplySelf(other: SimpleDOMMatrix): this {
+        const copy = new SimpleDOMMatrix(other).multiplySelf(this);
+        this.a = copy.a; this.b = copy.b; this.c = copy.c;
+        this.d = copy.d; this.e = copy.e; this.f = copy.f;
+        return this;
+      }
+
+      invertSelf(): this {
+        const det = this.a * this.d - this.b * this.c;
+        if (!det) {
+          this.a = NaN; this.b = NaN; this.c = NaN; this.d = NaN; this.e = NaN; this.f = NaN;
+          return this;
+        }
+        const a = this.d / det;
+        const b = -this.b / det;
+        const c = -this.c / det;
+        const d = this.a / det;
+        const e = (this.c * this.f - this.d * this.e) / det;
+        const f = (this.b * this.e - this.a * this.f) / det;
+        this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; this.f = f;
+        return this;
+      }
+
+      translate(tx = 0, ty = 0): SimpleDOMMatrix {
+        return new SimpleDOMMatrix(this).multiplySelf(new SimpleDOMMatrix([1, 0, 0, 1, tx, ty]));
+      }
+
+      scale(sx = 1, sy = sx): SimpleDOMMatrix {
+        return new SimpleDOMMatrix(this).multiplySelf(new SimpleDOMMatrix([sx, 0, 0, sy, 0, 0]));
+      }
+
+      transformPoint(pt?: { x?: number; y?: number }) {
+        const x = pt?.x ?? 0;
+        const y = pt?.y ?? 0;
+        return {
+          x: this.a * x + this.c * y + this.e,
+          y: this.b * x + this.d * y + this.f,
+          z: 0,
+          w: 1,
+        };
+      }
+    }
+    g.DOMMatrix = SimpleDOMMatrix;
+  }
+  if (typeof g.ImageData === 'undefined') {
+    g.ImageData = class SimpleImageData {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(widthOrData: number | Uint8ClampedArray, height: number, optHeight?: number) {
+        if (typeof widthOrData === 'number') {
+          this.width = widthOrData;
+          this.height = height;
+          this.data = new Uint8ClampedArray(widthOrData * height * 4);
+        } else {
+          this.data = widthOrData;
+          this.width = height;
+          this.height = optHeight ?? Math.floor(widthOrData.length / (4 * height));
+        }
+      }
+    };
+  }
+  if (typeof g.Path2D === 'undefined') {
+    g.Path2D = class SimplePath2D {
+      addPath() {}
+      moveTo() {}
+      lineTo() {}
+      bezierCurveTo() {}
+      quadraticCurveTo() {}
+      rect() {}
+      closePath() {}
+    };
+  }
+}
+
 let pdfjsModulePromise: Promise<typeof import('pdfjs-dist/legacy/build/pdf.mjs')> | null =
   null;
 
 async function getPdfJs() {
   if (!pdfjsModulePromise) {
+    ensurePdfJsDomGlobals();
     pdfjsModulePromise = import('pdfjs-dist/legacy/build/pdf.mjs');
   }
   return pdfjsModulePromise;

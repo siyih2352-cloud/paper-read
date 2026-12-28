@@ -1,13 +1,23 @@
 import fs from 'node:fs';
+import {
+  analyzeLocalPageLayout,
+  type NormalizedTextSpan,
+} from '../shared/layout-analysis.js';
 
 export interface ExtractedPdfPage {
   pageNum: number;
   text: string;
 }
 
+export interface PdfPageDimension {
+  width: number;
+  height: number;
+}
+
 export interface ExtractedPdfResult {
   pageCount: number;
   pages: ExtractedPdfPage[];
+  pageDimensions: PdfPageDimension[];
   metaTitle: string;
   metaAuthors: string[];
   detectedArxivId: string;
@@ -113,71 +123,44 @@ function joinLinesWithParagraphs(lines: TextLine[]): string {
   return out.join('').trim();
 }
 
-function orderTwoColumnAware(items: PositionedItem[], pageWidth: number): string {
+function orderMultiColumnAware(
+  items: PositionedItem[],
+  pageWidth: number,
+  pageHeight: number
+): string {
   if (items.length === 0) return '';
-  const mid = pageWidth / 2;
-
-  const leftItems: PositionedItem[] = [];
-  const rightItems: PositionedItem[] = [];
-  const spanningItems: PositionedItem[] = [];
-
-  for (const it of items) {
-    const endX = it.x + it.w;
-    if (endX <= mid + 8) {
-      leftItems.push(it);
-    } else if (it.x >= mid - 8) {
-      rightItems.push(it);
-    } else {
-      spanningItems.push(it);
-    }
-  }
-
-  const leftLines = buildLines(leftItems);
-  const rightLines = buildLines(rightItems);
-
-  const isTwoColumn =
-    leftLines.length >= 6 &&
-    rightLines.length >= 6 &&
-    spanningItems.length < (leftItems.length + rightItems.length) * 0.25;
-
-  if (!isTwoColumn) {
+  if (pageWidth <= 0 || pageHeight <= 0) {
     return joinLinesWithParagraphs(buildLines(items));
   }
 
-  const colTopY = Math.min(leftLines[0]?.y ?? 0, rightLines[0]?.y ?? 0) + 14;
-  const colBottomY =
-    Math.max(
-      leftLines[leftLines.length - 1]?.y ?? 0,
-      rightLines[rightLines.length - 1]?.y ?? 0
-    ) - 14;
-
-  const topItems: PositionedItem[] = [];
-  const bodyLeft: PositionedItem[] = [];
-  const bodyRight: PositionedItem[] = [];
-  const bottomItems: PositionedItem[] = [];
-
-  for (const it of items) {
-    if (it.y > colTopY) {
-      topItems.push(it);
-    } else if (it.y < colBottomY && it.x < mid && it.x + it.w > mid) {
-      bottomItems.push(it);
-    } else if (it.x + it.w <= mid + 12) {
-      bodyLeft.push(it);
-    } else if (it.x >= mid - 12) {
-      bodyRight.push(it);
-    } else {
-      topItems.push(it);
-    }
+  // Convert PDF bottom-left coordinates into normalized top-left [0..1] spans
+  const spans: NormalizedTextSpan[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const hNorm = Math.max(0.004, Math.min(0.2, it.h / pageHeight));
+    const xNorm = Math.max(0, Math.min(1, it.x / pageWidth));
+    const wNorm = Math.max(0.002, Math.min(1 - xNorm, it.w / pageWidth));
+    // PDF y is baseline from bottom; convert to top-left box y
+    const yNorm = Math.max(0, Math.min(1 - hNorm, 1 - (it.y + it.h * 0.85) / pageHeight));
+    spans.push({
+      id: i,
+      text: it.str,
+      x: xNorm,
+      y: yNorm,
+      w: wNorm,
+      h: hNorm,
+    });
   }
 
-  const sections = [
-    joinLinesWithParagraphs(buildLines(topItems)),
-    joinLinesWithParagraphs(buildLines(bodyLeft)),
-    joinLinesWithParagraphs(buildLines(bodyRight)),
-    joinLinesWithParagraphs(buildLines(bottomItems)),
-  ].filter(Boolean);
+  const geom = analyzeLocalPageLayout(spans, 'extract');
+  if (geom.blocks.length === 0) {
+    return joinLinesWithParagraphs(buildLines(items));
+  }
 
-  return sections.join('\n\n');
+  return geom.blocks
+    .map((b) => b.text)
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 function isLikelyHeaderNoise(text: string): boolean {
@@ -416,6 +399,35 @@ async function getPdfJs() {
   return pdfjsModulePromise;
 }
 
+export async function getPdfPageDimensions(
+  pdfPath: string
+): Promise<PdfPageDimension[]> {
+  if (!pdfPath || !fs.existsSync(pdfPath)) return [];
+  const buf = fs.readFileSync(pdfPath);
+  if (buf.byteLength < 64) return [];
+  const pdfjs = await getPdfJs();
+  const data = new Uint8Array(buf.byteLength);
+  data.set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+  const doc = await pdfjs.getDocument({
+    data,
+    useSystemFonts: true,
+    disableFontFace: true,
+    verbosity: 0,
+  }).promise;
+  try {
+    const dims: PdfPageDimension[] = [];
+    for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
+      const page = await doc.getPage(pageNum);
+      const vp = page.getViewport({ scale: 1 });
+      dims.push({ width: vp.width, height: vp.height });
+      page.cleanup();
+    }
+    return dims;
+  } finally {
+    await doc.destroy();
+  }
+}
+
 export async function extractPdfFromPath(pdfPath: string): Promise<ExtractedPdfResult> {
   const buf = fs.readFileSync(pdfPath);
   return extractPdfFromBuffer(buf);
@@ -472,11 +484,13 @@ export async function extractPdfFromBuffer(
     }
 
     const pages: ExtractedPdfPage[] = [];
+    const pageDimensions: PdfPageDimension[] = [];
     let page1FontTitle = '';
 
     for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
       const page = await doc.getPage(pageNum);
       const viewport = page.getViewport({ scale: 1 });
+      pageDimensions.push({ width: viewport.width, height: viewport.height });
       const content = await page.getTextContent();
       const positioned: PositionedItem[] = [];
 
@@ -502,7 +516,7 @@ export async function extractPdfFromBuffer(
         page1FontTitle = extractTitleByFontSize(positioned, viewport.height);
       }
 
-      const text = orderTwoColumnAware(positioned, viewport.width);
+      const text = orderMultiColumnAware(positioned, viewport.width, viewport.height);
       pages.push({ pageNum, text });
       page.cleanup();
     }
@@ -525,6 +539,7 @@ export async function extractPdfFromBuffer(
     return {
       pageCount,
       pages,
+      pageDimensions,
       metaTitle,
       metaAuthors,
       detectedArxivId: arxivId,

@@ -41,14 +41,25 @@ import type {
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
 import { uploadPdfChunked } from '../lib/upload';
 import {
+  buildPageNavigationGroup,
+  buildPageSentenceIndex,
   buildStitchedParagraphText,
   collectLogicalParagraphChain,
+  computeRegionsLayoutKey,
   extractClickedParagraphBlock,
   extractClickedSentenceGroup,
   extractClickedWord,
+  hitTestPageParagraph,
+  hitTestPageSentence,
   joinContinuedText,
+  resolveIndexedSentence,
+  type PageSentenceIndex,
   type SentenceNavigationGroup,
 } from '../lib/sentence';
+import {
+  createPdfRenderScheduler,
+  type PdfRenderScheduler,
+} from '../lib/renderScheduler';
 import { extractPaperToc, type TocItem } from '../lib/toc';
 import { clearPdfCropCache } from '../lib/pdfCrop';
 
@@ -215,6 +226,8 @@ interface PdfPageCardProps {
   marks: PaperMark[];
   regions: PaperRegion[];
   regionsById: Map<string, PaperRegion>;
+  scheduler: PdfRenderScheduler;
+  pageIndicesRef: React.MutableRefObject<Map<number, PageSentenceIndex>>;
   clickMode: ClickSelectMode;
   selectedRegionId?: string;
   activeSentenceRects?: MarkRect[];
@@ -243,22 +256,35 @@ function hitTestRegion(
   nx: number,
   ny: number
 ): PaperRegion | null {
-  let best: PaperRegion | null = null;
-  let bestArea = Infinity;
+  let bestStrict: PaperRegion | null = null;
+  let bestStrictArea = Infinity;
+  let bestPadded: PaperRegion | null = null;
+  let bestPaddedArea = Infinity;
+
   for (const r of regions) {
     if (r.kind === 'other') continue;
     const { x, y, w, h } = r.bbox;
     if (w <= 0 || h <= 0) continue;
-    const pad = 0.005;
+    const area = w * h;
+
+    if (nx >= x && nx <= x + w && ny >= y && ny <= y + h) {
+      if (area < bestStrictArea) {
+        bestStrictArea = area;
+        bestStrict = r;
+      }
+      continue;
+    }
+
+    const isVisual = r.kind === 'figure' || r.kind === 'table' || r.kind === 'formula';
+    const pad = isVisual ? 0.002 : 0.004;
     if (nx >= x - pad && nx <= x + w + pad && ny >= y - pad && ny <= y + h + pad) {
-      const area = w * h;
-      if (area < bestArea) {
-        bestArea = area;
-        best = r;
+      if (area < bestPaddedArea) {
+        bestPaddedArea = area;
+        bestPadded = r;
       }
     }
   }
-  return best;
+  return bestStrict || bestPadded;
 }
 
 const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
@@ -269,6 +295,8 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     marks,
     regions,
     regionsById,
+    scheduler,
+    pageIndicesRef,
     clickMode,
     selectedRegionId,
     activeSentenceRects,
@@ -284,6 +312,11 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
     const hoverRafRef = useRef<number | null>(null);
     const hoverCoordsRef = useRef<{ x: number; y: number } | null>(null);
+    const hoveredTargetKeyRef = useRef<string | null>(null);
+    const textLayerReadyRef = useRef(false);
+    const idleIndexHandleRef = useRef<number | null>(null);
+    const regionsRef = useRef(regions);
+    regionsRef.current = regions;
 
     const [inRange, setInRange] = useState(pageNum <= 3);
     const [hoveredRegionId, setHoveredRegionId] = useState<string | null>(null);
@@ -297,7 +330,57 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
 
     const showRegionOverlays = clickMode !== 'off';
 
+    const cancelIdleIndexBuild = useCallback(() => {
+      if (idleIndexHandleRef.current === null) return;
+      const win = window as Window & {
+        cancelIdleCallback?: (id: number) => void;
+      };
+      if (typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleIndexHandleRef.current);
+      } else {
+        window.clearTimeout(idleIndexHandleRef.current);
+      }
+      idleIndexHandleRef.current = null;
+    }, []);
+
+    const ensurePageIndex = useCallback((): PageSentenceIndex | null => {
+      const pageEl = containerRef.current;
+      if (!pageEl || !textLayerReadyRef.current) return null;
+      const curRegions = regionsRef.current;
+      const expectedKey = computeRegionsLayoutKey(curRegions);
+      const cached = pageIndicesRef.current.get(pageNum);
+      if (cached && cached.layoutKey === expectedKey) {
+        return cached;
+      }
+      const built = buildPageSentenceIndex({
+        pageEl,
+        pageNum,
+        pageRegions: curRegions,
+      });
+      if (built) {
+        pageIndicesRef.current.set(pageNum, built);
+      }
+      return built;
+    }, [pageIndicesRef, pageNum]);
+
+    const scheduleIdleIndexBuild = useCallback(() => {
+      cancelIdleIndexBuild();
+      const run = () => {
+        idleIndexHandleRef.current = null;
+        ensurePageIndex();
+      };
+      const win = window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      };
+      if (typeof win.requestIdleCallback === 'function') {
+        idleIndexHandleRef.current = win.requestIdleCallback(run, { timeout: 280 });
+      } else {
+        idleIndexHandleRef.current = window.setTimeout(run, 16);
+      }
+    }, [cancelIdleIndexBuild, ensurePageIndex]);
+
     useEffect(() => {
+      hoveredTargetKeyRef.current = null;
       if (clickMode === 'off') {
         setHoveredRegionId(null);
         setHoverPreviewRects([]);
@@ -306,13 +389,23 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       }
     }, [clickMode]);
 
+    // Rebuild page spatial index cleanly when PaddleOCR layout regions arrive or update
+    useEffect(() => {
+      if (!textLayerReadyRef.current) return;
+      pageIndicesRef.current.delete(pageNum);
+      hoveredTargetKeyRef.current = null;
+      scheduleIdleIndexBuild();
+    }, [regions, pageNum, pageIndicesRef, scheduleIdleIndexBuild]);
+
     useEffect(() => {
       return () => {
         if (hoverRafRef.current !== null) {
           cancelAnimationFrame(hoverRafRef.current);
         }
+        cancelIdleIndexBuild();
+        pageIndicesRef.current.delete(pageNum);
       };
-    }, []);
+    }, [cancelIdleIndexBuild, pageIndicesRef, pageNum]);
 
     useEffect(() => {
       const el = containerRef.current;
@@ -333,7 +426,38 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       let renderTask: pdfjsLib.RenderTask | null = null;
       let textLayerInstance: { cancel?: () => void } | null = null;
 
-      async function render() {
+      textLayerReadyRef.current = false;
+      cancelIdleIndexBuild();
+      pageIndicesRef.current.delete(pageNum);
+      hoveredTargetKeyRef.current = null;
+
+      if (!inRange) {
+        // Still keep accurate page placeholder dimensions for smooth scrollbar geometry
+        pdfDoc
+          .getPage(pageNum)
+          .then((page) => {
+            if (cancelled) return;
+            const vp = page.getViewport({ scale });
+            setDims({ w: Math.round(vp.width), h: Math.round(vp.height) });
+          })
+          .catch(() => {});
+
+        const canvas = canvasRef.current;
+        const textLayerDiv = textLayerRef.current;
+        if (canvas && canvas.width !== 0) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        if (textLayerDiv && textLayerDiv.childNodes.length > 0) {
+          textLayerDiv.innerHTML = '';
+        }
+        return () => {
+          cancelled = true;
+        };
+      }
+
+      const cancelScheduled = scheduler.schedule(pageNum, async () => {
+        if (cancelled) return;
         const page = await pdfDoc.getPage(pageNum);
         if (cancelled) return;
         const viewport = page.getViewport({ scale });
@@ -342,15 +466,6 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         const canvas = canvasRef.current;
         const textLayerDiv = textLayerRef.current;
         if (!canvas || !textLayerDiv) return;
-
-        if (!inRange) {
-          if (canvas.width !== 0) {
-            canvas.width = 0;
-            canvas.height = 0;
-            textLayerDiv.innerHTML = '';
-          }
-          return;
-        }
 
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         canvas.width = Math.floor(viewport.width * dpr);
@@ -396,14 +511,20 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
           try {
             await tl.render();
           } catch {
-            // ignore cancellation
+            return;
           }
         }
-      }
 
-      render();
+        if (!cancelled) {
+          textLayerReadyRef.current = true;
+          scheduleIdleIndexBuild();
+        }
+      });
+
       return () => {
         cancelled = true;
+        cancelScheduled();
+        cancelIdleIndexBuild();
         try {
           renderTask?.cancel();
         } catch {
@@ -415,12 +536,24 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
           // ignore
         }
       };
-    }, [pdfDoc, pageNum, scale, inRange]);
+    }, [
+      pdfDoc,
+      pageNum,
+      scale,
+      inRange,
+      scheduler,
+      pageIndicesRef,
+      cancelIdleIndexBuild,
+      scheduleIdleIndexBuild,
+    ]);
 
     const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
       if (clickMode === 'off') {
         if (hoveredRegionId) setHoveredRegionId(null);
-        if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
+        if (hoverPreviewRectsRef.current.length > 0) {
+          hoveredTargetKeyRef.current = null;
+          setHoverPreviewRects([]);
+        }
         return;
       }
       // Pause hover preview while user is dragging to select text
@@ -446,43 +579,35 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
           (hit.kind === 'figure' || hit.kind === 'table' || hit.kind === 'formula');
 
         if (isVisualHit) {
-          setHoveredRegionId(hit.id);
-          if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
+          if (hoveredRegionId !== hit.id) setHoveredRegionId(hit.id);
+          if (hoverPreviewRectsRef.current.length > 0) {
+            hoveredTargetKeyRef.current = null;
+            setHoverPreviewRects([]);
+          }
           return;
         }
 
         if (clickMode === 'paragraph') {
           if (hit) {
-            setHoveredRegionId(hit.id);
-            if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
+            if (hoveredRegionId !== hit.id) setHoveredRegionId(hit.id);
+            if (hoverPreviewRectsRef.current.length > 0) {
+              hoveredTargetKeyRef.current = null;
+              setHoverPreviewRects([]);
+            }
             return;
           }
-          setHoveredRegionId(null);
-          // Fast hit short-circuit if cursor is still inside current unparsed paragraph bbox
-          const curRects = hoverPreviewRectsRef.current;
-          if (
-            curRects.length > 0 &&
-            curRects.some(
-              (r) =>
-                nx >= r.x &&
-                nx <= r.x + r.w &&
-                ny >= r.y &&
-                ny <= r.y + r.h
-            )
-          ) {
-            return;
-          }
-          const block = extractClickedParagraphBlock({
-            pageEl,
-            clientX: coords.x,
-            clientY: coords.y,
-          });
-          setHoverPreviewRects(block ? [block.bbox] : []);
+          if (hoveredRegionId !== null) setHoveredRegionId(null);
+          const idx = ensurePageIndex();
+          const paraHit = idx ? hitTestPageParagraph(idx, nx, ny) : null;
+          const nextKey = paraHit ? `para:${paraHit.id}` : null;
+          if (nextKey === hoveredTargetKeyRef.current) return;
+          hoveredTargetKeyRef.current = nextKey;
+          setHoverPreviewRects(paraHit ? [paraHit.bbox] : []);
           return;
         }
 
         if (clickMode === 'word') {
-          setHoveredRegionId(null);
+          if (hoveredRegionId !== null) setHoveredRegionId(null);
           const curRects = hoverPreviewRectsRef.current;
           if (
             curRects.length > 0 &&
@@ -503,43 +628,46 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
             clientY: coords.y,
             includeContext: false,
           });
+          const nextKey = wordHit ? `word:${wordHit.word}:${wordHit.rects[0]?.x.toFixed(3)}` : null;
+          if (nextKey === hoveredTargetKeyRef.current) return;
+          hoveredTargetKeyRef.current = nextKey;
           setHoverPreviewRects(wordHit ? wordHit.rects : []);
           return;
         }
 
-        // clickMode === 'sentence'
-        setHoveredRegionId(null);
-        const curRects = hoverPreviewRectsRef.current;
-        if (
-          curRects.length > 0 &&
-          curRects.some(
-            (r) =>
-              nx >= r.x - 0.003 &&
-              nx <= r.x + r.w + 0.003 &&
-              ny >= r.y - 0.003 &&
-              ny <= r.y + r.h + 0.003
-          )
-        ) {
+        // clickMode === 'sentence': pure-memory O(1) lookup against PageSentenceIndex (<0.05ms!)
+        if (hoveredRegionId !== null) setHoveredRegionId(null);
+        const idx = ensurePageIndex();
+        const sentHit = idx ? hitTestPageSentence(idx, nx, ny) : null;
+        if (!sentHit || !idx) {
+          if (hoveredTargetKeyRef.current !== null) {
+            hoveredTargetKeyRef.current = null;
+            setHoverPreviewRects([]);
+          }
           return;
         }
-        const res = extractClickedSentenceGroup({
-          pageEl,
-          pageNum,
-          clientX: coords.x,
-          clientY: coords.y,
-          region: hit || undefined,
+
+        const canonicalKey =
+          sentHit.stitchedRole === 'tail' && sentHit.stitchedPartnerId
+            ? `sent:${sentHit.stitchedPartnerId}`
+            : `sent:${sentHit.id}`;
+        if (canonicalKey === hoveredTargetKeyRef.current) {
+          return;
+        }
+        hoveredTargetKeyRef.current = canonicalKey;
+        const resolved = resolveIndexedSentence({
+          sentence: sentHit,
+          pageIndex: idx,
+          allPageIndices: pageIndicesRef.current,
           regionsById,
         });
-        if (res) {
-          setHoverPreviewRects(res.group.items[res.activeIndex]?.rects || []);
-        } else if (hoverPreviewRectsRef.current.length > 0) {
-          setHoverPreviewRects([]);
-        }
+        setHoverPreviewRects(resolved.rects);
       });
     };
 
     const handleMouseLeave = () => {
       hoverCoordsRef.current = null;
+      hoveredTargetKeyRef.current = null;
       if (hoverRafRef.current !== null) {
         cancelAnimationFrame(hoverRafRef.current);
         hoverRafRef.current = null;
@@ -797,6 +925,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const translateCacheRef = useRef(
     new LruCache<string, TranslateResult>(L1_CACHE_MAX_ENTRIES)
   );
+  const renderSchedulerRef = useRef<PdfRenderScheduler>(createPdfRenderScheduler());
+  const pageIndicesRef = useRef<Map<number, PageSentenceIndex>>(new Map());
+
+  useEffect(() => {
+    renderSchedulerRef.current.setActivePage(currentPage);
+  }, [currentPage]);
 
   const [showFind, setShowFind] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -1134,7 +1268,41 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     };
   }, []);
 
-  // Step cleanly to previous/next sentence in the current paragraph
+  // Gently scroll active sentence into comfortable reading viewport (above the bottom dock)
+  const ensureSentenceVisible = useCallback(
+    (pageNum: number, rects: MarkRect[]) => {
+      const container = scrollRef.current;
+      if (!container || rects.length === 0) return;
+      const pageEl = container.querySelector<HTMLElement>(
+        `[data-page-num="${pageNum}"]`
+      );
+      if (!pageEl) return;
+
+      const cRect = container.getBoundingClientRect();
+      const pRect = pageEl.getBoundingClientRect();
+      const topRect = rects[0];
+      const botRect = rects[rects.length - 1];
+      const sentTop = pRect.top + topRect.y * pRect.height;
+      const sentBottom = pRect.top + (botRect.y + botRect.h) * pRect.height;
+
+      const visibleTop = cRect.top + 28;
+      const visibleBottom = cRect.bottom - 28;
+      if (sentTop < visibleTop) {
+        container.scrollBy({
+          top: sentTop - visibleTop - 36,
+          behavior: 'smooth',
+        });
+      } else if (sentBottom > visibleBottom) {
+        container.scrollBy({
+          top: sentBottom - visibleBottom + 44,
+          behavior: 'smooth',
+        });
+      }
+    },
+    []
+  );
+
+  // Step cleanly across paragraphs, columns, and seamlessly into neighboring pages!
   const stepSentence = useCallback(
     (delta: -1 | 1) => {
       if (
@@ -1143,30 +1311,127 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       ) {
         return;
       }
+
+      const curGroup = dockState.sentenceGroup;
       const nextIdx = dockState.sentenceIndex + delta;
-      const items = dockState.sentenceGroup.items;
-      if (nextIdx < 0 || nextIdx >= items.length) return;
-      const nextItem = items[nextIdx];
-      setActiveHighlights([{ page: dockState.sentenceGroup.page, rects: nextItem.rects }]);
+      const items = curGroup.items;
+
+      if (nextIdx >= 0 && nextIdx < items.length) {
+        const nextItem = items[nextIdx];
+        setActiveHighlights(nextItem.highlights);
+        ensureSentenceVisible(nextItem.page, nextItem.rects);
+        triggerDockTranslation({
+          text: nextItem.text,
+          page: nextItem.page,
+          rects: nextItem.rects,
+          region: nextItem.region,
+          isSentence: true,
+          segments: [
+            {
+              text: nextItem.text,
+              page: nextItem.page,
+              rects: nextItem.rects,
+            },
+          ],
+          stitchedLabel: nextItem.stitchedLabel,
+          sentenceGroup: curGroup,
+          sentenceIndex: nextIdx,
+        });
+        return;
+      }
+
+      // Cross-page seamless step when reaching start/end of current page
+      const targetPage = curGroup.page + delta;
+      if (!pdfDoc || targetPage < 1 || targetPage > pdfDoc.numPages) return;
+
+      let neighborIndex = pageIndicesRef.current.get(targetPage) || null;
+      if (!neighborIndex && scrollRef.current) {
+        const pageEl = scrollRef.current.querySelector<HTMLElement>(
+          `[data-page-num="${targetPage}"]`
+        );
+        if (pageEl) {
+          neighborIndex = buildPageSentenceIndex({
+            pageEl,
+            pageNum: targetPage,
+            pageRegions: regionsByPage.get(targetPage) || [],
+          });
+          if (neighborIndex) {
+            pageIndicesRef.current.set(targetPage, neighborIndex);
+          }
+        }
+      }
+      if (!neighborIndex || neighborIndex.sentences.length === 0) {
+        // Neighbor page is outside current render window; scroll it into view so it renders
+        const targetEl = scrollRef.current?.querySelector<HTMLElement>(
+          `[data-page-num="${targetPage}"]`
+        );
+        if (targetEl && scrollRef.current) {
+          const cRect = scrollRef.current.getBoundingClientRect();
+          const tRect = targetEl.getBoundingClientRect();
+          scrollRef.current.scrollTo({
+            top: Math.max(0, scrollRef.current.scrollTop + (tRect.top - cRect.top) - 12),
+            behavior: 'smooth',
+          });
+        }
+        return;
+      }
+
+      const curItem = items[dockState.sentenceIndex];
+      const seedSentence =
+        delta > 0
+          ? neighborIndex.sentences[0]
+          : neighborIndex.sentences[neighborIndex.sentences.length - 1];
+      const nextNav = buildPageNavigationGroup({
+        pageIndex: neighborIndex,
+        activeSentence: seedSentence,
+        allPageIndices: pageIndicesRef.current,
+        regionsById,
+      });
+
+      // Avoid repeating the same cross-page stitched sentence twice when crossing the page boundary
+      let targetItemIdx = nextNav.activeIndex;
+      if (
+        curItem &&
+        nextNav.group.items[targetItemIdx]?.text === curItem.text &&
+        nextNav.group.items.length > 1
+      ) {
+        const shifted = targetItemIdx + delta;
+        if (shifted >= 0 && shifted < nextNav.group.items.length) {
+          targetItemIdx = shifted;
+        }
+      }
+
+      const nextItem = nextNav.group.items[targetItemIdx];
+      if (!nextItem) return;
+
+      setActiveHighlights(nextItem.highlights);
+      ensureSentenceVisible(nextItem.page, nextItem.rects);
       triggerDockTranslation({
         text: nextItem.text,
-        page: dockState.sentenceGroup.page,
+        page: nextItem.page,
         rects: nextItem.rects,
-        region: dockState.sentenceGroup.region,
+        region: nextItem.region,
         isSentence: true,
         segments: [
           {
             text: nextItem.text,
-            page: dockState.sentenceGroup.page,
+            page: nextItem.page,
             rects: nextItem.rects,
           },
         ],
         stitchedLabel: nextItem.stitchedLabel,
-        sentenceGroup: dockState.sentenceGroup,
-        sentenceIndex: nextIdx,
+        sentenceGroup: nextNav.group,
+        sentenceIndex: targetItemIdx,
       });
     },
-    [dockState, triggerDockTranslation]
+    [
+      dockState,
+      pdfDoc,
+      regionsByPage,
+      regionsById,
+      ensureSentenceVisible,
+      triggerDockTranslation,
+    ]
   );
 
   // Keyboard shortcuts: Cmd+/-/0 zoom, Cmd+F find, ArrowUp/Down for sentence stepping
@@ -1217,6 +1482,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
 
     async function loadPdf() {
+      renderSchedulerRef.current.clear();
+      pageIndicesRef.current.clear();
       setPdfDoc(null);
       onPdfDocChange?.(null);
       clearPdfCropCache();
@@ -1318,6 +1585,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     loadPdf();
     return () => {
       cancelled = true;
+      renderSchedulerRef.current.clear();
+      pageIndicesRef.current.clear();
       onPdfDocChange?.(null);
       if (loadedDoc) {
         loadedDoc.destroy().catch(() => {});
@@ -1631,6 +1900,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         clientY: params.clientY,
         region: params.region || undefined,
         regionsById,
+        pageIndex: pageIndicesRef.current.get(params.pageNum) || null,
+        allPageIndices: pageIndicesRef.current,
         includeContext: true,
       });
       if (!wordRes) return;
@@ -1662,6 +1933,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     }) => {
       const { pageEl, pageNum, clientX, clientY, region, shiftKey } = params;
       const shouldAppend = Boolean((appendMode || shiftKey) && dockState);
+      const pageRegions = regionsByPage.get(pageNum) || [];
+      let pageIndex = pageIndicesRef.current.get(pageNum) || null;
+      if (!pageIndex) {
+        pageIndex = buildPageSentenceIndex({ pageEl, pageNum, pageRegions });
+        if (pageIndex) pageIndicesRef.current.set(pageNum, pageIndex);
+      }
 
       // Visual Figure/Table/Formula block -> opens calmly in the bottom dock
       if (
@@ -1694,6 +1971,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           clientY,
           region: region || undefined,
           regionsById,
+          pageIndex,
+          allPageIndices: pageIndicesRef.current,
           includeContext: !shouldAppend,
         });
         if (!wordRes) return;
@@ -1720,7 +1999,13 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         if (region) {
           selectParagraphIntoDock(region, shouldAppend);
         } else {
-          const block = extractClickedParagraphBlock({ pageEl, clientX, clientY });
+          const block = extractClickedParagraphBlock({
+            pageEl,
+            pageNum,
+            clientX,
+            clientY,
+            pageIndex,
+          });
           if (block) {
             if (shouldAppend) {
               appendSegmentIntoDock({ text: block.text, page: pageNum, rects: [block.bbox] });
@@ -1740,14 +2025,17 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         return;
       }
 
-      // clickMode === 'sentence': calm, zero-jump click -> gray highlight + auto-translate in fixed bottom dock
+      // clickMode === 'sentence': calm, zero-jump click -> gray highlight (including cross-column/cross-page!) + auto-translate
       const res = extractClickedSentenceGroup({
         pageEl,
         pageNum,
         clientX,
         clientY,
         region: region || undefined,
+        pageRegions,
         regionsById,
+        pageIndex,
+        allPageIndices: pageIndicesRef.current,
       });
 
       if (res) {
@@ -1757,14 +2045,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           return;
         }
         setSelectedRegionId(undefined);
-        setActiveHighlights([{ page: pageNum, rects: item.rects }]);
+        setActiveHighlights(item.highlights);
         triggerDockTranslation({
           text: item.text,
-          page: pageNum,
+          page: item.page,
           rects: item.rects,
-          region: region || undefined,
+          region: item.region || region || undefined,
           isSentence: true,
-          segments: [{ text: item.text, page: pageNum, rects: item.rects }],
+          segments: [{ text: item.text, page: item.page, rects: item.rects }],
           stitchedLabel: item.stitchedLabel,
           sentenceGroup: res.group,
           sentenceIndex: res.activeIndex,
@@ -1777,6 +2065,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       clickMode,
       appendMode,
       dockState,
+      regionsByPage,
       regionsById,
       appendSegmentIntoDock,
       selectParagraphIntoDock,
@@ -2441,6 +2730,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   marks={marksByPage.get(pageNum) || []}
                   regions={regionsByPage.get(pageNum) || []}
                   regionsById={regionsById}
+                  scheduler={renderSchedulerRef.current}
+                  pageIndicesRef={pageIndicesRef}
                   clickMode={clickMode}
                   selectedRegionId={selectedRegionId}
                   activeSentenceRects={(() => {
@@ -2512,9 +2803,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
                   <button
                     className="btn btn-ghost btn-icon btn-sm"
-                    disabled={dockState.sentenceIndex <= 0}
+                    disabled={
+                      dockState.sentenceIndex <= 0 &&
+                      dockState.sentenceGroup.page <= 1
+                    }
                     onClick={() => stepSentence(-1)}
-                    title="上一句 (↑)"
+                    title="上一句 (↑，支持跨段/跨栏/跨页连续步进)"
                   >
                     <ChevronUp size={14} />
                   </button>
@@ -2525,10 +2819,11 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                     className="btn btn-ghost btn-icon btn-sm"
                     disabled={
                       dockState.sentenceIndex >=
-                      dockState.sentenceGroup.items.length - 1
+                        dockState.sentenceGroup.items.length - 1 &&
+                      (!pdfDoc || dockState.sentenceGroup.page >= pdfDoc.numPages)
                     }
                     onClick={() => stepSentence(1)}
-                    title="下一句 (↓)"
+                    title="下一句 (↓，支持跨段/跨栏/跨页连续步进)"
                   >
                     <ChevronDown size={14} />
                   </button>

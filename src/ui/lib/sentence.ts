@@ -1,124 +1,24 @@
 import type { MarkRect, PaperRegion } from '../../shared/types';
+import {
+  analyzeLocalPageLayout,
+  cleanSentenceText,
+  clusterSpansIntoLines,
+  joinContinuedText,
+  looksLikeTextContinuation,
+  splitAcademicSentences,
+  type ColumnInterval,
+  type NormalizedTextSpan,
+  type SentenceSpan,
+  type VisualLine,
+} from '../../shared/layout-analysis';
 
-export interface SentenceSpan {
-  text: string;
-  start: number;
-  end: number;
-}
-
-const ABBREV_PATTERN =
-  /(?:\b(?:Fig|Figs|Tab|Tabs|Eq|Eqs|Ref|Refs|Sec|Secs|Suppl|Ext|No|Nos|Vol|pp|vs|al|e\.g|i\.e|etc|Dr|Prof|Mr|Mrs|Ms|St|Jr|Sr|Jan|Feb|Mar|Apr|Aug|Sept|Sep|Oct|Nov|Dec|ca|approx|min|max|avg|cf|resp|dept|univ|inc|ltd|co)|\b[A-Z])$/i;
-
-/**
- * Split academic text (English / Chinese / mixed) into clean sentences without
- * false breaks on Fig. 2, et al., e.g., i.e., p < 0.001, initials, or citations.
- */
-export function splitAcademicSentences(text: string): SentenceSpan[] {
-  const s = text;
-  if (!s.trim()) return [];
-
-  const spans: SentenceSpan[] = [];
-  let start = 0;
-
-  const pushSentence = (endIdx: number) => {
-    let a = start;
-    let b = endIdx;
-    while (a < b && /\s/.test(s[a])) a++;
-    while (b > a && /\s/.test(s[b - 1])) b--;
-    if (b > a) {
-      spans.push({ text: s.slice(a, b), start: a, end: b });
-    }
-    start = endIdx;
-  };
-
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-
-    // CJK sentence terminators
-    if (ch === '。' || ch === '！' || ch === '？') {
-      let end = i + 1;
-      while (end < s.length && /[”’"'）\)】\]]/.test(s[end])) end++;
-      pushSentence(end);
-      i = end - 1;
-      continue;
-    }
-
-    if (ch !== '.' && ch !== '!' && ch !== '?') continue;
-
-    // Decimal number like 0.05 or version like 1.5
-    if (
-      ch === '.' &&
-      i > 0 &&
-      /\d/.test(s[i - 1]) &&
-      i + 1 < s.length &&
-      /\d/.test(s[i + 1])
-    ) {
-      continue;
-    }
-
-    // Ellipsis ...
-    if (ch === '.' && (s[i + 1] === '.' || s[i - 1] === '.')) {
-      continue;
-    }
-
-    // Protect academic abbreviations before '.'
-    if (ch === '.') {
-      const before = s.slice(Math.max(0, i - 16), i);
-      if (ABBREV_PATTERN.test(before)) {
-        continue;
-      }
-      // Inline e.g. / i.e. / U.S.A.
-      if (i + 2 < s.length && /^[a-z]\./i.test(s.slice(i + 1, i + 3))) {
-        continue;
-      }
-    }
-
-    // Consume trailing closing quotes, parens, and superscript/bracket citation markers
-    let end = i + 1;
-    while (end < s.length) {
-      const rest = s.slice(end);
-      const citeMatch =
-        rest.match(/^["'”’\)\]]+/) ||
-        rest.match(/^\s*\$\s*\^\{[^}]+\}\s*\$/) ||
-        rest.match(/^\s*\[\d+(?:\s*[-–,]\s*\d+)*\]/) ||
-        rest.match(/^\s*\(\d+(?:\s*[-–,]\s*\d+)*\)/) ||
-        rest.match(/^\d+(?:[-–,]\d+)*(?=\s+[A-Z\u4e00-\u9fff]|$)/);
-      if (citeMatch) {
-        end += citeMatch[0].length;
-      } else {
-        break;
-      }
-    }
-
-    if (end >= s.length) {
-      pushSentence(end);
-      break;
-    }
-
-    const after = s.slice(end);
-    if (/^\s+(?:[A-Z0-9"“‘'(\[$\u4e00-\u9fff])/.test(after)) {
-      pushSentence(end);
-      i = end - 1;
-    }
-  }
-
-  if (start < s.length) {
-    pushSentence(s.length);
-  }
-
-  return spans;
-}
-
-export function joinContinuedText(a: string, b: string): string {
-  const left = a.trimEnd();
-  const right = b.trimStart();
-  if (!left) return right;
-  if (!right) return left;
-  if (/[a-zA-Z]-$/.test(left) && /^[a-z]/.test(right)) {
-    return `${left.slice(0, -1)}${right}`;
-  }
-  return `${left} ${right}`;
-}
+export {
+  cleanSentenceText,
+  joinContinuedText,
+  looksLikeTextContinuation,
+  splitAcademicSentences,
+  type SentenceSpan,
+};
 
 export function collectLogicalParagraphChain(
   region: PaperRegion,
@@ -159,10 +59,17 @@ export function buildStitchedParagraphText(
         ? `p.${pages[0]} 跨栏`
         : `p.${pages[0]}`;
   return {
-    text,
+    text: cleanSentenceText(text),
     pagesLabel,
     isStitched: chain.length > 1,
   };
+}
+
+interface DomTextSpan extends NormalizedTextSpan {
+  node: Text;
+  rawLength: number;
+  cx: number;
+  cy: number;
 }
 
 interface IndexedTextNode {
@@ -175,7 +82,7 @@ interface IndexedTextNode {
   cy: number;
 }
 
-function mergeLineRects(rects: MarkRect[]): MarkRect[] {
+export function mergeLineRects(rects: MarkRect[]): MarkRect[] {
   if (rects.length <= 1) return rects;
   const sorted = [...rects].sort((a, b) =>
     Math.abs(a.y - b.y) > 0.007 ? a.y - b.y : a.x - b.x
@@ -186,7 +93,7 @@ function mergeLineRects(rects: MarkRect[]): MarkRect[] {
     if (
       last &&
       Math.abs(last.y - r.y) <= Math.max(0.008, last.h * 0.55) &&
-      r.x <= last.x + last.w + 0.025
+      r.x <= last.x + last.w + 0.028
     ) {
       const x2 = Math.max(last.x + last.w, r.x + r.w);
       const y1 = Math.min(last.y, r.y);
@@ -200,6 +107,26 @@ function mergeLineRects(rects: MarkRect[]): MarkRect[] {
     }
   }
   return merged;
+}
+
+function unionRects(rects: MarkRect[]): MarkRect {
+  if (rects.length === 0) return { x: 0, y: 0, w: 0, h: 0 };
+  let x1 = 1;
+  let y1 = 1;
+  let x2 = 0;
+  let y2 = 0;
+  for (const r of rects) {
+    if (r.x < x1) x1 = r.x;
+    if (r.y < y1) y1 = r.y;
+    if (r.x + r.w > x2) x2 = r.x + r.w;
+    if (r.y + r.h > y2) y2 = r.y + r.h;
+  }
+  return {
+    x: Math.max(0, x1),
+    y: Math.max(0, y1),
+    w: Math.max(0.002, Math.min(1, x2) - Math.max(0, x1)),
+    h: Math.max(0.002, Math.min(1, y2) - Math.max(0, y1)),
+  };
 }
 
 function getCaretPositionFromPoint(
@@ -228,18 +155,73 @@ function getCaretPositionFromPoint(
   return null;
 }
 
+export interface PageHighlightSlice {
+  page: number;
+  rects: MarkRect[];
+}
+
 export interface SentenceSelectionItem {
+  id: string;
+  page: number;
   text: string;
   rects: MarkRect[];
+  /** Multi-page highlights when a sentence spans across two pages */
+  highlights: PageHighlightSlice[];
   stitchedLabel?: string;
   sentenceIndex: number;
   totalSentences: number;
+  region?: PaperRegion;
 }
 
 export interface SentenceNavigationGroup {
   page: number;
   region?: PaperRegion;
   items: SentenceSelectionItem[];
+}
+
+export interface IndexedSentence {
+  id: string;
+  page: number;
+  globalIndex: number;
+  paragraphId: string;
+  paragraphSentenceIndex: number;
+  paragraphTotalSentences: number;
+  text: string;
+  rects: MarkRect[];
+  bbox: MarkRect;
+  region?: PaperRegion;
+  /** Same-page cross-column stitched partner sentence id */
+  stitchedPartnerId?: string;
+  stitchedRole?: 'head' | 'tail';
+  isFirstInParagraph: boolean;
+  isLastInParagraph: boolean;
+  isFirstBodyOnPage: boolean;
+  isLastBodyOnPage: boolean;
+}
+
+export interface IndexedParagraph {
+  id: string;
+  page: number;
+  text: string;
+  rects: MarkRect[];
+  bbox: MarkRect;
+  region?: PaperRegion;
+  sentenceIds: string[];
+  continuedFrom?: string;
+  continuedTo?: string;
+  isHeaderOrFooter?: boolean;
+}
+
+export interface PageSentenceIndex {
+  page: number;
+  layoutKey: string;
+  columns: ColumnInterval[];
+  isMultiColumn: boolean;
+  medianHeight: number;
+  paragraphs: IndexedParagraph[];
+  paragraphsById: Map<string, IndexedParagraph>;
+  sentences: IndexedSentence[];
+  sentencesById: Map<string, IndexedSentence>;
 }
 
 function computeRangeRectsForSentence(
@@ -280,40 +262,148 @@ function computeRangeRectsForSentence(
 }
 
 /**
- * Extract all sentences inside the clicked region (or column) with exact DOM character-level
- * Range rects, locate the exact sentence under (clientX, clientY) via caretRangeFromPoint,
- * and stitch cross-column/cross-page split sentences seamlessly.
+ * Assemble exact character-offset mapping across visual lines while explicitly
+ * tracking line-break soft hyphens so de-hyphenation heals "mech-\nanism" -> "mechanism"
+ * without damaging in-line compound words like "chemerin-CMKLR1".
  */
-export function extractClickedSentenceGroup(params: {
+function buildOffsetTextFromLines(lines: VisualLine<DomTextSpan>[]): {
+  fullText: string;
+  indexed: IndexedTextNode[];
+  softHyphenIndices: Set<number>;
+} {
+  let fullText = '';
+  const indexed: IndexedTextNode[] = [];
+  const softHyphenIndices = new Set<number>();
+
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    for (let si = 0; si < line.items.length; si++) {
+      const cur = line.items[si];
+      if (fullText.length > 0) {
+        if (si === 0) {
+          // Transition from previous line -> current line
+          const prevLineTrimmed = fullText.trimEnd();
+          const curTrimStart = cur.text.trimStart();
+          if (
+            /[a-zA-Z]-$/.test(prevLineTrimmed) &&
+            /^[a-z]/.test(curTrimStart)
+          ) {
+            // Mark exact hyphen index so cleanText removes ONLY this line-break hyphen
+            const hyphenIdx = prevLineTrimmed.length - 1;
+            softHyphenIndices.add(hyphenIdx);
+            // Do not insert an extra space so splitAcademicSentences sees a continuous word
+          } else if (
+            /[\u4e00-\u9fff]$/.test(prevLineTrimmed) &&
+            /^[\u4e00-\u9fff]/.test(curTrimStart)
+          ) {
+            // No ASCII space between wrapped CJK lines
+          } else if (!fullText.endsWith(' ') && !cur.text.startsWith(' ')) {
+            fullText += ' ';
+          }
+        } else {
+          // Same line: insert space only if geometric gap justifies it
+          const prev = line.items[si - 1];
+          const gap = cur.x - (prev.x + prev.w);
+          const refH = Math.max(prev.h, cur.h, 0.006);
+          const spaceThresh = Math.max(0.0022, refH * 0.16);
+          if (gap > spaceThresh && !fullText.endsWith(' ') && !cur.text.startsWith(' ')) {
+            fullText += ' ';
+          }
+        }
+      }
+
+      const start = fullText.length;
+      fullText += cur.text;
+      const end = fullText.length;
+      indexed.push({
+        node: cur.node,
+        rawLength: cur.rawLength,
+        start,
+        end,
+        rect: { x: cur.x, y: cur.y, w: cur.w, h: cur.h },
+        cx: cur.cx,
+        cy: cur.cy,
+      });
+    }
+  }
+
+  return { fullText, indexed, softHyphenIndices };
+}
+
+function extractCleanSlice(
+  fullText: string,
+  start: number,
+  end: number,
+  softHyphenIndices: Set<number>
+): string {
+  if (softHyphenIndices.size === 0) {
+    return cleanSentenceText(fullText.slice(start, end));
+  }
+  let raw = '';
+  for (let i = start; i < end; i++) {
+    if (softHyphenIndices.has(i) && fullText[i] === '-') {
+      continue;
+    }
+    raw += fullText[i];
+  }
+  return cleanSentenceText(raw);
+}
+
+function rectIntersectionArea(a: MarkRect, b: MarkRect): number {
+  const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  return ix * iy;
+}
+
+function findColumnIndex(cx: number, columns: ColumnInterval[]): number {
+  for (let i = 0; i < columns.length; i++) {
+    if (cx >= columns[i].x1 && cx <= columns[i].x2) return i;
+  }
+  return 0;
+}
+
+function regionSpansColumns(region: PaperRegion, columns: ColumnInterval[]): boolean {
+  if (columns.length <= 1) return true;
+  for (let i = 0; i < columns.length - 1; i++) {
+    const cut = columns[i].x2;
+    if (region.bbox.x < cut - 0.03 && region.bbox.x + region.bbox.w > cut + 0.03) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function computeRegionsLayoutKey(regions: PaperRegion[]): string {
+  if (regions.length === 0) return 'local';
+  return `${regions.length}:${regions[0]?.id || ''}:${regions[regions.length - 1]?.id || ''}`;
+}
+
+/**
+ * Build a complete precomputed spatial index for a rendered PDF page ONCE after
+ * `.textLayer` finishes rendering:
+ *  - Zero DOM reads needed on subsequent hover/click interactions (<0.05ms lookup).
+ *  - Fuses PaddleOCR semantic regions (when present) with PDF.js exact column geometry
+ *    so slight bbox drift never swallows adjacent column characters.
+ *  - Falls back seamlessly to 1/2/3-column XY-Cut local layout analysis on unparsed PDFs.
+ *  - Pre-links same-page cross-column split sentences so both halves highlight together.
+ */
+export function buildPageSentenceIndex(params: {
   pageEl: HTMLElement;
   pageNum: number;
-  clientX: number;
-  clientY: number;
-  region?: PaperRegion;
-  regionsById: Map<string, PaperRegion>;
-}): { group: SentenceNavigationGroup; activeIndex: number } | null {
-  const { pageEl, pageNum, clientX, clientY, region, regionsById } = params;
+  pageRegions: PaperRegion[];
+}): PageSentenceIndex | null {
+  const { pageEl, pageNum, pageRegions } = params;
   const textLayer = pageEl.querySelector<HTMLElement>('.textLayer');
   if (!textLayer) return null;
 
   const pageRect = pageEl.getBoundingClientRect();
   if (pageRect.width <= 0 || pageRect.height <= 0) return null;
 
-  const clickNx = (clientX - pageRect.left) / pageRect.width;
-  const clickNy = (clientY - pageRect.top) / pageRect.height;
-
-  // Gather all Text nodes inside .textLayer spans falling within region bbox
-  const rawNodes: Array<{
-    node: Text;
-    text: string;
-    rect: MarkRect;
-    cx: number;
-    cy: number;
-  }> = [];
-
-  const pad = 0.012;
+  // 1. Single batched DOM read of all Text nodes in .textLayer
+  const domSpans: DomTextSpan[] = [];
   const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT);
   let curNode: Node | null;
+  let spanSeq = 0;
   while ((curNode = walker.nextNode())) {
     const textNode = curNode as Text;
     const txt = textNode.nodeValue || '';
@@ -323,211 +413,625 @@ export function extractClickedSentenceGroup(params: {
     const r = parentEl.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) continue;
 
-    const nr: MarkRect = {
-      x: Math.max(0, (r.left - pageRect.left) / pageRect.width),
-      y: Math.max(0, (r.top - pageRect.top) / pageRect.height),
-      w: Math.min(1, r.width / pageRect.width),
-      h: Math.min(1, r.height / pageRect.height),
-    };
-    const cx = nr.x + nr.w / 2;
-    const cy = nr.y + nr.h / 2;
+    const x = Math.max(0, (r.left - pageRect.left) / pageRect.width);
+    const y = Math.max(0, (r.top - pageRect.top) / pageRect.height);
+    const w = Math.min(1 - x, r.width / pageRect.width);
+    const h = Math.min(1 - y, r.height / pageRect.height);
+    if (w <= 0 || h <= 0) continue;
 
-    if (region) {
-      const b = region.bbox;
-      if (
-        cx < b.x - pad ||
-        cx > b.x + b.w + pad ||
-        cy < b.y - pad ||
-        cy > b.y + b.h + pad
-      ) {
-        continue;
-      }
-    } else {
-      const clickColRight = clickNx >= 0.5;
-      if (nr.w < 0.48 && (cx >= 0.5) !== clickColRight) continue;
-    }
-
-    rawNodes.push({ node: textNode, text: txt, rect: nr, cx, cy });
-  }
-
-  if (rawNodes.length === 0) return null;
-
-  // Estimate median line height so superscripts stay clustered on their own line
-  const heights = rawNodes.map((n) => n.rect.h).sort((a, b) => a - b);
-  const medH = heights[Math.floor(heights.length / 2)] || 0.012;
-  const lineThresh = Math.max(0.0055, medH * 0.62);
-
-  // Cluster into visual lines using vertical center (cy)
-  const byY = [...rawNodes].sort((a, b) => a.cy - b.cy);
-  const lines: Array<{ centerY: number; items: typeof rawNodes }> = [];
-  for (const item of byY) {
-    let placed = false;
-    for (let li = lines.length - 1; li >= Math.max(0, lines.length - 3); li--) {
-      if (Math.abs(item.cy - lines[li].centerY) <= lineThresh) {
-        lines[li].items.push(item);
-        // Update weighted center only using normal-height spans (not tiny superscripts)
-        if (item.rect.h >= medH * 0.72) {
-          const normals = lines[li].items.filter((x) => x.rect.h >= medH * 0.72);
-          lines[li].centerY =
-            normals.reduce((acc, x) => acc + x.cy, 0) / normals.length;
-        }
-        placed = true;
-        break;
-      }
-    }
-    if (!placed) {
-      lines.push({ centerY: item.cy, items: [item] });
-    }
-  }
-
-  lines.sort((a, b) => a.centerY - b.centerY);
-  const orderedNodes: typeof rawNodes = [];
-  for (const line of lines) {
-    line.items.sort((a, b) => a.rect.x - b.rect.x);
-    orderedNodes.push(...line.items);
-  }
-
-  // Build exact character-offset mapping WITHOUT mutating text lengths inside a node
-  let fullText = '';
-  const indexed: IndexedTextNode[] = [];
-
-  for (let i = 0; i < orderedNodes.length; i++) {
-    const cur = orderedNodes[i];
-    if (i > 0) {
-      const prev = orderedNodes[i - 1];
-      const sameLine = Math.abs(prev.cy - cur.cy) <= lineThresh;
-      if (!sameLine && fullText.endsWith('-') && /^[a-z]/.test(cur.text.trimStart())) {
-        // Keep hyphen offset simple: insert nothing so word joins seamlessly
-      } else if (!fullText.endsWith(' ') && !cur.text.startsWith(' ')) {
-        fullText += ' ';
-      }
-    }
-    const start = fullText.length;
-    fullText += cur.text;
-    const end = fullText.length;
-    indexed.push({
-      node: cur.node,
-      rawLength: cur.text.length,
-      start,
-      end,
-      rect: cur.rect,
-      cx: cur.cx,
-      cy: cur.cy,
+    domSpans.push({
+      id: spanSeq++,
+      node: textNode,
+      rawLength: txt.length,
+      text: txt,
+      x,
+      y,
+      w,
+      h,
+      cx: x + w / 2,
+      cy: y + h / 2,
     });
   }
 
-  // 1. Determine EXACT clicked character offset via document.caretRangeFromPoint
-  let clickCharPos = -1;
-  const caret = getCaretPositionFromPoint(clientX, clientY);
-  if (caret) {
-    const matched = indexed.find(
-      (it) => it.node === caret.node || it.node.parentElement === caret.node
+  const layoutKey = computeRegionsLayoutKey(pageRegions);
+  if (domSpans.length === 0) {
+    return {
+      page: pageNum,
+      layoutKey,
+      columns: [{ x1: 0, x2: 1 }],
+      isMultiColumn: false,
+      medianHeight: 0.012,
+      paragraphs: [],
+      paragraphsById: new Map(),
+      sentences: [],
+      sentencesById: new Map(),
+    };
+  }
+
+  // 2. Run local geometric layout analysis (columns, superscript-safe lines, paragraph blocks)
+  const geom = analyzeLocalPageLayout(domSpans, `p${pageNum}`);
+
+  interface ParagraphCandidate {
+    id: string;
+    order: number;
+    lines: VisualLine<DomTextSpan>[];
+    region?: PaperRegion;
+    continuedFromId?: string;
+    continuedToId?: string;
+    isHeaderOrFooter?: boolean;
+  }
+
+  const candidates: ParagraphCandidate[] = [];
+
+  // 3. Dual-source fusion when PaddleOCR text regions are available
+  const ocrTextRegions = pageRegions
+    .filter((r) => r.kind === 'paragraph' || r.kind === 'heading' || r.kind === 'caption')
+    .sort((a, b) => a.order - b.order);
+
+  if (ocrTextRegions.length > 0) {
+    const regionBuckets = new Map<string, DomTextSpan[]>();
+    for (const r of ocrTextRegions) regionBuckets.set(r.id, []);
+    const assignedSpanIds = new Set<number>();
+
+    const regionMeta = ocrTextRegions.map((r) => ({
+      region: r,
+      spansCols: regionSpansColumns(r, geom.columns),
+      colIdx: findColumnIndex(r.bbox.x + r.bbox.w / 2, geom.columns),
+      area: Math.max(0.0001, r.bbox.w * r.bbox.h),
+    }));
+
+    for (const sp of domSpans) {
+      const spArea = Math.max(0.00001, sp.w * sp.h);
+      const spColIdx = findColumnIndex(sp.cx, geom.columns);
+      let bestId: string | null = null;
+      let bestScore = -1;
+
+      for (const rm of regionMeta) {
+        // Strict column gutter guard: never let a single-column OCR bbox swallow spans from an adjacent column!
+        if (geom.isMultiColumn && !rm.spansCols && spColIdx !== rm.colIdx) {
+          continue;
+        }
+        const b = rm.region.bbox;
+        const padX = 0.004;
+        const padY = 0.005;
+        if (
+          sp.x + sp.w < b.x - padX ||
+          sp.x > b.x + b.w + padX ||
+          sp.y + sp.h < b.y - padY ||
+          sp.y > b.y + b.h + padY
+        ) {
+          continue;
+        }
+        const inter = rectIntersectionArea(sp, {
+          x: Math.max(0, b.x - padX),
+          y: Math.max(0, b.y - padY),
+          w: Math.min(1, b.w + padX * 2),
+          h: Math.min(1, b.h + padY * 2),
+        });
+        const coverage = inter / spArea;
+        const centerInside =
+          sp.cx >= b.x - 0.002 &&
+          sp.cx <= b.x + b.w + 0.002 &&
+          sp.cy >= b.y - 0.003 &&
+          sp.cy <= b.y + b.h + 0.003;
+
+        if (coverage >= 0.42 || centerInside) {
+          const score = coverage * 2 + (centerInside ? 0.5 : 0) - rm.area * 0.25;
+          if (score > bestScore) {
+            bestScore = score;
+            bestId = rm.region.id;
+          }
+        }
+      }
+
+      if (bestId) {
+        regionBuckets.get(bestId)!.push(sp);
+        assignedSpanIds.add(sp.id);
+      }
+    }
+
+    for (const r of ocrTextRegions) {
+      const bucket = regionBuckets.get(r.id) || [];
+      if (bucket.length === 0) continue;
+      const lines = clusterSpansIntoLines(bucket, geom.medianHeight);
+      if (lines.length === 0) continue;
+      candidates.push({
+        id: r.id,
+        order: r.order,
+        lines,
+        region: r,
+        continuedFromId: r.continuedFrom,
+        continuedToId: r.continuedTo,
+        isHeaderOrFooter: false,
+      });
+    }
+
+    // Preserve any text blocks missed by PaddleOCR using local geometric blocks
+    let fallbackOrder =
+      ocrTextRegions.reduce((mx, r) => Math.max(mx, r.order), 0) + 10;
+    for (const lb of geom.blocks) {
+      const leftover = lb.spans.filter((s) => !assignedSpanIds.has(s.id));
+      if (leftover.length === 0) continue;
+      const lines = clusterSpansIntoLines(leftover, geom.medianHeight);
+      if (lines.length === 0) continue;
+      candidates.push({
+        id: lb.id,
+        order: fallbackOrder++,
+        lines,
+        isHeaderOrFooter: lb.isHeaderOrFooter,
+      });
+    }
+  } else {
+    // Pure local geometric layout mode (unparsed PDF)
+    geom.blocks.forEach((lb, idx) => {
+      candidates.push({
+        id: lb.id,
+        order: idx,
+        lines: lb.lines,
+        continuedFromId: lb.continuedFrom,
+        continuedToId: lb.continuedTo,
+        isHeaderOrFooter: lb.isHeaderOrFooter,
+      });
+    });
+  }
+
+  // 4. Build precomputed paragraphs & sentences with exact DOM Range rects
+  const paragraphs: IndexedParagraph[] = [];
+  const paragraphsById = new Map<string, IndexedParagraph>();
+  const sentences: IndexedSentence[] = [];
+  const sentencesById = new Map<string, IndexedSentence>();
+
+  for (const cand of candidates) {
+    const { fullText, indexed, softHyphenIndices } = buildOffsetTextFromLines(cand.lines);
+    if (!fullText.trim()) continue;
+
+    const sentSpans = splitAcademicSentences(fullText);
+    if (sentSpans.length === 0) continue;
+
+    const paraSentIds: string[] = [];
+    const paraRects: MarkRect[] = [];
+
+    sentSpans.forEach((sp, sIdx) => {
+      const rects = computeRangeRectsForSentence(indexed, sp.start, sp.end, pageRect);
+      if (rects.length === 0) return;
+      const clean = extractCleanSlice(fullText, sp.start, sp.end, softHyphenIndices);
+      if (!clean) return;
+
+      const globalIndex = sentences.length;
+      const sentId = `p${pageNum}-s${globalIndex}`;
+      const bbox = unionRects(rects);
+      paraRects.push(...rects);
+      paraSentIds.push(sentId);
+
+      const item: IndexedSentence = {
+        id: sentId,
+        page: pageNum,
+        globalIndex,
+        paragraphId: cand.id,
+        paragraphSentenceIndex: sIdx,
+        paragraphTotalSentences: sentSpans.length,
+        text: clean,
+        rects,
+        bbox,
+        region: cand.region,
+        isFirstInParagraph: sIdx === 0,
+        isLastInParagraph: sIdx === sentSpans.length - 1,
+        isFirstBodyOnPage: false,
+        isLastBodyOnPage: false,
+      };
+      sentences.push(item);
+      sentencesById.set(sentId, item);
+    });
+
+    if (paraSentIds.length === 0) continue;
+
+    const mergedParaRects = mergeLineRects(paraRects);
+    const paraBbox = unionRects(mergedParaRects);
+    const paraText = extractCleanSlice(fullText, 0, fullText.length, softHyphenIndices);
+    const para: IndexedParagraph = {
+      id: cand.id,
+      page: pageNum,
+      text: paraText,
+      rects: mergedParaRects,
+      bbox: paraBbox,
+      region: cand.region,
+      sentenceIds: paraSentIds,
+      continuedFrom: cand.continuedFromId,
+      continuedTo: cand.continuedToId,
+      isHeaderOrFooter: cand.isHeaderOrFooter,
+    };
+    paragraphs.push(para);
+    paragraphsById.set(para.id, para);
+  }
+
+  // Mark first & last non-header/footer body sentences on this page for cross-page local stitching
+  const bodyParas = paragraphs.filter(
+    (p) => !p.isHeaderOrFooter && p.text.length >= 20 && p.sentenceIds.length > 0
+  );
+  if (bodyParas.length > 0) {
+    const firstSent = sentencesById.get(bodyParas[0].sentenceIds[0]);
+    if (firstSent) firstSent.isFirstBodyOnPage = true;
+    const lastPara = bodyParas[bodyParas.length - 1];
+    const lastSent = sentencesById.get(
+      lastPara.sentenceIds[lastPara.sentenceIds.length - 1]
     );
-    if (matched) {
-      const clampedOffset = Math.max(0, Math.min(matched.rawLength, caret.offset));
-      clickCharPos = matched.start + clampedOffset;
+    if (lastSent) lastSent.isLastBodyOnPage = true;
+  }
+
+  // 5. Link same-page cross-column continued sentences bidirectionally
+  for (const para of paragraphs) {
+    if (!para.continuedTo) continue;
+    const nextPara = paragraphsById.get(para.continuedTo);
+    if (!nextPara) continue;
+    const headId = para.sentenceIds[para.sentenceIds.length - 1];
+    const tailId = nextPara.sentenceIds[0];
+    if (!headId || !tailId || headId === tailId) continue;
+    const head = sentencesById.get(headId);
+    const tail = sentencesById.get(tailId);
+    if (!head || !tail) continue;
+    if (
+      looksLikeTextContinuation(head.text, tail.text) ||
+      !/[.!?。！？:]["'”’\)\]]?$/.test(head.text.trim())
+    ) {
+      head.stitchedPartnerId = tail.id;
+      head.stitchedRole = 'head';
+      tail.stitchedPartnerId = head.id;
+      tail.stitchedRole = 'tail';
     }
   }
 
-  // 2. Fallback: geometric hit-test + horizontal ratio interpolation inside closest span
-  if (clickCharPos === -1) {
-    let bestItem: IndexedTextNode | null = null;
-    let bestDist = Infinity;
-    for (const it of indexed) {
-      const dx = Math.max(0, it.rect.x - clickNx, clickNx - (it.rect.x + it.rect.w));
-      const dy = Math.max(0, it.rect.y - clickNy, clickNy - (it.rect.y + it.rect.h));
-      const d = Math.hypot(dx, dy * 1.8);
+  return {
+    page: pageNum,
+    layoutKey,
+    columns: geom.columns,
+    isMultiColumn: geom.isMultiColumn,
+    medianHeight: geom.medianHeight,
+    paragraphs,
+    paragraphsById,
+    sentences,
+    sentencesById,
+  };
+}
+
+function pointRectDistance(nx: number, ny: number, r: MarkRect): number {
+  const dx = Math.max(0, r.x - nx, nx - (r.x + r.w));
+  const dy = Math.max(0, r.y - ny, ny - (r.y + r.h));
+  return Math.hypot(dx, dy * 1.45);
+}
+
+/**
+ * O(N) pure-memory hit-test on precomputed PageSentenceIndex (<0.05ms, zero DOM reads!).
+ * Rejects blank margins & inter-paragraph gaps cleanly to prevent ghost hover highlights.
+ */
+export function hitTestPageSentence(
+  index: PageSentenceIndex,
+  nx: number,
+  ny: number
+): IndexedSentence | null {
+  const padX = 0.003;
+  const padY = 0.0025;
+
+  // Pass 1: Direct hit inside a sentence's character-level rects
+  for (const s of index.sentences) {
+    const b = s.bbox;
+    if (
+      nx < b.x - padX ||
+      nx > b.x + b.w + padX ||
+      ny < b.y - padY ||
+      ny > b.y + b.h + padY
+    ) {
+      continue;
+    }
+    for (const r of s.rects) {
+      if (
+        nx >= r.x - padX &&
+        nx <= r.x + r.w + padX &&
+        ny >= r.y - padY &&
+        ny <= r.y + r.h + padY
+      ) {
+        return s;
+      }
+    }
+  }
+
+  // Pass 2: Tight proximity fallback (handles hairline gap between adjacent words/lines)
+  const maxDist = Math.min(0.0075, Math.max(0.004, index.medianHeight * 0.45));
+  let best: IndexedSentence | null = null;
+  let bestDist = maxDist;
+
+  for (const s of index.sentences) {
+    const b = s.bbox;
+    if (
+      nx < b.x - maxDist ||
+      nx > b.x + b.w + maxDist ||
+      ny < b.y - maxDist ||
+      ny > b.y + b.h + maxDist
+    ) {
+      continue;
+    }
+    for (const r of s.rects) {
+      const d = pointRectDistance(nx, ny, r);
       if (d < bestDist) {
         bestDist = d;
-        bestItem = it;
+        best = s;
       }
     }
-    if (!bestItem || bestDist > 0.04) return null;
-    const ratio =
-      bestItem.rect.w > 0
-        ? Math.max(0, Math.min(1, (clickNx - bestItem.rect.x) / bestItem.rect.w))
-        : 0.5;
-    clickCharPos = bestItem.start + Math.floor(ratio * bestItem.rawLength);
   }
 
-  const sentences = splitAcademicSentences(fullText);
-  if (sentences.length === 0) return null;
+  return best;
+}
 
-  let activeIndex = sentences.findIndex(
-    (s) => clickCharPos >= s.start && clickCharPos <= s.end
-  );
-  if (activeIndex === -1) {
-    let minD = Infinity;
-    sentences.forEach((s, idx) => {
-      const d = Math.min(
-        Math.abs(clickCharPos - s.start),
-        Math.abs(clickCharPos - s.end)
-      );
-      if (d < minD) {
-        minD = d;
-        activeIndex = idx;
+/**
+ * Pure-memory paragraph hit-test on PageSentenceIndex (used for unparsed paragraph hover/click).
+ */
+export function hitTestPageParagraph(
+  index: PageSentenceIndex,
+  nx: number,
+  ny: number
+): IndexedParagraph | null {
+  const padX = 0.005;
+  const padY = 0.004;
+  for (const p of index.paragraphs) {
+    const b = p.bbox;
+    if (
+      nx >= b.x - padX &&
+      nx <= b.x + b.w + padX &&
+      ny >= b.y - padY &&
+      ny <= b.y + b.h + padY
+    ) {
+      return p;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve a precomputed IndexedSentence into its complete display text,
+ * same-page cross-column rects, and cross-page multi-highlight slices!
+ */
+export function resolveIndexedSentence(params: {
+  sentence: IndexedSentence;
+  pageIndex: PageSentenceIndex;
+  allPageIndices?: Map<number, PageSentenceIndex>;
+  regionsById?: Map<string, PaperRegion>;
+}): SentenceSelectionItem {
+  const { sentence, pageIndex, allPageIndices, regionsById } = params;
+
+  let text = sentence.text;
+  let localRects = sentence.rects;
+  let highlights: PageHighlightSlice[] = [{ page: sentence.page, rects: sentence.rects }];
+  let stitchedLabel: string | undefined;
+
+  // 1. Same-page cross-column stitching (both halves highlight together!)
+  if (sentence.stitchedPartnerId) {
+    const partner = pageIndex.sentencesById.get(sentence.stitchedPartnerId);
+    if (partner) {
+      if (sentence.stitchedRole === 'head') {
+        text = joinContinuedText(sentence.text, partner.text);
+        localRects = [...sentence.rects, ...partner.rects];
+      } else {
+        text = joinContinuedText(partner.text, sentence.text);
+        localRects = [...partner.rects, ...sentence.rects];
       }
+      highlights = [{ page: sentence.page, rects: localRects }];
+      stitchedLabel = '已拼接跨栏断句';
+    }
+  }
+
+  // 2. Cross-page stitching (PaddleOCR region links OR local page-boundary continuation)
+  if (!stitchedLabel) {
+    // 2A. Continuation FROM previous page
+    if (sentence.isFirstInParagraph) {
+      const prevRegion =
+        sentence.region?.continuedFrom && regionsById
+          ? regionsById.get(sentence.region.continuedFrom)
+          : undefined;
+      const targetPrevPage =
+        prevRegion && prevRegion.page < sentence.page
+          ? prevRegion.page
+          : sentence.isFirstBodyOnPage && sentence.page > 1
+            ? sentence.page - 1
+            : null;
+
+      if (targetPrevPage !== null) {
+        const prevIdx = allPageIndices?.get(targetPrevPage);
+        let partnerSent: IndexedSentence | undefined;
+        if (prevIdx) {
+          if (prevRegion) {
+            const prevPara = prevIdx.paragraphsById.get(prevRegion.id);
+            const lastId = prevPara?.sentenceIds[prevPara.sentenceIds.length - 1];
+            if (lastId) partnerSent = prevIdx.sentencesById.get(lastId);
+          } else {
+            partnerSent = prevIdx.sentences.find((s) => s.isLastBodyOnPage);
+          }
+        }
+
+        if (
+          partnerSent &&
+          (prevRegion || looksLikeTextContinuation(partnerSent.text, text))
+        ) {
+          text = joinContinuedText(partnerSent.text, text);
+          highlights = [
+            { page: targetPrevPage, rects: partnerSent.rects },
+            { page: sentence.page, rects: localRects },
+          ];
+          stitchedLabel = `已拼接 p.${targetPrevPage}→p.${sentence.page}`;
+        } else if (prevRegion) {
+          const prevSents = splitAcademicSentences(prevRegion.content);
+          const tail = prevSents[prevSents.length - 1]?.text;
+          if (tail) {
+            text = joinContinuedText(cleanSentenceText(tail), text);
+            stitchedLabel = `已拼接 p.${prevRegion.page}→p.${sentence.page}`;
+          }
+        }
+      }
+    }
+
+    // 2B. Continuation TO next page
+    if (!stitchedLabel && sentence.isLastInParagraph) {
+      const nextRegion =
+        sentence.region?.continuedTo && regionsById
+          ? regionsById.get(sentence.region.continuedTo)
+          : undefined;
+      const targetNextPage =
+        nextRegion && nextRegion.page > sentence.page
+          ? nextRegion.page
+          : sentence.isLastBodyOnPage
+            ? sentence.page + 1
+            : null;
+
+      if (targetNextPage !== null) {
+        const nextIdx = allPageIndices?.get(targetNextPage);
+        let partnerSent: IndexedSentence | undefined;
+        if (nextIdx) {
+          if (nextRegion) {
+            const nextPara = nextIdx.paragraphsById.get(nextRegion.id);
+            const firstId = nextPara?.sentenceIds[0];
+            if (firstId) partnerSent = nextIdx.sentencesById.get(firstId);
+          } else {
+            partnerSent = nextIdx.sentences.find((s) => s.isFirstBodyOnPage);
+          }
+        }
+
+        if (
+          partnerSent &&
+          (nextRegion || looksLikeTextContinuation(text, partnerSent.text))
+        ) {
+          text = joinContinuedText(text, partnerSent.text);
+          highlights = [
+            { page: sentence.page, rects: localRects },
+            { page: targetNextPage, rects: partnerSent.rects },
+          ];
+          stitchedLabel = `已拼接 p.${sentence.page}→p.${targetNextPage}`;
+        } else if (nextRegion) {
+          const nextSents = splitAcademicSentences(nextRegion.content);
+          const head = nextSents[0]?.text;
+          if (head) {
+            text = joinContinuedText(text, cleanSentenceText(head));
+            stitchedLabel = `已拼接 p.${sentence.page}→p.${nextRegion.page}`;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    id: sentence.id,
+    page: sentence.page,
+    text,
+    rects: localRects,
+    highlights,
+    stitchedLabel,
+    sentenceIndex: sentence.globalIndex,
+    totalSentences: pageIndex.sentences.length,
+    region: sentence.region,
+  };
+}
+
+/**
+ * Build a page-wide reading-order SentenceNavigationGroup (deduplicating stitched
+ * cross-column tail duplicates so ↑/↓ never reads the same stitched sentence twice!).
+ */
+export function buildPageNavigationGroup(params: {
+  pageIndex: PageSentenceIndex;
+  activeSentence: IndexedSentence;
+  allPageIndices?: Map<number, PageSentenceIndex>;
+  regionsById?: Map<string, PaperRegion>;
+}): { group: SentenceNavigationGroup; activeIndex: number } {
+  const { pageIndex, activeSentence, allPageIndices, regionsById } = params;
+
+  // Canonicalize stitched tail clicks to their head sentence so the group stays deduplicated
+  const canonicalTargetId =
+    activeSentence.stitchedRole === 'tail' && activeSentence.stitchedPartnerId
+      ? activeSentence.stitchedPartnerId
+      : activeSentence.id;
+
+  const items: SentenceSelectionItem[] = [];
+  let activeIndex = 0;
+
+  for (const s of pageIndex.sentences) {
+    if (s.stitchedRole === 'tail' && s.stitchedPartnerId) {
+      continue;
+    }
+    const resolved = resolveIndexedSentence({
+      sentence: s,
+      pageIndex,
+      allPageIndices,
+      regionsById,
+    });
+    if (s.id === canonicalTargetId) {
+      activeIndex = items.length;
+    }
+    items.push({
+      ...resolved,
+      sentenceIndex: items.length,
     });
   }
 
-  // Precompute all sentences in this region so ↑/↓ stepping is instantaneous!
-  const items: SentenceSelectionItem[] = sentences.map((s, idx) => {
-    const rects = computeRangeRectsForSentence(indexed, s.start, s.end, pageRect);
-    // Clean line-break hyphens like "mech-\nanism" -> "mechanism"
-    let cleanText = s.text
-      .replace(/([a-zA-Z])-\s+([a-z])/g, '$1$2')
-      .replace(/\s+/g, ' ')
-      .trim();
-    let stitchedLabel: string | undefined;
-
-    if (region) {
-      if (idx === 0 && region.continuedFrom) {
-        const prevReg = regionsById.get(region.continuedFrom);
-        if (prevReg) {
-          const prevSents = splitAcademicSentences(prevReg.content);
-          const tail = prevSents[prevSents.length - 1]?.text;
-          if (tail) {
-            cleanText = joinContinuedText(tail, cleanText);
-            stitchedLabel =
-              prevReg.page === region.page
-                ? '已拼接跨栏断句'
-                : `已拼接 p.${prevReg.page}→p.${region.page}`;
-          }
-        }
-      }
-      if (idx === sentences.length - 1 && region.continuedTo) {
-        const nextReg = regionsById.get(region.continuedTo);
-        if (nextReg) {
-          const nextSents = splitAcademicSentences(nextReg.content);
-          const head = nextSents[0]?.text;
-          if (head) {
-            cleanText = joinContinuedText(cleanText, head);
-            stitchedLabel =
-              nextReg.page === region.page
-                ? '已拼接跨栏断句'
-                : `已拼接 p.${region.page}→p.${nextReg.page}`;
-          }
-        }
-      }
-    }
-
-    return {
-      text: cleanText,
-      rects: rects.length > 0 ? rects : region ? [region.bbox] : [],
-      stitchedLabel,
-      sentenceIndex: idx,
-      totalSentences: sentences.length,
-    };
-  });
+  const total = items.length;
+  for (const it of items) {
+    it.totalSentences = total;
+  }
 
   return {
     group: {
-      page: pageNum,
-      region,
+      page: pageIndex.page,
+      region: items[activeIndex]?.region,
       items,
     },
     activeIndex: Math.max(0, Math.min(items.length - 1, activeIndex)),
   };
+}
+
+/**
+ * Backward-compatible helper that builds or reuses a PageSentenceIndex and extracts
+ * the clicked sentence group.
+ */
+export function extractClickedSentenceGroup(params: {
+  pageEl: HTMLElement;
+  pageNum: number;
+  clientX: number;
+  clientY: number;
+  region?: PaperRegion;
+  pageRegions?: PaperRegion[];
+  regionsById: Map<string, PaperRegion>;
+  pageIndex?: PageSentenceIndex | null;
+  allPageIndices?: Map<number, PageSentenceIndex>;
+}): { group: SentenceNavigationGroup; activeIndex: number } | null {
+  const {
+    pageEl,
+    pageNum,
+    clientX,
+    clientY,
+    region,
+    pageRegions,
+    regionsById,
+    allPageIndices,
+  } = params;
+  const pageRect = pageEl.getBoundingClientRect();
+  if (pageRect.width <= 0 || pageRect.height <= 0) return null;
+
+  const nx = (clientX - pageRect.left) / pageRect.width;
+  const ny = (clientY - pageRect.top) / pageRect.height;
+
+  const idx =
+    params.pageIndex ??
+    buildPageSentenceIndex({
+      pageEl,
+      pageNum,
+      pageRegions: pageRegions ?? (region ? [region] : []),
+    });
+  if (!idx || idx.sentences.length === 0) return null;
+
+  const hit = hitTestPageSentence(idx, nx, ny);
+  if (!hit) return null;
+
+  return buildPageNavigationGroup({
+    pageIndex: idx,
+    activeSentence: hit,
+    allPageIndices,
+    regionsById,
+  });
 }
 
 export interface UnparsedParagraphBlock {
@@ -537,160 +1041,37 @@ export interface UnparsedParagraphBlock {
 }
 
 /**
- * Fallback paragraph extractor for PDFs that have NOT yet been parsed with PaddleOCR:
- * groups contiguous visual lines in the same column around (clientX, clientY),
- * stopping at paragraph vertical gaps, and returns both full text and tight rects.
+ * Paragraph block extractor backed by the unified local geometric analyzer / PageSentenceIndex.
  */
 export function extractClickedParagraphBlock(params: {
   pageEl: HTMLElement;
   clientX: number;
   clientY: number;
+  pageNum?: number;
+  pageIndex?: PageSentenceIndex | null;
 }): UnparsedParagraphBlock | null {
-  const { pageEl, clientX, clientY } = params;
-  const textLayer = pageEl.querySelector<HTMLElement>('.textLayer');
-  if (!textLayer) return null;
-
+  const { pageEl, clientX, clientY, pageNum = 1 } = params;
   const pageRect = pageEl.getBoundingClientRect();
   if (pageRect.width <= 0 || pageRect.height <= 0) return null;
 
   const nx = (clientX - pageRect.left) / pageRect.width;
   const ny = (clientY - pageRect.top) / pageRect.height;
 
-  const rawNodes: Array<{ text: string; rect: MarkRect; cx: number; cy: number }> = [];
-  const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT);
-  let curNode: Node | null;
-  while ((curNode = walker.nextNode())) {
-    const txt = curNode.nodeValue || '';
-    if (!txt.trim()) continue;
-    const parentEl = curNode.parentElement;
-    if (!parentEl) continue;
-    const r = parentEl.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) continue;
-    const nr: MarkRect = {
-      x: Math.max(0, (r.left - pageRect.left) / pageRect.width),
-      y: Math.max(0, (r.top - pageRect.top) / pageRect.height),
-      w: Math.min(1, r.width / pageRect.width),
-      h: Math.min(1, r.height / pageRect.height),
-    };
-    const cx = nr.x + nr.w / 2;
-    const cy = nr.y + nr.h / 2;
-    const clickColRight = nx >= 0.5;
-    if (nr.w < 0.48 && (cx >= 0.5) !== clickColRight) continue;
-    rawNodes.push({ text: txt, rect: nr, cx, cy });
-  }
-  if (rawNodes.length === 0) return null;
+  const idx =
+    params.pageIndex ??
+    buildPageSentenceIndex({
+      pageEl,
+      pageNum,
+      pageRegions: [],
+    });
+  if (!idx) return null;
 
-  const heights = rawNodes.map((n) => n.rect.h).sort((a, b) => a - b);
-  const medH = heights[Math.floor(heights.length / 2)] || 0.012;
-  const lineThresh = Math.max(0.0055, medH * 0.62);
-
-  const byY = [...rawNodes].sort((a, b) => a.cy - b.cy);
-  const lines: Array<{
-    centerY: number;
-    y1: number;
-    y2: number;
-    x1: number;
-    x2: number;
-    items: typeof rawNodes;
-  }> = [];
-
-  for (const item of byY) {
-    let placed = false;
-    for (let li = lines.length - 1; li >= Math.max(0, lines.length - 3); li--) {
-      if (Math.abs(item.cy - lines[li].centerY) <= lineThresh) {
-        lines[li].items.push(item);
-        lines[li].y1 = Math.min(lines[li].y1, item.rect.y);
-        lines[li].y2 = Math.max(lines[li].y2, item.rect.y + item.rect.h);
-        lines[li].x1 = Math.min(lines[li].x1, item.rect.x);
-        lines[li].x2 = Math.max(lines[li].x2, item.rect.x + item.rect.w);
-        placed = true;
-        break;
-      }
-    }
-    if (!placed) {
-      lines.push({
-        centerY: item.cy,
-        y1: item.rect.y,
-        y2: item.rect.y + item.rect.h,
-        x1: item.rect.x,
-        x2: item.rect.x + item.rect.w,
-        items: [item],
-      });
-    }
-  }
-
-  lines.sort((a, b) => a.centerY - b.centerY);
-
-  // Locate hovered/clicked line
-  let hitIdx = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    if (ny >= l.y1 - 0.005 && ny <= l.y2 + 0.005 && nx >= l.x1 - 0.02 && nx <= l.x2 + 0.02) {
-      hitIdx = i;
-      break;
-    }
-  }
-  if (hitIdx === -1) return null;
-
-  // Compute typical inter-line gap in this column
-  const gaps: number[] = [];
-  for (let i = 1; i < lines.length; i++) {
-    const g = lines[i].y1 - lines[i - 1].y2;
-    if (g >= -0.005 && g < medH * 2.5) gaps.push(g);
-  }
-  gaps.sort((a, b) => a - b);
-  const medGap = gaps.length > 0 ? gaps[Math.floor(gaps.length / 2)] : medH * 0.35;
-  const paraGapThresh = Math.max(medH * 0.9, medGap * 1.9 + 0.004);
-
-  // Expand up and down until hitting a paragraph gap or indentation break
-  let top = hitIdx;
-  while (top > 0) {
-    const gap = lines[top].y1 - lines[top - 1].y2;
-    if (gap > paraGapThresh) break;
-    // Detect first-line indent on current top line
-    if (lines[top].x1 - lines[top - 1].x1 > 0.014) break;
-    top--;
-  }
-
-  let bottom = hitIdx;
-  while (bottom < lines.length - 1) {
-    const gap = lines[bottom + 1].y1 - lines[bottom].y2;
-    if (gap > paraGapThresh) break;
-    if (lines[bottom + 1].x1 - lines[bottom].x1 > 0.014) break;
-    bottom++;
-  }
-
-  const slice = lines.slice(top, bottom + 1);
-  let text = '';
-  let minX = 1;
-  let minY = 1;
-  let maxX = 0;
-  let maxY = 0;
-  const rects: MarkRect[] = [];
-
-  for (const l of slice) {
-    l.items.sort((a, b) => a.rect.x - b.rect.x);
-    const lineStr = l.items.map((x) => x.text).join(' ').replace(/\s+/g, ' ').trim();
-    text = joinContinuedText(text, lineStr);
-    minX = Math.min(minX, l.x1);
-    minY = Math.min(minY, l.y1);
-    maxX = Math.max(maxX, l.x2);
-    maxY = Math.max(maxY, l.y2);
-    rects.push({ x: l.x1, y: l.y1, w: l.x2 - l.x1, h: l.y2 - l.y1 });
-  }
-
-  const cleanText = text.replace(/([a-zA-Z])-\s+([a-z])/g, '$1$2').trim();
-  if (!cleanText) return null;
-
+  const hit = hitTestPageParagraph(idx, nx, ny);
+  if (!hit || !hit.text) return null;
   return {
-    text: cleanText,
-    rects,
-    bbox: {
-      x: Math.max(0, minX - 0.004),
-      y: Math.max(0, minY - 0.003),
-      w: Math.min(1, maxX - minX + 0.008),
-      h: Math.min(1, maxY - minY + 0.006),
-    },
+    text: hit.text,
+    rects: hit.rects,
+    bbox: hit.bbox,
   };
 }
 
@@ -727,7 +1108,6 @@ export function findWordSpanAtOffset(
     let end = pos + 1;
     while (start > 0 && LATIN_WORD_CHAR_RE.test(text[start - 1])) start--;
     while (end < text.length && LATIN_WORD_CHAR_RE.test(text[end])) end++;
-    // Trim dangling hyphens or apostrophes at word edges
     while (start < end && /['\u2019\u2013-]/.test(text[start])) start++;
     while (end > start && /['\u2019\u2013-]/.test(text[end - 1])) end--;
     if (end <= start) return null;
@@ -769,7 +1149,7 @@ export function findWordSpanAtOffset(
 /**
  * Locate the exact word under (clientX, clientY) inside a PDF.js .textLayer
  * using caretRangeFromPoint, returning tight character-level rects and optional
- * surrounding sentence context for accurate academic term translation.
+ * surrounding sentence context (resolved in O(1) from PageSentenceIndex when provided).
  */
 export function extractClickedWord(params: {
   pageEl: HTMLElement;
@@ -778,9 +1158,21 @@ export function extractClickedWord(params: {
   clientY: number;
   region?: PaperRegion;
   regionsById?: Map<string, PaperRegion>;
+  pageIndex?: PageSentenceIndex | null;
+  allPageIndices?: Map<number, PageSentenceIndex>;
   includeContext?: boolean;
 }): ClickedWordResult | null {
-  const { pageEl, pageNum, clientX, clientY, region, regionsById, includeContext } = params;
+  const {
+    pageEl,
+    pageNum,
+    clientX,
+    clientY,
+    region,
+    regionsById,
+    pageIndex,
+    allPageIndices,
+    includeContext,
+  } = params;
   const textLayer = pageEl.querySelector<HTMLElement>('.textLayer');
   if (!textLayer) return null;
 
@@ -840,19 +1232,33 @@ export function extractClickedWord(params: {
   if (rects.length === 0) return null;
 
   let context: string | undefined;
-  if (includeContext && regionsById) {
-    const sentRes = extractClickedSentenceGroup({
-      pageEl,
-      pageNum,
-      clientX,
-      clientY,
-      region,
-      regionsById,
-    });
-    if (sentRes) {
-      context = sentRes.group.items[sentRes.activeIndex]?.text;
+  if (includeContext) {
+    if (pageIndex) {
+      const nx = (clientX - pageRect.left) / pageRect.width;
+      const ny = (clientY - pageRect.top) / pageRect.height;
+      const hit = hitTestPageSentence(pageIndex, nx, ny);
+      if (hit) {
+        context = resolveIndexedSentence({
+          sentence: hit,
+          pageIndex,
+          allPageIndices,
+          regionsById,
+        }).text;
+      }
+    } else if (regionsById) {
+      const sentRes = extractClickedSentenceGroup({
+        pageEl,
+        pageNum,
+        clientX,
+        clientY,
+        region,
+        regionsById,
+      });
+      if (sentRes) {
+        context = sentRes.group.items[sentRes.activeIndex]?.text;
+      }
     }
   }
 
-  return { word: span.word, rects, context };
+  return { word: cleanSentenceText(span.word), rects, context };
 }

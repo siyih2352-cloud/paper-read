@@ -15,6 +15,9 @@ import type {
   NoteKind,
   PaperLayout,
   PaperMark,
+  PaperOverlayBlock,
+  PaperOverlayDocument,
+  PaperOverlayTranslationEntry,
   PaperRecord,
   PaperRegion,
   ReadingState,
@@ -47,6 +50,10 @@ import {
 } from './importer.js';
 import { extractPdfFromPath } from './pdf-extract.js';
 import { normalizePaperLayout } from './paddle-parser.js';
+import {
+  hashOverlaySourceText,
+  normalizeOverlaySourceText,
+} from '../shared/overlay-hash.js';
 
 interface PaperRow {
   paper_id: string;
@@ -68,6 +75,7 @@ interface PaperRow {
   has_notes: number;
   has_paper_md: number;
   has_layout?: number;
+  has_overlay?: number;
   page_count: number;
   state: string;
   tags_json: string;
@@ -76,6 +84,7 @@ interface PaperRow {
   notes_mtime_ms: number;
   paper_md_mtime_ms: number;
   marks_mtime_ms: number;
+  overlay_mtime_ms?: number;
   created_at: string;
   updated_at: string;
 }
@@ -297,6 +306,7 @@ export class VaultEngine {
         has_notes INTEGER NOT NULL DEFAULT 0,
         has_paper_md INTEGER NOT NULL DEFAULT 0,
         has_layout INTEGER NOT NULL DEFAULT 0,
+        has_overlay INTEGER NOT NULL DEFAULT 0,
         page_count INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL DEFAULT 'unread',
         tags_json TEXT NOT NULL DEFAULT '[]',
@@ -305,6 +315,7 @@ export class VaultEngine {
         notes_mtime_ms REAL NOT NULL DEFAULT 0,
         paper_md_mtime_ms REAL NOT NULL DEFAULT 0,
         marks_mtime_ms REAL NOT NULL DEFAULT 0,
+        overlay_mtime_ms REAL NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -407,6 +418,12 @@ export class VaultEngine {
           // ignore
         }
       }
+    }
+    if (!cols.has('has_overlay')) {
+      this.db.exec('ALTER TABLE papers ADD COLUMN has_overlay INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!cols.has('overlay_mtime_ms')) {
+      this.db.exec('ALTER TABLE papers ADD COLUMN overlay_mtime_ms REAL NOT NULL DEFAULT 0;');
     }
 
     const noteCols = new Set(
@@ -747,6 +764,7 @@ export class VaultEngine {
     const notesMtime = fs.existsSync(notesAbs) ? fs.statSync(notesAbs).mtimeMs : 0;
     const paperMdMtime = fs.existsSync(paperMdAbs) ? fs.statSync(paperMdAbs).mtimeMs : 0;
     const marksStats = this.getMarksDirStats(absDir);
+    const overlayStats = this.getOverlayDirStats(absDir);
 
     const existing = this.db
       .prepare('SELECT * FROM papers WHERE paper_id = ?')
@@ -763,8 +781,12 @@ export class VaultEngine {
       !existing ||
       existing.marks_mtime_ms !== marksStats.maxMtimeMs ||
       existing.marks_count !== marksStats.count;
+    const overlayChanged =
+      !existing ||
+      (existing.overlay_mtime_ms ?? 0) !== overlayStats.maxMtimeMs ||
+      (existing.has_overlay ?? 0) !== (overlayStats.count > 0 ? 1 : 0);
 
-    if (!pdfChanged && !notesChanged && !paperMdChanged && !marksChanged) {
+    if (!pdfChanged && !notesChanged && !paperMdChanged && !marksChanged && !overlayChanged) {
       return false;
     }
 
@@ -938,6 +960,10 @@ export class VaultEngine {
       }
     }
 
+    if (overlayChanged) {
+      this.reindexPaperOverlayChunks(paperId, absDir, title);
+    }
+
     if (existing && existing.title !== title) {
       this.db
         .prepare('UPDATE fts_chunks SET title = ? WHERE source_id = ?')
@@ -945,6 +971,7 @@ export class VaultEngine {
     }
 
     const hasLayoutNow = fs.existsSync(path.join(absDir, 'source', 'layout.json')) ? 1 : 0;
+    const hasOverlayNow = overlayStats.count > 0 ? 1 : 0;
 
     this.db
       .prepare(
@@ -952,9 +979,9 @@ export class VaultEngine {
           paper_id, title, title_zh, authors_json, year, venue, arxiv_id, doi, abstract,
           impact_factor, journal_metrics_json,
           topic, pdf_filename, pdf_size_bytes, pdf_sha256, has_pdf, has_notes,
-          has_paper_md, has_layout, page_count, state, tags_json, marks_count, pdf_mtime_ms,
-          notes_mtime_ms, paper_md_mtime_ms, marks_mtime_ms, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          has_paper_md, has_layout, has_overlay, page_count, state, tags_json, marks_count, pdf_mtime_ms,
+          notes_mtime_ms, paper_md_mtime_ms, marks_mtime_ms, overlay_mtime_ms, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(paper_id) DO UPDATE SET
           title = excluded.title,
           title_zh = excluded.title_zh,
@@ -974,6 +1001,7 @@ export class VaultEngine {
           has_notes = excluded.has_notes,
           has_paper_md = excluded.has_paper_md,
           has_layout = excluded.has_layout,
+          has_overlay = excluded.has_overlay,
           page_count = excluded.page_count,
           state = excluded.state,
           tags_json = excluded.tags_json,
@@ -982,6 +1010,7 @@ export class VaultEngine {
           notes_mtime_ms = excluded.notes_mtime_ms,
           paper_md_mtime_ms = excluded.paper_md_mtime_ms,
           marks_mtime_ms = excluded.marks_mtime_ms,
+          overlay_mtime_ms = excluded.overlay_mtime_ms,
           updated_at = excluded.updated_at`
       )
       .run(
@@ -1004,6 +1033,7 @@ export class VaultEngine {
         notesMtime > 0 ? 1 : 0,
         paperMdMtime > 0 ? 1 : 0,
         hasLayoutNow,
+        hasOverlayNow,
         pageCount,
         state,
         JSON.stringify(tags),
@@ -1012,6 +1042,7 @@ export class VaultEngine {
         notesMtime,
         paperMdMtime,
         marksStats.maxMtimeMs,
+        overlayStats.maxMtimeMs,
         existing?.created_at || nowIso,
         nowIso
       );
@@ -1201,6 +1232,7 @@ export class VaultEngine {
       hasNotes: row.has_notes === 1,
       hasPaperMd: row.has_paper_md === 1,
       hasLayout: row.has_layout === 1,
+      hasOverlay: row.has_overlay === 1,
       pageCount: row.page_count,
       state: (row.state as ReadingState) || 'unread',
       tags: safeJsonParse<string[]>(row.tags_json, []),
@@ -1526,7 +1558,7 @@ export class VaultEngine {
     const bindArgs: Array<string | number> = [];
 
     if (scope === 'papers') {
-      whereClauses.push("source_type IN ('pdf_page', 'paper_md')");
+      whereClauses.push("source_type IN ('pdf_page', 'paper_md', 'overlay_zh')");
     } else if (scope === 'notes') {
       whereClauses.push("source_type = 'note'");
     } else if (scope === 'marks') {
@@ -3055,6 +3087,279 @@ export class VaultEngine {
 
   markPaperHasLayout(paperId: string): void {
     this.db.prepare('UPDATE papers SET has_layout = 1 WHERE paper_id = ?').run(paperId);
+  }
+
+  private getOverlayFilePath(absDir: string, targetLang = 'zh-CN'): string {
+    const safeLang = (targetLang || 'zh-CN').replace(/[^a-zA-Z0-9_-]/g, '-');
+    return path.join(absDir, 'source', `overlay.${safeLang}.json`);
+  }
+
+  private getOverlayDirStats(paperAbsDir: string): {
+    count: number;
+    maxMtimeMs: number;
+    files: string[];
+  } {
+    const srcDir = path.join(paperAbsDir, 'source');
+    if (!fs.existsSync(srcDir)) return { count: 0, maxMtimeMs: 0, files: [] };
+    try {
+      const files = fs
+        .readdirSync(srcDir)
+        .filter((f) => /^overlay\.[a-zA-Z0-9_-]+\.json$/i.test(f))
+        .sort();
+      let maxMtime = 0;
+      for (const f of files) {
+        const st = fs.statSync(path.join(srcDir, f));
+        if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+      }
+      return { count: files.length, maxMtimeMs: maxMtime, files };
+    } catch {
+      return { count: 0, maxMtimeMs: 0, files: [] };
+    }
+  }
+
+  private reindexPaperOverlayChunks(
+    paperId: string,
+    absDir: string,
+    title: string
+  ): void {
+    this.db
+      .prepare("DELETE FROM fts_chunks WHERE source_type = 'overlay_zh' AND source_id = ?")
+      .run(paperId);
+    const stats = this.getOverlayDirStats(absDir);
+    if (stats.count === 0) return;
+
+    const byPage = new Map<number, string[]>();
+    for (const filename of stats.files) {
+      const doc = safeJsonParse<PaperOverlayDocument | null>(
+        fs.readFileSync(path.join(absDir, 'source', filename), 'utf8'),
+        null
+      );
+      if (!doc || !Array.isArray(doc.blocks)) continue;
+      for (const blk of doc.blocks) {
+        const text = (blk.translation || '').trim();
+        if (!text || !Number.isFinite(blk.page) || blk.page < 1) continue;
+        const list = byPage.get(blk.page) || [];
+        list.push(text);
+        byPage.set(blk.page, list);
+      }
+    }
+
+    const insertFts = this.db.prepare(
+      'INSERT INTO fts_chunks (source_type, source_id, title, page_num, mark_id, content) VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    const sortedPages = [...byPage.keys()].sort((a, b) => a - b);
+    for (const pageNum of sortedPages) {
+      const combined = (byPage.get(pageNum) || []).join('\n').trim();
+      if (combined) {
+        insertFts.run('overlay_zh', paperId, title, pageNum, '', combined);
+      }
+    }
+  }
+
+  getPaperOverlay(paperId: string, targetLang = 'zh-CN'): PaperOverlayDocument | null {
+    const absDir = this.safeResolve(paperId);
+    const filePath = this.getOverlayFilePath(absDir, targetLang);
+    if (!fs.existsSync(filePath)) return null;
+    const loaded = safeJsonParse<PaperOverlayDocument | null>(
+      fs.readFileSync(filePath, 'utf8'),
+      null
+    );
+    if (!loaded || loaded.version !== 1 || !Array.isArray(loaded.blocks)) {
+      return null;
+    }
+
+    const paper = this.getPaper(paperId);
+    // Ensure translationMap is hydrated from all stored blocks for instant layout-upgrade reuse
+    const translationMap: Record<string, PaperOverlayTranslationEntry> = {
+      ...(loaded.translationMap || {}),
+    };
+    for (const b of loaded.blocks) {
+      if (b.sourceHash && b.translation) {
+        translationMap[b.sourceHash] = {
+          sourceText: b.sourceText,
+          translation: b.translation,
+          providerUsed: b.providerUsed || 'cached',
+        };
+      }
+      if (b.fullLogicalSource && b.fullLogicalTranslation) {
+        const fullHash = hashOverlaySourceText(b.fullLogicalSource);
+        translationMap[fullHash] = {
+          sourceText: normalizeOverlaySourceText(b.fullLogicalSource),
+          translation: b.fullLogicalTranslation,
+          providerUsed: b.providerUsed || 'cached',
+        };
+      }
+    }
+
+    if (paper?.pdfSha256 && loaded.pdfSha256 && loaded.pdfSha256 !== paper.pdfSha256) {
+      // PDF file was replaced: clear stale spatial blocks while retaining translationMap
+      return {
+        ...loaded,
+        paperId,
+        pdfSha256: paper.pdfSha256,
+        translatedPages: [],
+        blocks: [],
+        translationMap,
+      };
+    }
+
+    return {
+      ...loaded,
+      paperId,
+      translationMap,
+    };
+  }
+
+  upsertPaperOverlayBlocks(params: {
+    paperId: string;
+    targetLang?: string;
+    layoutSource: 'local' | 'paddle';
+    totalPages?: number;
+    blocks: PaperOverlayBlock[];
+    replacePages?: number[];
+    extraTranslations?: Record<string, PaperOverlayTranslationEntry>;
+  }): PaperOverlayDocument {
+    const targetLang = params.targetLang || 'zh-CN';
+    const absDir = this.safeResolve(params.paperId);
+    const paper = this.getPaper(params.paperId);
+    if (!paper) {
+      throw new Error(`Paper not found: ${params.paperId}`);
+    }
+
+    const existing = this.getPaperOverlay(params.paperId, targetLang);
+    const nowIso = new Date().toISOString();
+
+    const translationMap: Record<string, PaperOverlayTranslationEntry> = {
+      ...(existing?.translationMap || {}),
+      ...(params.extraTranslations || {}),
+    };
+
+    // If upgrading from 'local' layout to 'paddle' OCR layout, drop old local-bbox blocks
+    // while retaining translationMap so new OCR boxes reuse existing translations cleanly.
+    const layoutChanged = Boolean(existing && existing.layoutSource !== params.layoutSource);
+    const replacePageSet = new Set<number>(params.replacePages || []);
+    const incomingById = new Map<string, PaperOverlayBlock>();
+    for (const blk of params.blocks) {
+      const normSrc = normalizeOverlaySourceText(blk.sourceText);
+      const sourceHash = blk.sourceHash || hashOverlaySourceText(normSrc);
+      const cleanBlk: PaperOverlayBlock = {
+        ...blk,
+        sourceText: normSrc,
+        sourceHash,
+        updatedAt: blk.updatedAt || nowIso,
+      };
+      incomingById.set(cleanBlk.id, cleanBlk);
+      if (cleanBlk.translation) {
+        translationMap[sourceHash] = {
+          sourceText: normSrc,
+          translation: cleanBlk.translation,
+          providerUsed: cleanBlk.providerUsed || 'cached',
+        };
+      }
+      if (cleanBlk.fullLogicalSource && cleanBlk.fullLogicalTranslation) {
+        const fullNorm = normalizeOverlaySourceText(cleanBlk.fullLogicalSource);
+        translationMap[hashOverlaySourceText(fullNorm)] = {
+          sourceText: fullNorm,
+          translation: cleanBlk.fullLogicalTranslation,
+          providerUsed: cleanBlk.providerUsed || 'cached',
+        };
+      }
+    }
+
+    const mergedBlocks: PaperOverlayBlock[] = [];
+    if (existing && !layoutChanged) {
+      for (const prev of existing.blocks) {
+        if (replacePageSet.has(prev.page)) continue;
+        if (incomingById.has(prev.id)) continue;
+        mergedBlocks.push(prev);
+      }
+    }
+    for (const blk of incomingById.values()) {
+      mergedBlocks.push(blk);
+    }
+
+    mergedBlocks.sort(
+      (a, b) =>
+        a.page - b.page ||
+        (a.order ?? 0) - (b.order ?? 0) ||
+        a.bbox.y - b.bbox.y ||
+        a.bbox.x - b.bbox.x
+    );
+
+    const translatedPages = Array.from(
+      new Set([
+        ...(existing && !layoutChanged ? existing.translatedPages || [] : []),
+        ...replacePageSet,
+        ...mergedBlocks.map((b) => b.page),
+      ])
+    )
+      .filter((p) => Number.isFinite(p) && p >= 1)
+      .sort((a, b) => a - b);
+
+    const doc: PaperOverlayDocument = {
+      version: 1,
+      paperId: params.paperId,
+      pdfSha256: paper.pdfSha256 || existing?.pdfSha256 || '',
+      targetLang,
+      layoutSource: params.layoutSource,
+      translatedPages,
+      totalPages: params.totalPages || paper.pageCount || existing?.totalPages || 0,
+      updatedAt: nowIso,
+      blocks: mergedBlocks,
+      translationMap,
+    };
+
+    const srcDir = path.join(absDir, 'source');
+    fs.mkdirSync(srcDir, { recursive: true });
+    const filePath = this.getOverlayFilePath(absDir, targetLang);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(doc, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
+
+    const stats = this.getOverlayDirStats(absDir);
+    this.reindexPaperOverlayChunks(params.paperId, absDir, paper.title);
+    this.db
+      .prepare(
+        'UPDATE papers SET has_overlay = ?, overlay_mtime_ms = ?, updated_at = ? WHERE paper_id = ?'
+      )
+      .run(stats.count > 0 ? 1 : 0, stats.maxMtimeMs, nowIso, params.paperId);
+    this.papersMutationVersion++;
+
+    return doc;
+  }
+
+  clearPaperOverlay(
+    paperId: string,
+    targetLang?: string
+  ): { cleared: boolean; remainingCount: number } {
+    const absDir = this.safeResolve(paperId);
+    const paper = this.getPaper(paperId);
+    const srcDir = path.join(absDir, 'source');
+    let cleared = false;
+
+    if (fs.existsSync(srcDir)) {
+      if (targetLang) {
+        const filePath = this.getOverlayFilePath(absDir, targetLang);
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+          cleared = true;
+        }
+      } else {
+        for (const f of this.getOverlayDirStats(absDir).files) {
+          fs.unlinkSync(path.join(srcDir, f));
+          cleared = true;
+        }
+      }
+    }
+
+    const stats = this.getOverlayDirStats(absDir);
+    this.reindexPaperOverlayChunks(paperId, absDir, paper?.title || path.basename(paperId));
+    this.db
+      .prepare('UPDATE papers SET has_overlay = ?, overlay_mtime_ms = ? WHERE paper_id = ?')
+      .run(stats.count > 0 ? 1 : 0, stats.maxMtimeMs, paperId);
+    this.papersMutationVersion++;
+
+    return { cleared, remainingCount: stats.count };
   }
 
   saveRegionImage(

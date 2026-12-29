@@ -56,11 +56,15 @@ function cleanTranslatedTitle(raw: string): string {
 }
 
 const TITLE_CONTEXT_MARKER = '__PAPER_TITLE__';
+export const OVERLAY_CONTEXT_MARKER = '__PDF_OVERLAY_BLOCK__';
 
 function buildAcademicPrompt(text: string, targetLang: string, context?: string): string {
   const langName = targetLangDisplayName(targetLang);
   if (context === TITLE_CONTEXT_MARKER) {
     return `Translate this academic paper title into a crisp, accurate, publication-grade ${langName} title. Preserve well-known model names, acronyms, and gene/protein symbols. Output ONLY the translated title with no quotes, markdown, or trailing period.\n\nTitle:\n${text}`;
+  }
+  if (context === OVERLAY_CONTEXT_MARKER) {
+    return `Translate the following scientific/biomedical paper block into concise, accurate, publication-grade ${langName} for in-place PDF layout overlay.\nRules:\n1. Preserve gene/protein symbols (e.g., chemerin, CMKLR1, IL-6, TNF-α), standard clinical/scientific acronyms (e.g., CAA, KD, IVIG, ROC, AUC), mathematical variables, and statistical notation (e.g., OR, HR, 95% CI, P < 0.001, n = 42) in their original form.\n2. Keep inline citation numbers (e.g., [12], [3-5]) intact.\n3. Do NOT add parenthetical English explanations that inflate text length. Output ONLY the translated text without commentary.\n\nBlock:\n${text}`;
   }
   if (isShortTerm(text) && context?.trim()) {
     return `You are reading an academic paper. Translate ONLY the target word/term into concise, accurate ${langName} as used in the given context (give the most fitting contextual meaning, optionally 1-2 short synonyms separated by " / ", do NOT translate the whole context sentence).\n\nTarget term: ${text}\nContext sentence: ${context.trim().slice(0, 500)}`;
@@ -80,10 +84,14 @@ async function translateBilibiliIndex(
   const model = overrideModel || config.bilibiliModel || 'Index-Translate-35B-A3B';
   const langName = targetLangDisplayName(config.targetLang);
   const titleMode = context === TITLE_CONTEXT_MARKER;
-  const shortTermMode = !titleMode && isShortTerm(text) && Boolean(context?.trim());
+  const overlayMode = context === OVERLAY_CONTEXT_MARKER;
+  const shortTermMode =
+    !titleMode && !overlayMode && isShortTerm(text) && Boolean(context?.trim());
   const systemMsg = titleMode
     ? `You are a professional academic translator. Translate the user's academic paper title into a crisp, natural, publication-grade ${langName} title. Preserve standard acronyms, model names, and gene/protein symbols. Output ONLY the translated title with no quotes or trailing period.`
-    : shortTermMode
+    : overlayMode
+      ? `You are a senior biomedical and scientific academic translator. Translate the user input into concise, accurate, publication-grade ${langName} for in-place PDF bounding-box overlay. Keep gene/protein symbols (e.g. CMKLR1, IL-6), standard clinical/technical acronyms (e.g. CAA, KD, AUC), statistical expressions (95% CI, P < 0.001), mathematical variables, and citation brackets ([12]) in their original form. Never add extra parenthetical English glosses. Output ONLY the translation.`
+      : shortTermMode
       ? `You are a professional academic dictionary/translator. Translate ONLY the user's target word or short term into concise, accurate ${langName} based on its meaning in the provided sentence context. Output ONLY the concise translation of that word/term (e.g. "黏附；锚定"), NEVER translate the whole context sentence. Context: ${context!
           .trim()
           .slice(0, 420)}`
@@ -442,4 +450,25 @@ export async function translatePaperTitle(
     ...res,
     translation: cleanTranslatedTitle(res.translation) || res.translation,
   };
+}
+
+export async function translateOverlayText(
+  text: string,
+  config: TranslationConfig,
+  overrideBilibiliModel?: BilibiliTranslateModel
+): Promise<TranslateResult> {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) {
+    throw new Error('Overlay block text is empty.');
+  }
+  const targetLang = config.targetLang || 'zh-CN';
+  if (targetLang.toLowerCase().startsWith('zh') && isPredominantlyChinese(cleaned)) {
+    return {
+      translation: cleaned,
+      providerUsed: 'native',
+      sourceText: cleaned,
+      targetLang,
+    };
+  }
+  return translateText(cleaned, config, OVERLAY_CONTEXT_MARKER, overrideBilibiliModel);
 }

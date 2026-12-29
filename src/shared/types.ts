@@ -193,6 +193,7 @@ export interface PaperRecord {
   hasNotes: boolean;
   hasPaperMd: boolean;
   hasLayout: boolean;
+  hasOverlay?: boolean;
   pageCount: number;
   state: ReadingState;
   tags: string[];
@@ -215,7 +216,7 @@ export interface VaultNoteSummary {
 }
 
 export interface SearchHit {
-  sourceType: 'pdf_page' | 'paper_md' | 'note' | 'mark';
+  sourceType: 'pdf_page' | 'paper_md' | 'note' | 'mark' | 'overlay_zh';
   sourceId: string; // paperId or notePath
   title: string;
   pageNum: number | null;
@@ -535,4 +536,54 @@ export interface TranslationCacheStats {
   maxEntries: number;
   ttlDays: number;
   totalHits: number;
+}
+
+export type OverlayBlockKind = 'heading' | 'paragraph' | 'caption';
+
+export interface PaperOverlayBlock {
+  /** Stable block ID within the page, e.g. "p2-ov-3" */
+  id: string;
+  page: number; // 1-indexed
+  order?: number;
+  kind: OverlayBlockKind;
+  /** Normalized bbox [0..1] relative to PDF page width & height */
+  bbox: MarkRect;
+  /** Normalized average text line height on the page for font auto-fitting */
+  avgLineHeight?: number;
+  /** Cleaned original English text corresponding to this visual box */
+  sourceText: string;
+  /** Deterministic 16-hex hash of normalized sourceText */
+  sourceHash: string;
+  /** Translated text rendered inside this visual box */
+  translation: string;
+  /** Complete logical paragraph source when stitched across columns or pages */
+  fullLogicalSource?: string;
+  /** Complete logical paragraph translation when stitched across columns or pages */
+  fullLogicalTranslation?: string;
+  /** Shared identifier linking split fragments of a cross-column/cross-page paragraph */
+  logicalGroupId?: string;
+  /** Linked PaddleOCR PaperRegion ID when sourced from layout.json */
+  regionId?: string;
+  providerUsed: string;
+  updatedAt: string;
+}
+
+export interface PaperOverlayTranslationEntry {
+  sourceText: string;
+  translation: string;
+  providerUsed: string;
+}
+
+export interface PaperOverlayDocument {
+  version: 1;
+  paperId: string;
+  pdfSha256: string;
+  targetLang: string;
+  layoutSource: 'local' | 'paddle';
+  translatedPages: number[];
+  totalPages: number;
+  updatedAt: string;
+  blocks: PaperOverlayBlock[];
+  /** Layout-independent map (sourceHash -> translation) for zero-cost re-layout migration */
+  translationMap?: Record<string, PaperOverlayTranslationEntry>;
 }

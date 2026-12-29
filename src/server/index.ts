@@ -12,6 +12,8 @@ import type {
   CliEngineKind,
   DuplicateResolutionMode,
   NoteKind,
+  PaperOverlayBlock,
+  PaperOverlayTranslationEntry,
   PaperRecord,
   ParseJobStatus,
   ReadingState,
@@ -48,9 +50,15 @@ import {
 } from './paddle-parser.js';
 import {
   isPredominantlyChinese,
+  translateOverlayText,
   translatePaperTitle,
   translateText,
 } from './translator.js';
+import {
+  hashOverlaySourceText,
+  normalizeOverlaySourceText,
+  splitTranslationAcrossBoxes,
+} from '../shared/overlay-hash.js';
 import {
   TranslationCache,
   buildTranslationCacheKey,
@@ -1795,6 +1803,263 @@ export function createPaperReadServer(options?: {
           translated: res.translated,
           providerUsed: res.providerUsed,
         });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_get_paper_overlay',
+    {
+      title: 'Get Persisted Paper Full-Text Overlay',
+      description:
+        'Load persisted full-text PDF overlay translations from source/overlay.<lang>.json for instant offline rendering.',
+      inputSchema: {
+        paper_id: z.string().min(1),
+        target_lang: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const targetLang =
+          args.target_lang || configStore.get().translation.targetLang || 'zh-CN';
+        const overlay = vault.getPaperOverlay(args.paper_id, targetLang);
+        return okResult('ok', { overlay });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_translate_overlay_batch',
+    {
+      title: 'Translate Paper Overlay Blocks Batch',
+      description:
+        'Batch-translate extracted PDF layout blocks into compact academic overlay text with per-paper translationMap reuse, L2 SQLite caching, proportional cross-column splitting, atomic Vault persistence, and FTS5 indexing.',
+      inputSchema: {
+        paper_id: z.string().min(1),
+        layout_source: z.enum(['local', 'paddle']),
+        total_pages: z.number().int().min(1).optional(),
+        target_lang: z.string().optional(),
+        bilibili_model: z
+          .enum(['Index-Translate-2B', 'Index-Translate-9B', 'Index-Translate-35B-A3B'])
+          .optional(),
+        force_refresh: z.boolean().optional(),
+        replace_pages: z.array(z.number().int().min(1)).optional(),
+        items: z
+          .array(
+            z.object({
+              logical_id: z.string().min(1),
+              text: z.string().min(1),
+              kind: z.enum(['heading', 'paragraph', 'caption']),
+              slices: z
+                .array(
+                  z.object({
+                    id: z.string().min(1),
+                    page: z.number().int().min(1),
+                    order: z.number().int().optional(),
+                    bbox: z.object({
+                      x: z.number(),
+                      y: z.number(),
+                      w: z.number(),
+                      h: z.number(),
+                    }),
+                    avg_line_height: z.number().optional(),
+                    source_text: z.string().min(1),
+                    region_id: z.string().optional(),
+                  })
+                )
+                .min(1),
+            })
+          )
+          .min(1)
+          .max(24),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const baseCfg = configStore.get().translation;
+        const targetLang = args.target_lang || baseCfg.targetLang || 'zh-CN';
+        const cfg = { ...baseCfg, targetLang };
+        const forceRefresh = Boolean(args.force_refresh);
+        const modelKey = `overlay:${resolveEffectiveModelKey(cfg, args.bilibili_model)}`;
+
+        const existingDoc = vault.getPaperOverlay(args.paper_id, targetLang);
+        const persistedMap = existingDoc?.translationMap || {};
+
+        const producedBlocks: PaperOverlayBlock[] = [];
+        const extraTranslations: Record<string, PaperOverlayTranslationEntry> = {};
+        const errors: Array<{ logicalId: string; error: string }> = [];
+        const failedPages = new Set<number>();
+        const nowIso = new Date().toISOString();
+
+        // Bounded concurrency (3 workers) so upstream translation APIs are never flooded
+        const CONCURRENCY = 3;
+        let nextIdx = 0;
+
+        const processOne = async (item: (typeof args.items)[number]) => {
+          const normFull = normalizeOverlaySourceText(item.text);
+          if (!normFull) return;
+          const fullHash = hashOverlaySourceText(normFull);
+
+          let translationText = '';
+          let providerUsed = 'cached';
+
+          const persistedHit = !forceRefresh ? persistedMap[fullHash] : undefined;
+          if (persistedHit && persistedHit.translation) {
+            translationText = persistedHit.translation;
+            providerUsed = persistedHit.providerUsed || 'vault-cache';
+          } else {
+            const cacheKey = buildTranslationCacheKey({
+              text: normFull,
+              targetLang,
+              modelKey,
+            });
+            const res = await translationCache.getOrCompute({
+              cacheKey,
+              modelKey,
+              forceRefresh,
+              compute: () => translateOverlayText(normFull, cfg, args.bilibili_model),
+            });
+            translationText = res.translation.trim();
+            providerUsed = res.providerUsed;
+          }
+
+          if (!translationText) {
+            throw new Error('Empty overlay translation returned.');
+          }
+
+          extraTranslations[fullHash] = {
+            sourceText: normFull,
+            translation: translationText,
+            providerUsed,
+          };
+
+          if (item.slices.length === 1) {
+            const sl = item.slices[0];
+            const normSlice = normalizeOverlaySourceText(sl.source_text);
+            producedBlocks.push({
+              id: sl.id,
+              page: sl.page,
+              order: sl.order,
+              kind: item.kind,
+              bbox: sl.bbox,
+              avgLineHeight: sl.avg_line_height,
+              sourceText: normSlice,
+              sourceHash: hashOverlaySourceText(normSlice),
+              translation: translationText,
+              regionId: sl.region_id,
+              providerUsed,
+              updatedAt: nowIso,
+            });
+          } else {
+            const weights = item.slices.map((s) =>
+              Math.max(0.00005, Math.max(0.01, s.bbox.w) * Math.max(0.005, s.bbox.h))
+            );
+            const parts = splitTranslationAcrossBoxes(translationText, weights);
+            item.slices.forEach((sl, sIdx) => {
+              const normSlice = normalizeOverlaySourceText(sl.source_text);
+              producedBlocks.push({
+                id: sl.id,
+                page: sl.page,
+                order: sl.order,
+                kind: item.kind,
+                bbox: sl.bbox,
+                avgLineHeight: sl.avg_line_height,
+                sourceText: normSlice,
+                sourceHash: hashOverlaySourceText(normSlice),
+                translation: parts[sIdx] ?? '',
+                fullLogicalSource: normFull,
+                fullLogicalTranslation: translationText,
+                logicalGroupId: item.logical_id,
+                regionId: sl.region_id,
+                providerUsed,
+                updatedAt: nowIso,
+              });
+            });
+          }
+        };
+
+        const workers = Array.from(
+          { length: Math.min(CONCURRENCY, args.items.length) },
+          async () => {
+            while (nextIdx < args.items.length) {
+              const curIdx = nextIdx++;
+              const item = args.items[curIdx];
+              try {
+                await processOne(item);
+              } catch (err) {
+                errors.push({
+                  logicalId: item.logical_id,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+                for (const sl of item.slices) {
+                  failedPages.add(sl.page);
+                }
+              }
+            }
+          }
+        );
+
+        await Promise.all(workers);
+
+        const safeReplacePages = (args.replace_pages || []).filter(
+          (p) => !failedPages.has(p)
+        );
+
+        let doc = existingDoc;
+        if (producedBlocks.length > 0 || safeReplacePages.length > 0) {
+          doc = vault.upsertPaperOverlayBlocks({
+            paperId: args.paper_id,
+            targetLang,
+            layoutSource: args.layout_source,
+            totalPages: args.total_pages,
+            blocks: producedBlocks,
+            replacePages: safeReplacePages,
+            extraTranslations,
+          });
+        }
+
+        if (producedBlocks.length === 0 && errors.length > 0) {
+          return errResult(errors[0].error);
+        }
+
+        return okResult('ok', {
+          blocks: producedBlocks,
+          translatedPages: doc?.translatedPages || [],
+          layoutSource: doc?.layoutSource || args.layout_source,
+          hasOverlay: Boolean(doc && doc.blocks.length > 0),
+          errors,
+        });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_clear_paper_overlay',
+    {
+      title: 'Clear Persisted Paper Full-Text Overlay',
+      description:
+        'Delete persisted source/overlay.<lang>.json for a paper and remove its overlay chunks from SQLite FTS5.',
+      inputSchema: {
+        paper_id: z.string().min(1),
+        target_lang: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const res = vault.clearPaperOverlay(args.paper_id, args.target_lang);
+        return okResult('ok', res);
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }

@@ -324,3 +324,121 @@ export async function saveChatAsQaNote(params: {
     content: lines.join('\n').trim(),
   });
 }
+
+export const WORKBENCH_CHAT_THREAD_ID = '__workbench__';
+
+export async function askWorkbenchChat(params: {
+  vault: VaultEngine;
+  settings: PluginSettings;
+  chatStore: PaperChatStore;
+  question: string;
+  paperIds?: string[];
+}): Promise<{
+  thread: PaperChatThread;
+  replyMessage: PaperChatMessage;
+  providerUsed: string;
+}> {
+  const { vault, settings, chatStore, question, paperIds = [] } = params;
+  const cleanQuestion = question.trim();
+  if (!cleanQuestion) {
+    throw new Error('请输入要提问的内容。');
+  }
+
+  const attachedPapers = paperIds
+    .slice(0, 8)
+    .map((id) => vault.getPaper(id))
+    .filter((p): p is NonNullable<typeof p> => Boolean(p));
+
+  const contextBlocks: string[] = [];
+  if (attachedPapers.length > 0) {
+    for (const p of attachedPapers) {
+      const parts = [
+        `### Paper: ${p.title}${p.titleZh ? ` / ${p.titleZh}` : ''} (${p.paperId})`,
+        p.authors.length ? `Authors: ${p.authors.slice(0, 5).join(', ')}` : '',
+        p.year || p.venue ? `Meta: ${[p.year, p.venue].filter(Boolean).join(' · ')}` : '',
+        p.abstract ? `Abstract: ${p.abstract.slice(0, 1200)}` : '',
+      ].filter(Boolean);
+      const excerpt = vault.readPaperPages(p.paperId, '1,2');
+      if (excerpt.pages.length > 0) {
+        parts.push(
+          excerpt.pages
+            .map((pg) => `[p.${pg.pageNum}]\n${pg.text.slice(0, 2200)}`)
+            .join('\n\n')
+        );
+      }
+      contextBlocks.push(parts.join('\n'));
+    }
+  } else {
+    // Lightweight vault overview so free-form questions still know what papers exist
+    const allPapers = vault.listPapers().slice(0, 30);
+    if (allPapers.length > 0) {
+      contextBlocks.push(
+        `Vault Papers Overview (${allPapers.length} shown):\n` +
+          allPapers
+            .map(
+              (p) =>
+                `- [${p.paperId}] ${p.title}${p.titleZh ? ` (${p.titleZh})` : ''}${p.year ? ` · ${p.year}` : ''}`
+            )
+            .join('\n')
+      );
+    }
+  }
+
+  const prevThread = chatStore.getThread(WORKBENCH_CHAT_THREAD_ID);
+  const recentHistory = prevThread.messages.slice(-8);
+  const historyBlock =
+    recentHistory.length > 0
+      ? recentHistory
+          .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 800)}`)
+          .join('\n\n')
+      : '';
+
+  const systemPrompt = `You are PaperRead's unified academic research assistant.
+Answer concisely, accurately, and in clear Simplified Chinese (unless the user writes in English).
+Ground every factual claim in the attached paper context when papers are provided; cite pages using [p.N](paperread://jump?paper=<paperId>&page=N) when referencing a specific paper page.
+Never fabricate numbers or citations not present in the provided context.`;
+
+  const userPrompt = [
+    contextBlocks.length > 0 ? `=== Vault / Attached Papers Context ===\n${contextBlocks.join('\n\n')}` : '',
+    historyBlock ? `=== Recent Conversation ===\n${historyBlock}` : '',
+    `=== User Question ===\n${cleanQuestion}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const completion = await runAiCompletion({
+    settings,
+    systemPrompt,
+    userPrompt,
+    shortDirective:
+      'Read the attached paper context and user question on stdin, then answer concisely in Chinese Markdown with [p.N](paperread://jump?paper=<paperId>&page=N) citations.',
+    timeoutMs: 90_000,
+  });
+
+  const now = new Date().toISOString();
+  const userMsg: PaperChatMessage = {
+    id: `u-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+    role: 'user',
+    content: cleanQuestion,
+    createdAt: now,
+  };
+  const replyMessage: PaperChatMessage = {
+    id: `a-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+    role: 'assistant',
+    content: completion.text.trim(),
+    providerUsed: completion.providerLabel,
+    createdAt: new Date().toISOString(),
+  };
+
+  const nextThread = chatStore.saveThread({
+    paperId: WORKBENCH_CHAT_THREAD_ID,
+    updatedAt: replyMessage.createdAt,
+    messages: [...prevThread.messages, userMsg, replyMessage],
+  });
+
+  return {
+    thread: nextThread,
+    replyMessage,
+    providerUsed: completion.providerLabel,
+  };
+}

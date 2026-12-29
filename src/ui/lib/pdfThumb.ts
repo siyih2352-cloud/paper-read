@@ -2,15 +2,38 @@ import { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import * as pdfjsWorker from 'pdfjs-dist/build/pdf.worker.mjs';
 import type { PaperReadHostBridge } from './mcp';
+import {
+  buildPdfCacheKey,
+  getCachedPdfBytes,
+  putCachedPdfBytes,
+} from './pdfCache';
 
 if (!(globalThis as unknown as { pdfjsWorker?: unknown }).pdfjsWorker) {
   (globalThis as unknown as { pdfjsWorker?: unknown }).pdfjsWorker = pdfjsWorker;
 }
 
+const MAX_MEMORY_THUMBS = 120;
 const thumbCache = new Map<string, string>();
 const failedCache = new Set<string>();
 const diskChecked = new Set<string>();
 const listeners = new Set<() => void>();
+
+function setBoundedThumbCache(paperId: string, dataUrl: string) {
+  if (thumbCache.has(paperId)) {
+    thumbCache.delete(paperId);
+  } else if (thumbCache.size >= MAX_MEMORY_THUMBS) {
+    const oldest = thumbCache.keys().next().value;
+    if (oldest) thumbCache.delete(oldest);
+  }
+  thumbCache.set(paperId, dataUrl);
+}
+
+export function clearMemoryThumbCache() {
+  thumbCache.clear();
+  failedCache.clear();
+  diskChecked.clear();
+  notifyListeners();
+}
 
 function notifyListeners() {
   for (const fn of listeners) fn();
@@ -50,40 +73,45 @@ async function renderOneThumbnail(
       return null;
     }
 
-    const chunks: Uint8Array[] = new Array(info.totalChunks);
-    const concurrency = 4;
-    for (let start = 0; start < info.totalChunks; start += concurrency) {
-      const batch: Promise<void>[] = [];
-      for (
-        let idx = start;
-        idx < Math.min(start + concurrency, info.totalChunks);
-        idx++
-      ) {
-        batch.push(
-          bridge
-            .callTool<{ dataBase64: string }>('app_read_pdf_chunk', {
-              paper_id: paperId,
-              chunk_index: idx,
-              chunk_size: info.chunkSize,
-            })
-            .then((chunk) => {
-              chunks[idx] = base64ToUint8Array(chunk.dataBase64);
-            })
-        );
+    const cacheKey = buildPdfCacheKey({ paperId, pdfSizeBytes: info.totalBytes });
+    let merged = getCachedPdfBytes(cacheKey);
+    if (!merged) {
+      const chunks: Uint8Array[] = new Array(info.totalChunks);
+      const concurrency = 4;
+      for (let start = 0; start < info.totalChunks; start += concurrency) {
+        const batch: Promise<void>[] = [];
+        for (
+          let idx = start;
+          idx < Math.min(start + concurrency, info.totalChunks);
+          idx++
+        ) {
+          batch.push(
+            bridge
+              .callTool<{ dataBase64: string }>('app_read_pdf_chunk', {
+                paper_id: paperId,
+                chunk_index: idx,
+                chunk_size: info.chunkSize,
+              })
+              .then((chunk) => {
+                chunks[idx] = base64ToUint8Array(chunk.dataBase64);
+              })
+          );
+        }
+        await Promise.all(batch);
       }
-      await Promise.all(batch);
-    }
 
-    const merged = new Uint8Array(info.totalBytes);
-    let offset = 0;
-    for (const c of chunks) {
-      if (!c) continue;
-      merged.set(c, offset);
-      offset += c.byteLength;
+      merged = new Uint8Array(info.totalBytes);
+      let offset = 0;
+      for (const c of chunks) {
+        if (!c) continue;
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      putCachedPdfBytes(cacheKey, merged);
     }
 
     const task = pdfjsLib.getDocument({
-      data: merged,
+      data: merged.slice(),
       useSystemFonts: true,
     });
     loadedDoc = await task.promise;
@@ -114,7 +142,7 @@ async function renderOneThumbnail(
     canvas.height = 0;
 
     if (dataUrl && dataUrl.length > 100) {
-      thumbCache.set(paperId, dataUrl);
+      setBoundedThumbCache(paperId, dataUrl);
       notifyListeners();
       bridge
         .callTool('app_save_paper_thumbnail', {

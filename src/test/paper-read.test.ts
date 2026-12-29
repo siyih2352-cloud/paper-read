@@ -16,6 +16,11 @@ import {
   TranslationCache,
   buildTranslationCacheKey,
 } from '../server/translation-cache.js';
+import {
+  clearUnifiedCache,
+  getUnifiedCacheOverview,
+  pruneThumbnailCache,
+} from '../server/cache-manager.js';
 import { parseEasyScholarResponse } from '../server/easyscholar.js';
 import { ConfigStore } from '../server/config.js';
 import {
@@ -1023,11 +1028,31 @@ test('PluginUpdater: semver, checksum verification, atomic tarball install, and 
     fs.writeFileSync(path.join(installedDir, 'dist', 'server', 'index.js'), '// v1.8.0');
     fs.writeFileSync(path.join(installedDir, 'dist', 'ui', 'index.html'), '<html>v1.8.0</html>');
 
-    // Create a valid v1.9.0 update bundle tarball
+    // Create an incomplete bundle missing zod -> must be rejected BEFORE touching installedDir
+    const brokenBundle = path.join(root, 'bundle-broken');
+    fs.mkdirSync(path.join(brokenBundle, 'dist', 'server'), { recursive: true });
+    fs.mkdirSync(path.join(brokenBundle, 'dist', 'ui'), { recursive: true });
+    fs.mkdirSync(path.join(brokenBundle, 'node_modules', 'dummy'), { recursive: true });
+    fs.writeFileSync(
+      path.join(brokenBundle, 'plugin.json'),
+      JSON.stringify({ name: 'paper-read', version: '1.9.0' })
+    );
+    fs.writeFileSync(path.join(brokenBundle, 'mcp_config.json'), '{"v":"1.9.0"}');
+    fs.writeFileSync(path.join(brokenBundle, 'dist', 'server', 'index.js'), '// v1.9.0');
+    fs.writeFileSync(path.join(brokenBundle, 'dist', 'ui', 'index.html'), '<html>v1.9.0</html>');
+    const brokenTarPath = path.join(root, 'broken-bundle.tar.gz');
+    execFileSync('tar', ['-czf', brokenTarPath, '-C', brokenBundle, '.']);
+    const brokenTarBuf = fs.readFileSync(brokenTarPath);
+
+    // Create a valid v1.9.0 update bundle tarball (with critical runtime deps)
     const srcBundle = path.join(root, 'bundle-src');
     fs.mkdirSync(path.join(srcBundle, 'dist', 'server'), { recursive: true });
     fs.mkdirSync(path.join(srcBundle, 'dist', 'ui'), { recursive: true });
-    fs.mkdirSync(path.join(srcBundle, 'node_modules', 'dummy'), { recursive: true });
+    fs.mkdirSync(path.join(srcBundle, 'node_modules', 'zod'), { recursive: true });
+    fs.mkdirSync(path.join(srcBundle, 'node_modules', '@modelcontextprotocol', 'sdk'), {
+      recursive: true,
+    });
+    fs.mkdirSync(path.join(srcBundle, 'node_modules', 'pdfjs-dist'), { recursive: true });
     fs.writeFileSync(
       path.join(srcBundle, 'plugin.json'),
       JSON.stringify({ name: 'paper-read', version: '1.9.0' })
@@ -1035,7 +1060,18 @@ test('PluginUpdater: semver, checksum verification, atomic tarball install, and 
     fs.writeFileSync(path.join(srcBundle, 'mcp_config.json'), '{"v":"1.9.0"}');
     fs.writeFileSync(path.join(srcBundle, 'dist', 'server', 'index.js'), '// v1.9.0');
     fs.writeFileSync(path.join(srcBundle, 'dist', 'ui', 'index.html'), '<html>v1.9.0</html>');
-    fs.writeFileSync(path.join(srcBundle, 'node_modules', 'dummy', 'index.js'), 'export {};');
+    fs.writeFileSync(
+      path.join(srcBundle, 'node_modules', 'zod', 'package.json'),
+      JSON.stringify({ name: 'zod', version: '3.25.76' })
+    );
+    fs.writeFileSync(
+      path.join(srcBundle, 'node_modules', '@modelcontextprotocol', 'sdk', 'package.json'),
+      JSON.stringify({ name: '@modelcontextprotocol/sdk', version: '1.27.1' })
+    );
+    fs.writeFileSync(
+      path.join(srcBundle, 'node_modules', 'pdfjs-dist', 'package.json'),
+      JSON.stringify({ name: 'pdfjs-dist', version: '5.2.133' })
+    );
 
     const tarPath = path.join(root, 'paper-read-bundle.tar.gz');
     execFileSync('tar', ['-czf', tarPath, '-C', srcBundle, '.']);
@@ -1057,12 +1093,40 @@ test('PluginUpdater: semver, checksum verification, atomic tarball install, and 
       '1.8.0'
     );
 
-    // 2. Valid SHA-256 installs atomically & preserves original symlink target
+    // 1b. Bundle missing zod must abort BEFORE modifying installed files or lock
+    assert.throws(
+      () => updater.installFromTarballBuffer(brokenTarBuf),
+      /zod\/package\.json/
+    );
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(installedDir, 'plugin.json'), 'utf8')).version,
+      '1.8.0'
+    );
+
+    // 1c. Active live-PID lockfile blocks concurrent update; stale dead-PID lockfile auto-recovers
+    const lockPath = path.join(installedDir, '.paperread-update.lock');
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
+    assert.throws(() => updater.installFromTarballBuffer(tarBuf, validSha), /正在执行更新/);
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 99999999, startedAt: Date.now() - 20 * 60 * 1000 })
+    );
+
+    // 2. Valid SHA-256 installs atomically (same-FS renameSync, manifest last) & preserves original symlink target
     const nextVer = updater.installFromTarballBuffer(tarBuf, validSha);
     assert.equal(nextVer, '1.9.0');
+    assert.equal(fs.existsSync(lockPath), false);
+    assert.equal(
+      fs.readdirSync(installedDir).some((n) => n.startsWith('.paperread-update-')),
+      false
+    );
     assert.equal(
       JSON.parse(fs.readFileSync(path.join(installedDir, 'plugin.json'), 'utf8')).version,
       '1.9.0'
+    );
+    assert.equal(
+      fs.existsSync(path.join(installedDir, 'node_modules', 'zod', 'package.json')),
+      true
     );
     assert.equal(
       fs.readFileSync(path.join(installedDir, 'dist', 'ui', 'index.html'), 'utf8'),
@@ -2767,6 +2831,56 @@ test('Full-text PDF overlay MCP E2E: batch translation, local->paddle zero-API-c
       searchAfterClear.structuredContent as { hits: unknown[] }
     ).hits;
     assert.equal(hitsAfterClear.length, 0);
+
+    // 6. Verify pdfPaperTheme persistence, unified cache overview/clear & workbench chat MCP tools
+    const paperThemeRes = await client.callTool({
+      name: 'app_update_settings',
+      arguments: { pdfPaperTheme: 'beige' },
+    });
+    assert.equal(
+      (paperThemeRes.structuredContent as { settings: { pdfPaperTheme: string } }).settings
+        .pdfPaperTheme,
+      'beige'
+    );
+
+    const cacheOverviewRes = await client.callTool({
+      name: 'app_get_cache_overview',
+      arguments: {},
+    });
+    const cacheOverview = (
+      cacheOverviewRes.structuredContent as {
+        overview: {
+          translation: { count: number };
+          thumbnails: { count: number; maxFiles: number };
+          totalBytes: number;
+        };
+      }
+    ).overview;
+    assert.ok(cacheOverview.thumbnails.maxFiles > 0);
+    assert.ok(cacheOverview.totalBytes >= 0);
+
+    const clearAllCacheRes = await client.callTool({
+      name: 'app_clear_cache',
+      arguments: { scope: 'all' },
+    });
+    assert.equal(
+      (
+        clearAllCacheRes.structuredContent as {
+          overview: { translation: { count: number }; thumbnails: { count: number } };
+        }
+      ).overview.translation.count,
+      0
+    );
+
+    const wbEmpty = await client.callTool({
+      name: 'app_get_workbench_chat',
+      arguments: {},
+    });
+    assert.ok(
+      Array.isArray(
+        (wbEmpty.structuredContent as { thread: { messages: unknown[] } }).thread.messages
+      )
+    );
   } finally {
     try {
       await client.close();
@@ -2774,6 +2888,92 @@ test('Full-text PDF overlay MCP E2E: batch translation, local->paddle zero-API-c
       // ignore
     }
     await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Unified Cache Manager & pdfPaperTheme persistence: LRU thumbnail eviction, orphan cleanup, and per-scope clear', () => {
+  const { root, dataDir } = makeTempWorkspace();
+  try {
+    // 1. pdfPaperTheme default & persistence
+    const cfg = new ConfigStore(dataDir);
+    assert.equal(cfg.getPublic().pdfPaperTheme, 'auto');
+    cfg.update({ pdfPaperTheme: 'green' });
+    const reloaded = new ConfigStore(dataDir);
+    assert.equal(reloaded.getPublic().pdfPaperTheme, 'green');
+    reloaded.update({ pdfPaperTheme: 'dark' });
+    assert.equal(reloaded.getPublic().pdfPaperTheme, 'dark');
+    reloaded.update({ pdfPaperTheme: 'invalid-preset' as 'auto' });
+    assert.equal(reloaded.getPublic().pdfPaperTheme, 'auto');
+
+    // 2. Thumbnail orphan pruning + LRU eviction
+    const thumbsDir = path.join(dataDir, 'thumbs');
+    fs.mkdirSync(thumbsDir, { recursive: true });
+    const mkFile = (name: string, bytes: number, ageSec: number) => {
+      const p = path.join(thumbsDir, name);
+      fs.writeFileSync(p, Buffer.alloc(bytes, 1));
+      const t = new Date(Date.now() - ageSec * 1000);
+      fs.utimesSync(p, t, t);
+    };
+    mkFile('orphan.jpg', 512, 100);
+    mkFile('oldest.jpg', 1024, 90);
+    mkFile('middle.jpg', 1024, 50);
+    mkFile('newest.jpg', 1024, 10);
+
+    const pruned = pruneThumbnailCache(thumbsDir, {
+      maxFiles: 2,
+      maxBytes: 1024 * 1024,
+      validFilenames: new Set(['oldest.jpg', 'middle.jpg', 'newest.jpg']),
+    });
+    assert.equal(pruned.removedCount, 2); // orphan.jpg + oldest.jpg
+    assert.equal(fs.existsSync(path.join(thumbsDir, 'orphan.jpg')), false);
+    assert.equal(fs.existsSync(path.join(thumbsDir, 'oldest.jpg')), false);
+    assert.equal(fs.existsSync(path.join(thumbsDir, 'middle.jpg')), true);
+    assert.equal(fs.existsSync(path.join(thumbsDir, 'newest.jpg')), true);
+
+    // 3. Unified overview & scoped clear
+    const tc = new TranslationCache(dataDir, { maxEntries: 100 });
+    tc.set(
+      'k-1',
+      {
+        translation: '测试译文',
+        providerUsed: 'mock',
+        sourceText: 'test text',
+        targetLang: 'zh-CN',
+      },
+      'mock:model'
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'easyscholar-cache.json'),
+      JSON.stringify({ entries: { nature: { impactFactor: 50.5 } } })
+    );
+
+    const overview = getUnifiedCacheOverview({ dataDir, thumbsDir, translationCache: tc });
+    assert.equal(overview.translation.count, 1);
+    assert.equal(overview.thumbnails.count, 2);
+    assert.equal(overview.easyscholar.count, 1);
+    assert.ok(overview.totalBytes > 0);
+
+    const clearedThumbs = clearUnifiedCache({
+      scope: 'thumbnails',
+      dataDir,
+      thumbsDir,
+      translationCache: tc,
+    });
+    assert.equal(clearedThumbs.overview.thumbnails.count, 0);
+    assert.equal(clearedThumbs.overview.translation.count, 1);
+
+    const clearedAll = clearUnifiedCache({
+      scope: 'all',
+      dataDir,
+      thumbsDir,
+      translationCache: tc,
+    });
+    assert.equal(clearedAll.overview.translation.count, 0);
+    assert.equal(clearedAll.overview.thumbnails.count, 0);
+    assert.equal(clearedAll.overview.easyscholar.count, 0);
+    tc.close();
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

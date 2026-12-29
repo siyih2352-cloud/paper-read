@@ -1,18 +1,29 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type * as pdfjsLib from 'pdfjs-dist';
 import {
+  Bold,
   BookOpen,
   Check,
+  Code,
   ExternalLink,
   FileCode2,
   FilePlus2,
+  Heading1,
+  Heading2,
+  Heading3,
+  Italic,
   Link2,
+  List,
+  ListOrdered,
   MapPin,
+  Minus,
   Paperclip,
+  Pilcrow,
   Plus,
+  Quote,
   RefreshCw,
   Save,
-  Sparkles,
+  Strikethrough,
   Unlink,
   X,
 } from 'lucide-react';
@@ -23,16 +34,21 @@ import type {
   PaperRecord,
   PaperRegion,
   ReadingState,
-  ResearchSkillId,
   VaultNoteSummary,
 } from '../../shared/types';
 import { NOTE_KIND_META, NOTE_KIND_ORDER } from '../../shared/skills';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
-import { renderMarkdownWithLinksAndMath } from '../lib/markdown';
 import { renderPdfRegionCrop } from '../lib/pdfCrop';
+import {
+  joinFrontmatter,
+  markdownBodyToRichHtml,
+  richHtmlToMarkdownBody,
+  splitFrontmatter,
+} from '../lib/richMarkdown';
 
 interface NotesPanelProps {
   paper?: PaperRecord;
+  currentPage?: number;
   pdfDoc?: pdfjsLib.PDFDocumentProxy | null;
   layout?: PaperLayout | null;
   notePath?: string; // Standalone vault note path
@@ -47,23 +63,49 @@ interface NotesPanelProps {
   onOpenVaultNote: (notePath: string) => void;
   onPaperUpdated?: (paper: PaperRecord) => void;
   onNotesChanged?: () => Promise<void> | void;
-  onLaunchSkill?: (skillId: ResearchSkillId, papers: PaperRecord[]) => void;
   onToast: (msg: string) => void;
 }
 
-function isEmptyTemplateNote(md: string): boolean {
-  const cleaned = md
-    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
-    .replace(/^#\s+.*$/m, '')
-    .replace(/##\s*(摘要|核心问题与贡献|方法要点|实验与结论|阅读批注)/g, '')
-    .replace(/^\s*-\s*$/gm, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return cleaned.length < 15;
+interface ActiveFormatState {
+  block: 'p' | 'h1' | 'h2' | 'h3' | 'blockquote';
+  bold: boolean;
+  italic: boolean;
+  strike: boolean;
+  code: boolean;
+  ul: boolean;
+  ol: boolean;
+}
+
+const DEFAULT_FORMAT_STATE: ActiveFormatState = {
+  block: 'p',
+  bold: false,
+  italic: false,
+  strike: false,
+  code: false,
+  ul: false,
+  ol: false,
+};
+
+function findClosestBlockElement(
+  node: Node | null,
+  root: HTMLElement
+): HTMLElement | null {
+  let cur: Node | null = node;
+  while (cur && cur !== root) {
+    if (cur.nodeType === Node.ELEMENT_NODE) {
+      const tag = (cur as HTMLElement).tagName.toLowerCase();
+      if (/^(p|div|h1|h2|h3|h4|li|blockquote)$/.test(tag)) {
+        return cur as HTMLElement;
+      }
+    }
+    cur = cur.parentNode;
+  }
+  return null;
 }
 
 export const NotesPanel: React.FC<NotesPanelProps> = ({
   paper,
+  currentPage = 1,
   pdfDoc,
   layout,
   notePath,
@@ -78,7 +120,6 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   onOpenVaultNote,
   onPaperUpdated,
   onNotesChanged,
-  onLaunchSkill,
   onToast,
 }) => {
   const [selectedSubNotePath, setSelectedSubNotePath] = useState<string | null>(
@@ -88,10 +129,11 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   const [draft, setDraft] = useState('');
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [viewMode, setViewMode] = useState<'preview' | 'edit' | 'split'>('preview');
+  const [editorMode, setEditorMode] = useState<'rich' | 'source'>('rich');
+  const [richSyncNonce, setRichSyncNonce] = useState(0);
+  const [activeFmt, setActiveFmt] = useState<ActiveFormatState>(DEFAULT_FORMAT_STATE);
   const [tagInput, setTagInput] = useState('');
   const [addingTag, setAddingTag] = useState(false);
-  const [panelWidth, setPanelWidth] = useState(520);
   const [lightboxImg, setLightboxImg] = useState<{
     src: string;
     caption: string;
@@ -112,6 +154,8 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   const [paperLinkFilter, setPaperLinkFilter] = useState('');
 
   const wrapRef = useRef<HTMLDivElement>(null);
+  const richEditorRef = useRef<HTMLDivElement>(null);
+  const frontmatterRef = useRef<string>('');
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
   const revisionRef = useRef<string>('');
@@ -133,16 +177,17 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   const effectiveVaultNotePath = paper ? selectedSubNotePath : notePath || null;
   const isViewingPrimaryPaperNote = Boolean(paper && !selectedSubNotePath);
 
-  useEffect(() => {
-    const el = wrapRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect?.width;
-      if (typeof w === 'number' && w > 0) setPanelWidth(w);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const hydrateRichCanvasFromMarkdown = useCallback(
+    (md: string, links: NoteDocument['links'] | undefined) => {
+      const { frontmatter, body } = splitFrontmatter(md);
+      frontmatterRef.current = frontmatter;
+      if (richEditorRef.current) {
+        richEditorRef.current.innerHTML = markdownBodyToRichHtml(body, links || []);
+      }
+      setRichSyncNonce((n) => n + 1);
+    },
+    []
+  );
 
   const loadNote = useCallback(
     async (silent = false) => {
@@ -161,6 +206,13 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
           setDoc(loaded);
           setDraft(loaded.content);
           setDirty(false);
+          const { frontmatter } = splitFrontmatter(loaded.content);
+          frontmatterRef.current = frontmatter;
+          if (editorMode === 'rich') {
+            requestAnimationFrame(() => {
+              hydrateRichCanvasFromMarkdown(loaded.content, loaded.links);
+            });
+          }
         }
       } catch (err) {
         if (!silent) {
@@ -168,13 +220,22 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
         }
       }
     },
-    [paper, effectiveVaultNotePath, bridge, onToast]
+    [paper, effectiveVaultNotePath, bridge, onToast, editorMode, hydrateRichCanvasFromMarkdown]
   );
 
   useEffect(() => {
     setDirty(false);
     loadNote(false);
   }, [paper?.paperId, effectiveVaultNotePath, externalVersion, loadNote]);
+
+  // Populate rich editor whenever switching back from source mode -> rich mode
+  useEffect(() => {
+    if (editorMode === 'rich' && doc) {
+      hydrateRichCanvasFromMarkdown(draft, doc.links);
+    }
+    // Intentionally triggered only on mode toggle or doc target change
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorMode, doc?.targetId]);
 
   // Visibility-aware gentle polling for AI-initiated edits when user is not editing
   useEffect(() => {
@@ -221,17 +282,20 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     return () => clearTimeout(t);
   }, [dirty, draft, doc, saveNote]);
 
-  const previewRef = useRef<HTMLDivElement>(null);
-
-  const renderedHtml = useMemo(() => {
-    if (!doc) return '';
-    return renderMarkdownWithLinksAndMath(draft, doc.links || []);
-  }, [draft, doc]);
+  // Sync contentEditable DOM -> canonical Markdown draft (preserving YAML frontmatter)
+  const syncRichDomToDraft = useCallback(() => {
+    const el = richEditorRef.current;
+    if (!el) return;
+    const mdBody = richHtmlToMarkdownBody(el);
+    const fullMd = joinFrontmatter(frontmatterRef.current, mdBody);
+    setDraft(fullMd);
+    setDirty(true);
+  }, []);
 
   // Hydrate both paperread://region inline crops and relative Markdown images under CSP
   useEffect(() => {
-    const container = previewRef.current;
-    if (!container || !doc) return;
+    const container = richEditorRef.current;
+    if (!container || !doc || editorMode !== 'rich') return;
     let cancelled = false;
 
     const baseDir =
@@ -247,13 +311,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
 
       if (regionId && regionPaper) {
         const hydrateRegion = async () => {
-          // 1. Live high-res crop from loaded pdfDoc if same paper & layout available
-          if (
-            paper &&
-            regionPaper === paper.paperId &&
-            pdfDoc &&
-            layout
-          ) {
+          if (paper && regionPaper === paper.paperId && pdfDoc && layout) {
             const reg = layout.regions.find((r) => r.id === regionId);
             if (reg && reg.bbox.w > 0.01 && reg.bbox.h > 0.01) {
               img.setAttribute('data-region-page', String(reg.page));
@@ -285,7 +343,6 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
             }
           }
 
-          // 2. Fetch region metadata from server & load persisted imageRelPath
           try {
             const res = await bridge.callTool<{ region: PaperRegion }>(
               'get_paper_region',
@@ -312,7 +369,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
         return;
       }
 
-      const rawSrc = img.getAttribute('src') || '';
+      const rawSrc = img.getAttribute('data-md-src') || img.getAttribute('src') || '';
       if (
         !rawSrc ||
         rawSrc.startsWith('data:') ||
@@ -338,9 +395,238 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [renderedHtml, doc, bridge, paper, pdfDoc, layout]);
+  }, [richSyncNonce, editorMode, doc, bridge, paper, pdfDoc, layout]);
 
-  const handlePreviewClick = async (e: React.MouseEvent<HTMLDivElement>) => {
+  // Track active formatting under caret for WYSIWYG toolbar buttons
+  const updateActiveFormats = useCallback(() => {
+    const root = richEditorRef.current;
+    if (!root || editorMode !== 'rich') return;
+    const sel = window.getSelection();
+    if (!sel || !sel.anchorNode || !root.contains(sel.anchorNode)) return;
+
+    let block: ActiveFormatState['block'] = 'p';
+    let inCode = false;
+    let cur: Node | null = sel.anchorNode;
+    while (cur && cur !== root) {
+      if (cur.nodeType === Node.ELEMENT_NODE) {
+        const tag = (cur as HTMLElement).tagName.toLowerCase();
+        if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'blockquote') {
+          block = tag;
+        }
+        if (tag === 'code') inCode = true;
+      }
+      cur = cur.parentNode;
+    }
+
+    setActiveFmt({
+      block,
+      bold: document.queryCommandState('bold'),
+      italic: document.queryCommandState('italic'),
+      strike: document.queryCommandState('strikeThrough'),
+      code: inCode,
+      ul: document.queryCommandState('insertUnorderedList'),
+      ol: document.queryCommandState('insertOrderedList'),
+    });
+  }, [editorMode]);
+
+  useEffect(() => {
+    if (editorMode !== 'rich') return;
+    document.addEventListener('selectionchange', updateActiveFormats);
+    return () => document.removeEventListener('selectionchange', updateActiveFormats);
+  }, [editorMode, updateActiveFormats]);
+
+  const execRichCmd = useCallback(
+    (cmd: string, value?: string) => {
+      const root = richEditorRef.current;
+      if (!root) return;
+      root.focus();
+      document.execCommand(cmd, false, value);
+      updateActiveFormats();
+      syncRichDomToDraft();
+    },
+    [updateActiveFormats, syncRichDomToDraft]
+  );
+
+  const applyBlockTag = useCallback(
+    (tag: 'p' | 'h1' | 'h2' | 'h3' | 'blockquote') => {
+      execRichCmd('formatBlock', `<${tag}>`);
+    },
+    [execRichCmd]
+  );
+
+  const toggleInlineCode = useCallback(() => {
+    const root = richEditorRef.current;
+    if (!root) return;
+    root.focus();
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+
+    // If caret is already inside <code>, unwrap it cleanly
+    let cur: Node | null = sel.anchorNode;
+    while (cur && cur !== root) {
+      if (cur.nodeType === Node.ELEMENT_NODE && (cur as HTMLElement).tagName.toLowerCase() === 'code') {
+        const codeEl = cur as HTMLElement;
+        const txt = document.createTextNode(codeEl.textContent || '');
+        codeEl.parentNode?.replaceChild(txt, codeEl);
+        const r = document.createRange();
+        r.selectNodeContents(txt);
+        r.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        updateActiveFormats();
+        syncRichDomToDraft();
+        return;
+      }
+      cur = cur.parentNode;
+    }
+
+    const range = sel.getRangeAt(0);
+    const selectedText = range.toString();
+    const code = document.createElement('code');
+    code.textContent = selectedText || 'code';
+    range.deleteContents();
+    range.insertNode(code);
+    const after = document.createRange();
+    after.setStartAfter(code);
+    after.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(after);
+    updateActiveFormats();
+    syncRichDomToDraft();
+  }, [updateActiveFormats, syncRichDomToDraft]);
+
+  const insertPageCitationChip = useCallback(() => {
+    const root = richEditorRef.current;
+    if (!root) return;
+    root.focus();
+    const pageNum = Math.max(1, currentPage || 1);
+    const a = document.createElement('a');
+    a.href = `paperread://jump?page=${pageNum}`;
+    a.className = 'page-cite-chip';
+    a.setAttribute('data-jump-page', String(pageNum));
+    a.textContent = `p.${pageNum}`;
+
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && root.contains(sel.anchorNode)) {
+      const range = sel.getRangeAt(0);
+      range.deleteContents();
+      const spaceAfter = document.createTextNode(' ');
+      range.insertNode(spaceAfter);
+      range.insertNode(a);
+      const nextRange = document.createRange();
+      nextRange.setStartAfter(spaceAfter);
+      nextRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(nextRange);
+    } else {
+      const p = document.createElement('p');
+      p.appendChild(a);
+      p.appendChild(document.createTextNode(' '));
+      root.appendChild(p);
+    }
+    syncRichDomToDraft();
+  }, [currentPage, syncRichDomToDraft]);
+
+  // Smart WYSIWYG shortcuts: Cmd+B/I/E/S/1/2/3/0 and Markdown-style Space auto-formatting (# / ## / ### / - / 1. / >)
+  const handleRichKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod) {
+        const k = e.key.toLowerCase();
+        if (k === 's') {
+          e.preventDefault();
+          void saveNote(draft);
+          return;
+        }
+        if (k === 'b') {
+          e.preventDefault();
+          execRichCmd('bold');
+          return;
+        }
+        if (k === 'i') {
+          e.preventDefault();
+          execRichCmd('italic');
+          return;
+        }
+        if (k === 'e') {
+          e.preventDefault();
+          toggleInlineCode();
+          return;
+        }
+        if (e.shiftKey && k === 'x') {
+          e.preventDefault();
+          execRichCmd('strikeThrough');
+          return;
+        }
+        if (k === '1') {
+          e.preventDefault();
+          applyBlockTag('h1');
+          return;
+        }
+        if (k === '2') {
+          e.preventDefault();
+          applyBlockTag('h2');
+          return;
+        }
+        if (k === '3') {
+          e.preventDefault();
+          applyBlockTag('h3');
+          return;
+        }
+        if (k === '0') {
+          e.preventDefault();
+          applyBlockTag('p');
+          return;
+        }
+      }
+
+      // Notion/Typora-style auto-format on Space at the start of a paragraph
+      if (e.key === ' ' && !mod && !e.altKey) {
+        const root = richEditorRef.current;
+        const sel = window.getSelection();
+        if (!root || !sel || !sel.isCollapsed || !sel.anchorNode) return;
+        const blockEl = findClosestBlockElement(sel.anchorNode, root);
+        if (!blockEl || blockEl.tagName.toLowerCase() === 'li') return;
+
+        const range = document.createRange();
+        range.setStart(blockEl, 0);
+        range.setEnd(sel.anchorNode, sel.anchorOffset);
+        const prefix = range.toString();
+
+        const triggerMap: Record<string, () => void> = {
+          '#': () => applyBlockTag('h1'),
+          '##': () => applyBlockTag('h2'),
+          '###': () => applyBlockTag('h3'),
+          '>': () => applyBlockTag('blockquote'),
+          '-': () => execRichCmd('insertUnorderedList'),
+          '*': () => execRichCmd('insertUnorderedList'),
+          '1.': () => execRichCmd('insertOrderedList'),
+        };
+
+        const action = triggerMap[prefix];
+        if (action) {
+          e.preventDefault();
+          range.deleteContents();
+          action();
+        }
+      }
+    },
+    [draft, saveNote, execRichCmd, toggleInlineCode, applyBlockTag]
+  );
+
+  // Clean plain-text paste so web snippets don't inject noisy inline CSS
+  const handleRichPaste = useCallback(
+    (e: React.ClipboardEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const plain = e.clipboardData.getData('text/plain');
+      if (!plain) return;
+      document.execCommand('insertText', false, plain);
+      syncRichDomToDraft();
+    },
+    [syncRichDomToDraft]
+  );
+
+  const handleRichClick = async (e: React.MouseEvent<HTMLDivElement>) => {
     const imgEl = (e.target as HTMLElement).closest('img');
     if (imgEl && imgEl.getAttribute('src')) {
       e.preventDefault();
@@ -518,6 +804,9 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
       setDoc(updated);
       setDraft(updated.content);
       setDirty(false);
+      if (editorMode === 'rich') {
+        hydrateRichCanvasFromMarkdown(updated.content, updated.links);
+      }
       await onNotesChanged?.();
       onToast(alreadyLinked ? '已解除文献关联' : '已关联文献到当前笔记');
     } catch (err) {
@@ -573,14 +862,6 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     );
   }, [allPapers, paperLinkFilter]);
 
-  const showEmptyDeepReadCta =
-    isViewingPrimaryPaperNote &&
-    paper &&
-    linkedNotesForPaper.length === 0 &&
-    doc &&
-    isEmptyTemplateNote(draft) &&
-    onLaunchSkill;
-
   return (
     <div ref={wrapRef} className="notes-editor-wrap">
       {/* Multi-Note Switcher Bar (when viewing a paper) */}
@@ -624,7 +905,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
                 setShowCreateLinked((v) => !v);
                 setShowLinkExisting(false);
               }}
-              title="为当前论文新建一篇关联 Markdown 笔记"
+              title="为当前论文新建一篇关联笔记"
             >
               <FilePlus2 size={12} /> 新建
             </button>
@@ -706,7 +987,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
           <div className="inline-link-picker-list">
             {filteredExistingNotes.length === 0 ? (
               <div style={{ fontSize: 11.5, color: 'var(--text-3)', padding: '6px 4px' }}>
-                暂无可关联的笔记，可点「新建」或运行 AI 技能生成。
+                暂无可关联的笔记，可点「新建」创建一篇。
               </div>
             ) : (
               filteredExistingNotes.slice(0, 20).map((n) => {
@@ -751,51 +1032,171 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
         </div>
       )}
 
-      {/* Header */}
-      <div className="panel-header" style={{ flexWrap: 'wrap' }}>
-        <div className="segmented">
-          <button
-            className={viewMode === 'preview' ? 'active' : ''}
-            onClick={() => setViewMode('preview')}
-          >
-            预览
-          </button>
-          <button
-            className={viewMode === 'edit' ? 'active' : ''}
-            onClick={() => setViewMode('edit')}
-          >
-            编辑
-          </button>
-          <button
-            className={viewMode === 'split' ? 'active' : ''}
-            onClick={() => setViewMode('split')}
-          >
-            双栏
-          </button>
-        </div>
+      {/* Rich-Text Formatting Toolbar + Discreet Source Toggle */}
+      <div className="panel-header notes-rich-toolbar-bar">
+        {editorMode === 'rich' ? (
+          <div className="notes-rich-toolbar" role="toolbar" aria-label="笔记排版工具栏">
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.block === 'p' ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyBlockTag('p')}
+              title="正文 (Cmd+0)"
+            >
+              <Pilcrow size={13} />
+            </button>
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.block === 'h1' ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyBlockTag('h1')}
+              title="一级标题 (Cmd+1 或输入 # 加空格)"
+            >
+              <Heading1 size={14} />
+            </button>
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.block === 'h2' ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyBlockTag('h2')}
+              title="二级标题 (Cmd+2 或输入 ## 加空格)"
+            >
+              <Heading2 size={14} />
+            </button>
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.block === 'h3' ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyBlockTag('h3')}
+              title="三级标题 (Cmd+3 或输入 ### 加空格)"
+            >
+              <Heading3 size={14} />
+            </button>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <span className="rich-tb-sep" />
+
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.bold ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => execRichCmd('bold')}
+              title="加粗 (Cmd+B)"
+            >
+              <Bold size={13} />
+            </button>
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.italic ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => execRichCmd('italic')}
+              title="斜体 (Cmd+I)"
+            >
+              <Italic size={13} />
+            </button>
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.strike ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => execRichCmd('strikeThrough')}
+              title="删除线 (Cmd+Shift+X)"
+            >
+              <Strikethrough size={13} />
+            </button>
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.code ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleInlineCode}
+              title="行内代码 (Cmd+E)"
+            >
+              <Code size={13} />
+            </button>
+
+            <span className="rich-tb-sep" />
+
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.ul ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => execRichCmd('insertUnorderedList')}
+              title="无序列表（输入 - 加空格）"
+            >
+              <List size={13} />
+            </button>
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.ol ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => execRichCmd('insertOrderedList')}
+              title="有序列表（输入 1. 加空格）"
+            >
+              <ListOrdered size={13} />
+            </button>
+            <button
+              type="button"
+              className={`rich-tb-btn${activeFmt.block === 'blockquote' ? ' active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyBlockTag(activeFmt.block === 'blockquote' ? 'p' : 'blockquote')}
+              title="引用（输入 > 加空格）"
+            >
+              <Quote size={13} />
+            </button>
+            <button
+              type="button"
+              className="rich-tb-btn"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => execRichCmd('insertHorizontalRule')}
+              title="插入分割线"
+            >
+              <Minus size={13} />
+            </button>
+
+            {paper && (
+              <>
+                <span className="rich-tb-sep" />
+                <button
+                  type="button"
+                  className="rich-tb-btn is-labeled"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={insertPageCitationChip}
+                  title={`在光标处插入可点击的页码引用 p.${currentPage}`}
+                >
+                  <MapPin size={12} /> p.{currentPage}
+                </button>
+              </>
+            )}
+          </div>
+        ) : (
+          <span style={{ fontSize: 11.5, color: 'var(--text-2)', fontWeight: 500 }}>
+            Markdown 源码模式
+          </span>
+        )}
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
             {saving ? '保存中…' : dirty ? '未保存' : '已同步'}
           </span>
           {dirty && (
             <button
+              type="button"
               className="btn btn-primary btn-sm"
               onClick={() => saveNote(draft)}
-              title="立即保存"
+              title="立即保存 (Cmd+S)"
             >
               <Save size={12} />
             </button>
           )}
           <button
+            type="button"
             className="btn btn-ghost btn-icon btn-sm"
             onClick={() => loadNote(false)}
-            title="刷新笔记（同步 AI 修改）"
+            title="刷新笔记（同步磁盘或 AI 修改）"
           >
             <RefreshCw size={13} />
           </button>
           {caps.canUpdateContext && (
             <button
+              type="button"
               className="btn btn-ghost btn-icon btn-sm"
               onClick={handleAttachNoteContext}
               title="挂载整篇笔记到对话上下文"
@@ -804,12 +1205,27 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
             </button>
           )}
           <button
-            className="btn btn-ghost btn-sm"
-            onClick={handleOpenInHost}
-            title="在反重力原生编辑器中打开 Markdown"
+            type="button"
+            className={`btn btn-sm ${editorMode === 'source' ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={() =>
+              setEditorMode((prev) => (prev === 'rich' ? 'source' : 'rich'))
+            }
+            title={
+              editorMode === 'rich'
+                ? '切换到 Markdown 源码视图'
+                : '返回可视化富文本编辑视图'
+            }
           >
-            <FileCode2 size={13} />
-            <ExternalLink size={11} />
+            <FileCode2 size={12} />
+            {editorMode === 'source' ? '富文本' : '源码'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon btn-sm"
+            onClick={handleOpenInHost}
+            title="在反重力原生编辑器中打开 Markdown 文件"
+          >
+            <ExternalLink size={12} />
           </button>
         </div>
       </div>
@@ -832,6 +1248,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
             <span key={tag} className="badge">
               #{tag}
               <button
+                type="button"
                 style={{
                   border: 'none',
                   background: 'transparent',
@@ -873,6 +1290,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
             </form>
           ) : (
             <button
+              type="button"
               className="btn btn-ghost btn-sm"
               style={{ height: 22, fontSize: 11 }}
               onClick={() => setAddingTag(true)}
@@ -980,85 +1398,45 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
         </div>
       )}
 
-      {/* Editor / Preview Body */}
+      {/* Main Editor Body: WYSIWYG Rich Text (default) or Markdown Source */}
       <div
         style={{
           flex: 1,
           minHeight: 0,
           display: 'flex',
-          flexDirection: viewMode === 'split' && panelWidth >= 520 ? 'row' : 'column',
+          flexDirection: 'column',
           overflow: 'hidden',
         }}
       >
-        {(viewMode === 'edit' || viewMode === 'split') && (
+        {editorMode === 'source' ? (
           <textarea
             className="notes-textarea"
-            style={
-              viewMode === 'split'
-                ? panelWidth >= 520
-                  ? { width: '50%', borderRight: '1px solid var(--border-2)' }
-                  : { height: '48%', flex: 'none', borderBottom: '1px solid var(--border-2)' }
-                : undefined
-            }
             value={draft}
             onChange={(e) => {
               setDraft(e.target.value);
               setDirty(true);
             }}
-            placeholder="使用 Markdown 记笔记，支持 LaTeX 公式（$...$ / $$...$$）、[[双链]] 与页码引用..."
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                e.preventDefault();
+                void saveNote(draft);
+              }
+            }}
+            placeholder="Markdown 源码模式，支持 LaTeX 公式（$...$ / $$...$$）、[[双链]] 与页码引用..."
           />
-        )}
-
-        {(viewMode === 'preview' || viewMode === 'split') && (
-          <div
-            ref={previewRef}
-            className="markdown-preview"
-            style={
-              viewMode === 'split' && panelWidth >= 520
-                ? { width: '50%' }
-                : undefined
-            }
-            onClick={handlePreviewClick}
-          >
-            {showEmptyDeepReadCta && paper && onLaunchSkill && (
-              <div className="empty-note-skill-cta">
-                <div className="empty-note-skill-cta-title">
-                  <Sparkles size={14} style={{ color: 'var(--accent)' }} />
-                  <span>开始整理这篇论文的笔记</span>
-                </div>
-                <div className="empty-note-skill-cta-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => onLaunchSkill('paper-deep-read', [paper])}
-                  >
-                    <Sparkles size={12} /> 深度精读
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onLaunchSkill('paper-critique', [paper])}
-                  >
-                    审稿批判
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onLaunchSkill('paper-qa', [paper])}
-                  >
-                    文献提问
-                  </button>
-                </div>
-              </div>
-            )}
-
+        ) : (
+          <div className="markdown-preview notes-rich-scroll" onClick={handleRichClick}>
             <div
-              className="markdown-reading-column"
-              dangerouslySetInnerHTML={{
-                __html:
-                  renderedHtml ||
-                  '<p style="color:var(--text-3)">暂无笔记内容。</p>',
-              }}
+              ref={richEditorRef}
+              className="markdown-reading-column notes-rich-editor"
+              contentEditable
+              suppressContentEditableWarning
+              spellCheck={false}
+              data-placeholder="直接输入记录笔记，支持 Cmd+B 加粗、Cmd+I 斜体、Cmd+1/2/3 标题，或输入 # / - / > 加空格自动排版…"
+              onInput={syncRichDomToDraft}
+              onKeyDown={handleRichKeyDown}
+              onPaste={handleRichPaste}
+              onBlur={updateActiveFormats}
             />
           </div>
         )}

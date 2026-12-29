@@ -39,7 +39,9 @@ import {
 } from './skill-store.js';
 import {
   PaperChatStore,
+  WORKBENCH_CHAT_THREAD_ID,
   askPaperChat,
+  askWorkbenchChat,
   saveChatAsQaNote,
 } from './paper-chat.js';
 import {
@@ -64,6 +66,11 @@ import {
   buildTranslationCacheKey,
   resolveEffectiveModelKey,
 } from './translation-cache.js';
+import {
+  clearUnifiedCache,
+  getUnifiedCacheOverview,
+  pruneThumbnailCache,
+} from './cache-manager.js';
 import { EasyScholarClient } from './easyscholar.js';
 import { generateAutoTagsForPaper } from './auto-tagger.js';
 import { PluginUpdater } from './updater.js';
@@ -427,9 +434,48 @@ export function createPaperReadServer(options?: {
   const skillJobs = new SkillJobManager();
   const cliInstaller = new CliInstallManager();
 
-  const ensureScanned = async () => {
+  const thumbsDir = path.join(dataDir, 'thumbs');
+  const resolveThumbFilename = (paper: PaperRecord): string => {
+    const key = crypto
+      .createHash('sha256')
+      .update(`${paper.paperId}::${paper.pdfSha256 || paper.pdfSizeBytes || 0}`)
+      .digest('hex')
+      .slice(0, 24);
+    return `${key}.jpg`;
+  };
+  const resolveThumbPath = (paper: PaperRecord): string =>
+    path.join(thumbsDir, resolveThumbFilename(paper));
+
+  const pruneOrphanThumbnails = () => {
+    try {
+      const valid = new Set(
+        vault
+          .listPapers()
+          .filter((p) => p.hasPdf)
+          .map((p) => resolveThumbFilename(p))
+      );
+      pruneThumbnailCache(thumbsDir, { validFilenames: valid });
+    } catch {
+      // non-fatal background maintenance
+    }
+  };
+
+  const ensureScanned = async (opts?: { allowStaleBackground?: boolean }) => {
     if (!initialScanPromise) {
-      initialScanPromise = vault.rescan().then(() => undefined);
+      initialScanPromise = vault
+        .rescan()
+        .then(() => {
+          pruneOrphanThumbnails();
+        })
+        .catch(() => undefined);
+      // Stale-while-revalidate: if SQLite already has indexed papers, paint UI immediately (~5ms)
+      // while incremental disk rescan & thumbnail pruning run silently in the background!
+      if (opts?.allowStaleBackground && vault.hasIndexedPapers()) {
+        return;
+      }
+    }
+    if (opts?.allowStaleBackground && vault.hasIndexedPapers()) {
+      return;
     }
     await initialScanPromise;
   };
@@ -438,7 +484,7 @@ export function createPaperReadServer(options?: {
     mode: 'library' | 'reader',
     activeCommand?: BootstrapPayload['activeCommand']
   ): Promise<BootstrapPayload> => {
-    await ensureScanned();
+    await ensureScanned({ allowStaleBackground: true });
     const papers = vault.listPapers();
     const trash = vault.listTrash();
     const dupGroups = vault.findDuplicates();
@@ -462,7 +508,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.19.0',
+    version: '1.20.0',
   });
 
   // ---- UI Resource ----
@@ -2077,6 +2123,58 @@ export function createPaperReadServer(options?: {
   );
 
   server.registerTool(
+    'app_get_cache_overview',
+    {
+      title: 'Get Unified Cache Overview',
+      description:
+        'Inspect unified local cache sizes and entry counts across translation cache, PDF cover thumbnails, and EasyScholar journal metrics.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      try {
+        const overview = getUnifiedCacheOverview({
+          dataDir,
+          thumbsDir,
+          translationCache,
+        });
+        return okResult('ok', { overview });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_clear_cache',
+    {
+      title: 'Clear Unified Cache Scope',
+      description:
+        'Clear all or a specific local cache bucket (translation, thumbnails, easyscholar, or all).',
+      inputSchema: {
+        scope: z.enum(['all', 'translation', 'thumbnails', 'easyscholar']).default('all'),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const res = clearUnifiedCache({
+          scope: args.scope || 'all',
+          dataDir,
+          thumbsDir,
+          translationCache,
+        });
+        return okResult(`Cleared ${res.clearedCount} cached item(s).`, {
+          clearedCount: res.clearedCount,
+          overview: res.overview,
+        });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
     'app_get_translation_cache_stats',
     {
       title: 'Get Translation Cache Stats',
@@ -2382,6 +2480,7 @@ export function createPaperReadServer(options?: {
         libraryViewMode: z.enum(['cards', 'table']).optional(),
         titleDisplayMode: z.enum(['original', 'translated', 'bilingual']).optional(),
         themePreset: z.enum(['default', 'claude', 'codex', 'linear']).optional(),
+        pdfPaperTheme: z.enum(['auto', 'white', 'beige', 'green', 'dark']).optional(),
         lastOpenedPaperId: z.string().optional(),
         lastOpenedPage: z.number().int().min(1).optional(),
         translation: z
@@ -2488,16 +2587,6 @@ export function createPaperReadServer(options?: {
     }
   );
 
-  const thumbsDir = path.join(dataDir, 'thumbs');
-  const resolveThumbPath = (paper: PaperRecord): string => {
-    const key = crypto
-      .createHash('sha256')
-      .update(`${paper.paperId}::${paper.pdfSha256 || paper.pdfSizeBytes || 0}`)
-      .digest('hex')
-      .slice(0, 24);
-    return path.join(thumbsDir, `${key}.jpg`);
-  };
-
   server.registerTool(
     'app_get_paper_thumbnails',
     {
@@ -2568,6 +2657,7 @@ export function createPaperReadServer(options?: {
         }
         fs.mkdirSync(thumbsDir, { recursive: true });
         fs.writeFileSync(resolveThumbPath(paper), buf);
+        pruneThumbnailCache(thumbsDir);
         return okResult('saved', { saved: true, bytes: buf.byteLength });
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
@@ -3326,6 +3416,71 @@ export function createPaperReadServer(options?: {
     async (args) => {
       try {
         const thread = paperChatStore.clearThread(args.paper_id);
+        return okResult('cleared', { thread });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_get_workbench_chat',
+    {
+      title: 'Get AI Workbench Chat Thread',
+      description: 'Load the persisted multi-paper AI Workbench conversation thread.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      try {
+        const thread = paperChatStore.getThread(WORKBENCH_CHAT_THREAD_ID);
+        return okResult('ok', { thread });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_ask_workbench_chat',
+    {
+      title: 'Ask AI Workbench Multi-Paper Chat',
+      description:
+        'Ask a free-form research question in the AI Workbench with optional 0/1/multi-paper Vault context.',
+      inputSchema: {
+        question: z.string().min(1),
+        paper_ids: z.array(z.string().min(1)).max(8).optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        await ensureScanned();
+        const res = await askWorkbenchChat({
+          vault,
+          settings: configStore.get(),
+          chatStore: paperChatStore,
+          question: args.question,
+          paperIds: args.paper_ids,
+        });
+        return okResult(res.replyMessage.content, res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_clear_workbench_chat',
+    {
+      title: 'Clear AI Workbench Chat History',
+      description: 'Start a fresh conversation in the AI Workbench.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      try {
+        const thread = paperChatStore.clearThread(WORKBENCH_CHAT_THREAD_ID);
         return okResult('cleared', { thread });
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));

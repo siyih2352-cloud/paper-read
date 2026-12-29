@@ -65,6 +65,23 @@ export type LibraryViewMode = 'cards' | 'table';
 
 export type ThemePreset = 'default' | 'claude' | 'codex' | 'linear';
 
+export type PdfPaperTheme = 'auto' | 'white' | 'beige' | 'green' | 'dark';
+
+export interface UnifiedCacheOverview {
+  translation: TranslationCacheStats;
+  thumbnails: {
+    count: number;
+    bytes: number;
+    maxFiles: number;
+    maxBytes: number;
+  };
+  easyscholar: {
+    count: number;
+    bytes: number;
+  };
+  totalBytes: number;
+}
+
 export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink';
 
 export type MarkKind = 'highlight' | 'translation' | 'note';
@@ -443,6 +460,7 @@ export interface PluginSettings {
   libraryViewMode?: LibraryViewMode;
   titleDisplayMode?: TitleDisplayMode;
   themePreset?: ThemePreset;
+  pdfPaperTheme?: PdfPaperTheme;
   autoTagOnImport?: boolean;
   lastOpenedPaperId?: string;
   lastOpenedPage?: number;

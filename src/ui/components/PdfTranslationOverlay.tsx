@@ -3,16 +3,19 @@ import { Loader2 } from 'lucide-react';
 import type { MarkRect, PaperOverlayBlock } from '../../shared/types';
 import { estimateInitialOverlayTypography } from '../../shared/overlay-layout';
 
+export type ResolvedPaperTheme = 'white' | 'beige' | 'green' | 'dark';
+
 interface SampledBoxPalette {
   bg: string;
   fg: string;
   isDarkBg: boolean;
 }
 
-const DEFAULT_PALETTE: SampledBoxPalette = {
-  bg: '#ffffff',
-  fg: '#1f2937',
-  isDarkBg: false,
+const DEFAULT_PALETTE_BY_THEME: Record<ResolvedPaperTheme, SampledBoxPalette> = {
+  white: { bg: '#ffffff', fg: '#1f2937', isDarkBg: false },
+  beige: { bg: '#f5efe0', fg: '#2b251c', isDarkBg: false },
+  green: { bg: '#e6f2e8', fg: '#1d2d22', isDarkBg: false },
+  dark: { bg: '#1c1f26', fg: '#e5e7eb', isDarkBg: true },
 };
 
 const CAPTION_PREFIX_RE =
@@ -58,27 +61,91 @@ function resolveBlockInkColor(
   block: PaperOverlayBlock
 ): string {
   if (palette.isDarkBg) {
-    return block.kind === 'caption' ? '#e2e8f0' : '#f8fafc';
+    if (block.kind === 'heading') return '#f8fafc';
+    if (block.kind === 'caption') return '#cbd5e1';
+    return '#e5e7eb';
   }
   if (block.kind === 'heading') return '#0f172a';
   if (block.kind === 'caption') return '#334155';
-  return '#1f2937';
+  return palette.fg || '#1f2937';
+}
+
+function adaptRgbForPaperTheme(
+  r: number,
+  g: number,
+  b: number,
+  lum: number,
+  paperTheme: ResolvedPaperTheme
+): SampledBoxPalette {
+  if (paperTheme === 'beige') {
+    const nr = Math.round((r * 245) / 255);
+    const ng = Math.round((g * 239) / 255);
+    const nb = Math.round((b * 224) / 255);
+    const isDarkBg = lum < 128;
+    return {
+      bg: `rgb(${nr}, ${ng}, ${nb})`,
+      fg: isDarkBg ? '#f8fafc' : '#2b251c',
+      isDarkBg,
+    };
+  }
+  if (paperTheme === 'green') {
+    const nr = Math.round((r * 230) / 255);
+    const ng = Math.round((g * 242) / 255);
+    const nb = Math.round((b * 232) / 255);
+    const isDarkBg = lum < 128;
+    return {
+      bg: `rgb(${nr}, ${ng}, ${nb})`,
+      fg: isDarkBg ? '#f8fafc' : '#1d2d22',
+      isDarkBg,
+    };
+  }
+  if (paperTheme === 'dark') {
+    // Near-white paper maps cleanly to calibrated warm charcoal #1c1f26
+    if (lum >= 232) {
+      return DEFAULT_PALETTE_BY_THEME.dark;
+    }
+    if (lum >= 128) {
+      // Shaded callout box on light paper -> subtle elevated dark card with preserved hue tint
+      const dr = Math.max(22, Math.min(58, Math.round(28 + (r - lum) * 0.25 + (255 - lum) * 0.14)));
+      const dg = Math.max(25, Math.min(62, Math.round(31 + (g - lum) * 0.25 + (255 - lum) * 0.14)));
+      const db = Math.max(30, Math.min(72, Math.round(38 + (b - lum) * 0.28 + (255 - lum) * 0.16)));
+      return {
+        bg: `rgb(${dr}, ${dg}, ${db})`,
+        fg: '#e5e7eb',
+        isDarkBg: true,
+      };
+    }
+    return {
+      bg: '#1e2430',
+      fg: '#f8fafc',
+      isDarkBg: true,
+    };
+  }
+  const isDarkBg = lum < 128;
+  return {
+    bg: `rgb(${r}, ${g}, ${b})`,
+    fg: isDarkBg ? '#f8fafc' : '#1f2937',
+    isDarkBg,
+  };
 }
 
 /**
  * Sample 16 perimeter pixels around `bbox` on the rendered PDF `<canvas>` so
  * shaded medical journal callout boxes (e.g. Lancet / Circulation blue Summary boxes)
- * receive their exact background tint instead of a jarring white patch.
+ * receive their exact background tint instead of a jarring white patch, and harmonize
+ * seamlessly with the active PDF paper reading background theme.
  */
 function sampleCanvasPaperPalette(
   canvas: HTMLCanvasElement | null,
-  bbox: MarkRect
+  bbox: MarkRect,
+  paperTheme: ResolvedPaperTheme
 ): SampledBoxPalette {
+  const fallback = DEFAULT_PALETTE_BY_THEME[paperTheme];
   if (!canvas || canvas.width < 8 || canvas.height < 8) {
-    return DEFAULT_PALETTE;
+    return fallback;
   }
   const ctx = canvas.getContext('2d', { willReadFrequently: true }) || canvas.getContext('2d');
-  if (!ctx) return DEFAULT_PALETTE;
+  if (!ctx) return fallback;
 
   const cw = canvas.width;
   const ch = canvas.height;
@@ -117,21 +184,15 @@ function sampleCanvasPaperPalette(
       samples.push({ r, g, b, lum });
     }
   } catch {
-    return DEFAULT_PALETTE;
+    return fallback;
   }
 
-  if (samples.length === 0) return DEFAULT_PALETTE;
+  if (samples.length === 0) return fallback;
 
   // Sort ascending by luminance and pick ~75th percentile so stray dark glyph edges are ignored
   samples.sort((a, b) => a.lum - b.lum);
   const pick = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.75))];
-  const isDarkBg = pick.lum < 128;
-
-  return {
-    bg: `rgb(${pick.r}, ${pick.g}, ${pick.b})`,
-    fg: isDarkBg ? '#f8fafc' : '#111827',
-    isDarkBg,
-  };
+  return adaptRgbForPaperTheme(pick.r, pick.g, pick.b, pick.lum, paperTheme);
 }
 
 export interface OverflowHoverPayload {
@@ -494,6 +555,7 @@ export interface PdfTranslationOverlayProps {
   blocks: PaperOverlayBlock[];
   isTranslatingPage: boolean;
   peekingOriginal: boolean;
+  paperTheme?: ResolvedPaperTheme;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   canvasReadyVersion: number;
   pageDims: { w: number; h: number };
@@ -507,6 +569,7 @@ export const PdfTranslationOverlay: React.FC<PdfTranslationOverlayProps> = React
     blocks,
     isTranslatingPage,
     peekingOriginal,
+    paperTheme = 'white',
     canvasRef,
     canvasReadyVersion,
     pageDims,
@@ -525,14 +588,16 @@ export const PdfTranslationOverlay: React.FC<PdfTranslationOverlayProps> = React
 
       const next = new Map<string, SampledBoxPalette>();
       for (const b of blocks) {
-        next.set(b.id, sampleCanvasPaperPalette(canvas, b.bbox));
+        next.set(b.id, sampleCanvasPaperPalette(canvas, b.bbox, paperTheme));
       }
       setPalettesById(next);
-    }, [blocks, canvasRef, canvasReadyVersion]);
+    }, [blocks, canvasRef, canvasReadyVersion, paperTheme]);
 
     if (blocks.length === 0 && !isTranslatingPage) {
       return null;
     }
+
+    const fallbackPalette = DEFAULT_PALETTE_BY_THEME[paperTheme];
 
     return (
       <div
@@ -549,7 +614,7 @@ export const PdfTranslationOverlay: React.FC<PdfTranslationOverlayProps> = React
           <OverlayBlockItem
             key={blk.id}
             block={blk}
-            palette={palettesById.get(blk.id) || DEFAULT_PALETTE}
+            palette={palettesById.get(blk.id) || fallbackPalette}
             pageDims={pageDims}
             isActive={activeBlockId === blk.id}
             onSelectSentence={onSelectSentence}

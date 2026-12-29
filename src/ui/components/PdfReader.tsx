@@ -12,7 +12,10 @@ import {
   ListTree,
   Loader2,
   Maximize2,
+  Palette,
   Paperclip,
+  Pin,
+  PinOff,
   Plus,
   RotateCw,
   ScanText,
@@ -37,11 +40,17 @@ import {
   type PaperRecord,
   type PaperRegion,
   type ParseJobStatus,
+  type PdfPaperTheme,
   type SearchHit,
   type TranslateResult,
 } from '../../shared/types';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
 import { uploadPdfChunked } from '../lib/upload';
+import {
+  buildPdfCacheKey,
+  getCachedPdfBytes,
+  putCachedPdfBytes,
+} from '../lib/pdfCache';
 import {
   buildStitchedParagraphText,
   collectLogicalParagraphChain,
@@ -56,6 +65,7 @@ import {
   PdfTranslationOverlay,
   type OverflowHoverPayload,
   type OverlaySentenceSelection,
+  type ResolvedPaperTheme,
 } from './PdfTranslationOverlay';
 import {
   buildLogicalOverlayUnits,
@@ -104,6 +114,30 @@ class LruCache<K, V> {
   delete(key: K): void {
     this.map.delete(key);
   }
+
+  clear(): void {
+    this.map.clear();
+  }
+}
+
+const PDF_PAPER_THEME_OPTIONS: Array<{
+  id: PdfPaperTheme;
+  label: string;
+  swatch: string;
+  hint: string;
+}> = [
+  { id: 'auto', label: '跟随主题', swatch: 'linear-gradient(135deg,#fff 50%,#1c1f26 50%)', hint: '自动同步当前明暗主题' },
+  { id: 'white', label: '纯净白', swatch: '#ffffff', hint: '原版白纸高对比' },
+  { id: 'beige', label: '羊皮米', swatch: '#f5efe0', hint: '柔和暖米纸张护眼' },
+  { id: 'green', label: '护眼绿', swatch: '#e6f2e8', hint: '清新淡绿久读不累' },
+  { id: 'dark', label: '暗夜', swatch: '#1c1f26', hint: '深灰底柔白字，插图自动保真' },
+];
+
+function detectHostDarkMode(): boolean {
+  const dt = document.documentElement.getAttribute('data-theme');
+  if (dt === 'dark') return true;
+  if (dt === 'light') return false;
+  return Boolean(window.matchMedia?.('(prefers-color-scheme: dark)')?.matches);
 }
 
 function normalizeForMarkMatch(text: string): string {
@@ -181,6 +215,9 @@ interface PdfReaderProps {
   hasParserToken?: boolean;
   justImported?: boolean;
   bilibiliModel: BilibiliTranslateModel;
+  translationSettingsKey?: string;
+  pdfPaperTheme?: PdfPaperTheme;
+  onPdfPaperThemeChange?: (nextTheme: PdfPaperTheme) => void;
   translationFontSize?: number;
   hidden?: boolean;
   bridge: PaperReadHostBridge;
@@ -253,6 +290,7 @@ interface PdfPageCardProps {
   isTranslatingOverlayPage?: boolean;
   peekingOriginal?: boolean;
   activeOverlayBlockId?: string;
+  paperTheme?: ResolvedPaperTheme;
   onSelectMark?: (mark: PaperMark) => void;
   onSelectOverlaySentence?: (selection: OverlaySentenceSelection) => void;
   onHoverOverlayOverflow?: (payload: OverflowHoverPayload | null) => void;
@@ -324,6 +362,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     isTranslatingOverlayPage = false,
     peekingOriginal = false,
     activeOverlayBlockId,
+    paperTheme = 'white',
     onSelectMark,
     onSelectOverlaySentence,
     onHoverOverlayOverflow,
@@ -334,6 +373,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
   }) => {
     const containerRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
+    const figureProtectCanvasRef = useRef<HTMLCanvasElement>(null);
     const textLayerRef = useRef<HTMLDivElement>(null);
     const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
     const hoverRafRef = useRef<number | null>(null);
@@ -473,6 +513,50 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       };
     }, [pdfDoc, pageNum, scale, inRange]);
 
+    const figureRegions = useMemo(
+      () => regions.filter((r) => r.kind === 'figure' && r.bbox.w > 0.02 && r.bbox.h > 0.02),
+      [regions]
+    );
+
+    // Dark-mode true-color figure protection: copy un-inverted raw pixels for PaddleOCR figure boxes
+    useEffect(() => {
+      const dst = figureProtectCanvasRef.current;
+      const src = canvasRef.current;
+      if (!dst) return;
+      if (
+        paperTheme !== 'dark' ||
+        !inRange ||
+        canvasReadyVersion <= 0 ||
+        figureRegions.length === 0 ||
+        !src ||
+        src.width < 8 ||
+        src.height < 8
+      ) {
+        if (dst.width !== 0) {
+          dst.width = 0;
+          dst.height = 0;
+        }
+        return;
+      }
+
+      dst.width = src.width;
+      dst.height = src.height;
+      dst.style.width = src.style.width;
+      dst.style.height = src.style.height;
+      const ctx = dst.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, dst.width, dst.height);
+      for (const fg of figureRegions) {
+        const sx = Math.max(0, Math.floor(fg.bbox.x * src.width));
+        const sy = Math.max(0, Math.floor(fg.bbox.y * src.height));
+        const sw = Math.min(src.width - sx, Math.ceil(fg.bbox.w * src.width));
+        const sh = Math.min(src.height - sy, Math.ceil(fg.bbox.h * src.height));
+        if (sw > 4 && sh > 4) {
+          ctx.drawImage(src, sx, sy, sw, sh, sx, sy, sw, sh);
+        }
+      }
+    }, [paperTheme, inRange, canvasReadyVersion, figureRegions]);
+
     const marginRefAnchors = useMemo(() => {
       if (!inRange || !visualRefTargets || visualRefTargets.size === 0) return [];
       return computePageMarginRefAnchors({
@@ -611,7 +695,6 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     };
 
     const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-      if (clickMode === 'off') return;
       const down = pointerDownRef.current;
       if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
       const sel = window.getSelection();
@@ -624,7 +707,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
 
       const nx = (e.clientX - rect.left) / rect.width;
       const ny = (e.clientY - rect.top) / rect.height;
-      const hit = regions.length > 0 ? hitTestRegion(regions, nx, ny) : null;
+      const hit = clickMode !== 'off' && regions.length > 0 ? hitTestRegion(regions, nx, ny) : null;
 
       onClickPagePoint({
         pageEl,
@@ -660,9 +743,9 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     return (
       <div
         ref={containerRef}
-        className={`pdf-page-wrapper${hasHoverTarget ? ' hover-clickable' : ''}${
-          overlayEnabled ? ' has-fulltext-overlay' : ''
-        }`}
+        className={`pdf-page-wrapper paper-theme-${paperTheme}${
+          hasHoverTarget ? ' hover-clickable' : ''
+        }${overlayEnabled ? ' has-fulltext-overlay' : ''}`}
         data-page-num={pageNum}
         style={{ width: dims.w, height: dims.h }}
         onMouseMove={handleMouseMove}
@@ -672,7 +755,17 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         onDoubleClick={handleDoubleClick}
       >
         <div className="pdf-page-number-badge">p.{pageNum}</div>
-        <canvas ref={canvasRef} />
+        <canvas ref={canvasRef} className="pdf-page-canvas" />
+        {(paperTheme === 'beige' || paperTheme === 'green') && (
+          <div className={`pdf-paper-tint-layer tint-${paperTheme}`} aria-hidden="true" />
+        )}
+        {paperTheme === 'dark' && figureRegions.length > 0 && (
+          <canvas
+            ref={figureProtectCanvasRef}
+            className="pdf-dark-figure-protect"
+            aria-hidden="true"
+          />
+        )}
 
         {/* Full-Text In-Place Chinese Overlay Layer */}
         {overlayEnabled && inRange && onSelectOverlaySentence && onHoverOverlayOverflow && (
@@ -680,6 +773,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
             blocks={overlayBlocks}
             isTranslatingPage={isTranslatingOverlayPage}
             peekingOriginal={peekingOriginal}
+            paperTheme={paperTheme}
             canvasRef={canvasRef}
             canvasReadyVersion={canvasReadyVersion}
             pageDims={dims}
@@ -883,6 +977,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   hasParserToken = false,
   justImported = false,
   bilibiliModel,
+  translationSettingsKey = '',
+  pdfPaperTheme = 'auto',
+  onPdfPaperThemeChange,
   translationFontSize = 14,
   hidden = false,
   bridge,
@@ -932,6 +1029,41 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
   const [dockHeight, setDockHeight] = useState<number | null>(null);
   const [resizingDock, setResizingDock] = useState(false);
+  const [dockPinned, setDockPinned] = useState(false);
+  const [hostIsDark, setHostIsDark] = useState<boolean>(() => detectHostDarkMode());
+  const [showPaperThemeMenu, setShowPaperThemeMenu] = useState(false);
+  const paperThemeMenuRef = useRef<HTMLDivElement>(null);
+
+  const resolvedPaperTheme: ResolvedPaperTheme =
+    pdfPaperTheme === 'auto' ? (hostIsDark ? 'dark' : 'white') : pdfPaperTheme;
+
+  // Keep 'auto' PDF paper theme synced live with host Antigravity theme / preset changes
+  useEffect(() => {
+    const syncDark = () => setHostIsDark(detectHostDarkMode());
+    syncDark();
+    const obs = new MutationObserver(syncDark);
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-preset'],
+    });
+    const mql = window.matchMedia?.('(prefers-color-scheme: dark)');
+    mql?.addEventListener?.('change', syncDark);
+    return () => {
+      obs.disconnect();
+      mql?.removeEventListener?.('change', syncDark);
+    };
+  }, []);
+
+  // Dismiss paper theme popover on outside click
+  useEffect(() => {
+    if (!showPaperThemeMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (paperThemeMenuRef.current?.contains(e.target as Node)) return;
+      setShowPaperThemeMenu(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [showPaperThemeMenu]);
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [loading, setLoading] = useState(false);
@@ -982,6 +1114,37 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const translateCacheRef = useRef(
     new LruCache<string, TranslateResult>(L1_CACHE_MAX_ENTRIES)
   );
+  const prevTranslationSettingsKeyRef = useRef(translationSettingsKey);
+
+  // Clear L1 translation memory cache whenever provider / model / custom prompt changes
+  useEffect(() => {
+    if (prevTranslationSettingsKeyRef.current !== translationSettingsKey) {
+      prevTranslationSettingsKeyRef.current = translationSettingsKey;
+      translateCacheRef.current.clear();
+    }
+  }, [translationSettingsKey]);
+
+  const dismissDock = useCallback(() => {
+    setDockState(null);
+    setActiveHighlights([]);
+    setSelectedRegionId(undefined);
+    setAppendMode(false);
+  }, []);
+
+  // Naturally dismiss unpinned bottom dock when clicking external blank areas
+  useEffect(() => {
+    if (!dockState || dockPinned) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (dockRef.current?.contains(target)) return;
+      if (target.closest('.pdf-page-wrapper')) return;
+      if (target.closest('.overlay-selection-popover')) return;
+      dismissDock();
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    return () => document.removeEventListener('mousedown', onDocMouseDown);
+  }, [dockState, dockPinned, dismissDock]);
 
   const [showFind, setShowFind] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -1436,58 +1599,71 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       setLoadProgress(5);
 
       try {
-        const info = await bridge.callTool<{
-          totalBytes: number;
-          chunkSize: number;
-          totalChunks: number;
-          filename: string;
-        }>('app_read_pdf_info', { paper_id: paper.paperId });
+        const cacheKey = buildPdfCacheKey({
+          paperId: paper.paperId,
+          pdfSizeBytes: paper.pdfSizeBytes,
+          pdfSha256: paper.pdfSha256,
+        });
+        let pdfBytes = getCachedPdfBytes(cacheKey);
 
-        if (cancelled) return;
+        if (pdfBytes) {
+          setLoadProgress(92);
+        } else {
+          const info = await bridge.callTool<{
+            totalBytes: number;
+            chunkSize: number;
+            totalChunks: number;
+            filename: string;
+          }>('app_read_pdf_info', { paper_id: paper.paperId });
 
-        const chunks: Uint8Array[] = new Array(info.totalChunks);
-        const concurrency = 6;
-        let completed = 0;
-
-        for (let start = 0; start < info.totalChunks; start += concurrency) {
-          const batch: Promise<void>[] = [];
-          for (
-            let idx = start;
-            idx < Math.min(start + concurrency, info.totalChunks);
-            idx++
-          ) {
-            batch.push(
-              bridge
-                .callTool<{ dataBase64: string }>('app_read_pdf_chunk', {
-                  paper_id: paper.paperId,
-                  chunk_index: idx,
-                  chunk_size: info.chunkSize,
-                })
-                .then((res) => {
-                  chunks[idx] = base64ToUint8Array(res.dataBase64);
-                  completed++;
-                  if (!cancelled) {
-                    setLoadProgress(
-                      Math.round(10 + (completed / info.totalChunks) * 80)
-                    );
-                  }
-                })
-            );
-          }
-          await Promise.all(batch);
           if (cancelled) return;
-        }
 
-        const merged = new Uint8Array(info.totalBytes);
-        let offset = 0;
-        for (const c of chunks) {
-          if (!c) continue;
-          merged.set(c, offset);
-          offset += c.length;
+          const chunks: Uint8Array[] = new Array(info.totalChunks);
+          const concurrency = 6;
+          let completed = 0;
+
+          for (let start = 0; start < info.totalChunks; start += concurrency) {
+            const batch: Promise<void>[] = [];
+            for (
+              let idx = start;
+              idx < Math.min(start + concurrency, info.totalChunks);
+              idx++
+            ) {
+              batch.push(
+                bridge
+                  .callTool<{ dataBase64: string }>('app_read_pdf_chunk', {
+                    paper_id: paper.paperId,
+                    chunk_index: idx,
+                    chunk_size: info.chunkSize,
+                  })
+                  .then((res) => {
+                    chunks[idx] = base64ToUint8Array(res.dataBase64);
+                    completed++;
+                    if (!cancelled) {
+                      setLoadProgress(
+                        Math.round(10 + (completed / info.totalChunks) * 80)
+                      );
+                    }
+                  })
+              );
+            }
+            await Promise.all(batch);
+            if (cancelled) return;
+          }
+
+          const merged = new Uint8Array(info.totalBytes);
+          let offset = 0;
+          for (const c of chunks) {
+            if (!c) continue;
+            merged.set(c, offset);
+            offset += c.length;
+          }
+          putCachedPdfBytes(cacheKey, merged);
+          pdfBytes = merged;
         }
 
         const task = pdfjsLib.getDocument({
-          data: merged,
+          data: pdfBytes,
           useSystemFonts: true,
         });
         loadedDoc = await task.promise;
@@ -2363,9 +2539,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       region: PaperRegion | null;
       shiftKey: boolean;
     }) => {
-      if (!isParsed || (overlayEnabled && !peekingOriginal)) return;
+      if (overlayEnabled && !peekingOriginal) return;
       const { pageEl, pageNum, clientX, clientY, region, shiftKey } = params;
-      if (!region) return;
+      if (!isParsed || clickMode === 'off' || !region) {
+        if (dockState && !dockPinned && !appendMode) {
+          dismissDock();
+        }
+        return;
+      }
       const shouldAppend = Boolean((appendMode || shiftKey) && dockState);
 
       // Visual Figure/Table/Formula block -> opens calmly in the bottom dock
@@ -2471,6 +2652,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       clickMode,
       appendMode,
       dockState,
+      dockPinned,
+      dismissDock,
       regionsById,
       appendSegmentIntoDock,
       selectParagraphIntoDock,
@@ -2997,6 +3180,50 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             <Search size={13} />
           </button>
 
+          <div ref={paperThemeMenuRef} className="paper-theme-switcher">
+            <button
+              type="button"
+              className={`btn btn-sm ${showPaperThemeMenu ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setShowPaperThemeMenu((v) => !v)}
+              title="切换论文阅读纸张背景（跟随主题 / 白 / 羊皮米 / 护眼绿 / 暗夜）"
+            >
+              <Palette size={13} />
+              <span
+                className="paper-theme-swatch-dot"
+                style={{
+                  background:
+                    PDF_PAPER_THEME_OPTIONS.find((o) => o.id === pdfPaperTheme)?.swatch ||
+                    '#ffffff',
+                }}
+              />
+            </button>
+            {showPaperThemeMenu && (
+              <div className="paper-theme-popover">
+                <div className="paper-theme-popover-title">阅读背景</div>
+                {PDF_PAPER_THEME_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`paper-theme-option${pdfPaperTheme === opt.id ? ' active' : ''}`}
+                    onClick={() => {
+                      onPdfPaperThemeChange?.(opt.id);
+                      setShowPaperThemeMenu(false);
+                    }}
+                  >
+                    <span
+                      className="paper-theme-option-swatch"
+                      style={{ background: opt.swatch }}
+                    />
+                    <span className="paper-theme-option-text">
+                      <span className="paper-theme-option-label">{opt.label}</span>
+                      <span className="paper-theme-option-hint">{opt.hint}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <input
             ref={attachFileRef}
             type="file"
@@ -3164,7 +3391,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         {/* Scrollable PDF canvas stack */}
         <div
           ref={scrollRef}
-          className="pdf-scroll-container"
+          className={`pdf-scroll-container paper-theme-${resolvedPaperTheme}`}
           onScroll={handleScroll}
           onWheel={() => {
             programmaticScrollUntilRef.current = 0;
@@ -3174,6 +3401,15 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           }}
           onPointerDown={() => {
             programmaticScrollUntilRef.current = 0;
+          }}
+          onClick={(e) => {
+            if (
+              dockState &&
+              !dockPinned &&
+              !(e.target as HTMLElement | null)?.closest('.pdf-page-wrapper')
+            ) {
+              dismissDock();
+            }
           }}
           onMouseUp={handleMouseUp}
         >
@@ -3326,6 +3562,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   isTranslatingOverlayPage={overlayActivePages.has(pageNum)}
                   peekingOriginal={peekingOriginal}
                   activeOverlayBlockId={activeOverlayBlockId}
+                  paperTheme={resolvedPaperTheme}
                   onSelectMark={handleClickExistingMark}
                   onSelectOverlaySentence={handleSelectOverlaySentence}
                   onHoverOverlayOverflow={setOverflowHover}
@@ -3612,13 +3849,22 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
               <button
                 type="button"
+                className={`dock-action-btn${dockPinned ? ' is-active' : ''}`}
+                onClick={() => setDockPinned((v) => !v)}
+                title={
+                  dockPinned
+                    ? '已常驻底部（点击取消常驻，此后点空白处自动收起）'
+                    : '固定常驻在底部（默认点击空白处自动收起）'
+                }
+              >
+                {dockPinned ? <Pin size={12} /> : <PinOff size={12} />}
+                常驻
+              </button>
+
+              <button
+                type="button"
                 className="dock-action-btn is-icon"
-                onClick={() => {
-                  setDockState(null);
-                  setActiveHighlights([]);
-                  setSelectedRegionId(undefined);
-                  setAppendMode(false);
-                }}
+                onClick={dismissDock}
                 title="关闭翻译栏 (Esc)"
               >
                 <X size={13} />

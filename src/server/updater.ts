@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { UpdateStatus } from '../shared/types.js';
@@ -140,16 +139,125 @@ interface GitHubReleasePayload {
 }
 
 const MANAGED_PLUGIN_ENTRIES = [
-  'plugin.json',
-  'mcp_config.json',
-  'package.json',
-  'README.md',
-  'assets',
+  'node_modules',
+  'dist',
   'bin',
   'skills',
-  'dist',
-  'node_modules',
+  'assets',
+  'package.json',
+  'README.md',
+  'mcp_config.json',
+  'plugin.json',
 ];
+
+const UPDATE_LOCK_FILENAME = '.paperread-update.lock';
+const UPDATE_WORK_PREFIX = '.paperread-update-';
+const UPDATE_LOCK_STALE_MS = 10 * 60 * 1000; // 10 minutes
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM';
+  }
+}
+
+function acquireUpdateLock(pluginRoot: string): string {
+  const lockPath = path.join(pluginRoot, UPDATE_LOCK_FILENAME);
+  const payload = JSON.stringify({ pid: process.pid, startedAt: Date.now() });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, payload, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return lockPath;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') throw err;
+
+      // Inspect existing lock: auto-recover if stale (> 10m) or owner PID is dead
+      let stale = false;
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8');
+        const parsed = JSON.parse(raw) as { pid?: number; startedAt?: number };
+        const ageMs = Date.now() - (Number(parsed.startedAt) || 0);
+        const ownerAlive = typeof parsed.pid === 'number' && isProcessAlive(parsed.pid);
+        if (!ownerAlive || ageMs > UPDATE_LOCK_STALE_MS) {
+          stale = true;
+        }
+      } catch {
+        // Corrupt or unreadable lock file -> check mtime
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > UPDATE_LOCK_STALE_MS) stale = true;
+        } catch {
+          stale = true;
+        }
+      }
+
+      if (stale && attempt === 0) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {
+          // ignore race
+        }
+        continue;
+      }
+
+      throw new Error('另一个 PaperRead 进程正在执行更新，已跳过本次重复写入。');
+    }
+  }
+
+  throw new Error('无法获取插件更新锁，请稍后重试。');
+}
+
+function releaseUpdateLock(lockPath: string): void {
+  try {
+    fs.unlinkSync(lockPath);
+  } catch {
+    // ignore
+  }
+}
+
+function moveEntryAtomic(src: string, dst: string): void {
+  try {
+    fs.renameSync(src, dst);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EXDEV') {
+      copyRecursive(src, dst);
+      removePathSafe(src);
+      return;
+    }
+    throw err;
+  }
+}
+
+function cleanupOrphanUpdateWorkDirs(pluginRoot: string): void {
+  try {
+    for (const name of fs.readdirSync(pluginRoot)) {
+      if (!name.startsWith(UPDATE_WORK_PREFIX)) continue;
+      const full = path.join(pluginRoot, name);
+      try {
+        const st = fs.lstatSync(full);
+        if (st.isDirectory() && Date.now() - st.mtimeMs > UPDATE_LOCK_STALE_MS) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export class PluginUpdater {
   private readonly configStore: ConfigStore;
@@ -534,9 +642,11 @@ export class PluginUpdater {
   }
 
   /**
-   * Verify optional SHA-256 checksum, extract tarball into a staging folder,
-   * validate bundle integrity, and atomically swap files into pluginRoot
-   * (rolling back completely on any failure).
+   * Verify optional SHA-256 checksum, acquire an inter-process lockfile, extract
+   * tarball into a same-filesystem staging directory inside pluginRoot, validate
+   * critical runtime dependencies (including zod / MCP SDK / pdfjs-dist), and
+   * atomically swap directories via O(1) renameSync with manifests written LAST
+   * (rolling back cleanly on any failure).
    */
   installFromTarballBuffer(tarGzBuf: Buffer, expectedSha256?: string | null): string {
     if (!this.canSelfUpdate) {
@@ -555,7 +665,13 @@ export class PluginUpdater {
       }
     }
 
-    const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-read-upd-'));
+    const lockPath = acquireUpdateLock(this.pluginRoot);
+    cleanupOrphanUpdateWorkDirs(this.pluginRoot);
+
+    // Stage inside pluginRoot so renameSync swaps are guaranteed same-filesystem O(1) atomic
+    const workRoot = fs.mkdtempSync(
+      path.join(this.pluginRoot, `${UPDATE_WORK_PREFIX}${process.pid}-`)
+    );
     const archivePath = path.join(workRoot, BUNDLE_ASSET_NAME);
     const stageDir = path.join(workRoot, 'stage');
     const backupDir = path.join(workRoot, 'backup');
@@ -585,10 +701,13 @@ export class PluginUpdater {
         'mcp_config.json',
         'dist/server/index.js',
         'dist/ui/index.html',
+        'node_modules/zod/package.json',
+        'node_modules/@modelcontextprotocol/sdk/package.json',
+        'node_modules/pdfjs-dist/package.json',
       ];
       for (const rel of requiredFiles) {
         if (!fs.existsSync(path.join(bundleDir, rel))) {
-          throw new Error(`更新包缺少关键文件：${rel}`);
+          throw new Error(`更新包缺少关键文件或运行依赖：${rel}`);
         }
       }
 
@@ -597,41 +716,58 @@ export class PluginUpdater {
       ) as { version?: string };
       const nextVersion = nextManifest.version || this.status.latestVersion || this.currentVersion;
 
-      // 1. Back up existing managed entries (preserving symlinks metadata cleanly)
-      const backedUp: string[] = [];
-      for (const name of MANAGED_PLUGIN_ENTRIES) {
-        const src = path.join(this.pluginRoot, name);
-        const dst = path.join(bundleDir, name);
-        if (!fs.existsSync(dst)) continue;
-        try {
-          fs.lstatSync(src);
-          copyRecursive(src, path.join(backupDir, name));
-          backedUp.push(name);
-        } catch {
-          // did not exist previously
-        }
+      // Ensure executable bit BEFORE swapping into live path
+      const stagedLauncher = path.join(bundleDir, 'bin', 'paper-read-server');
+      if (fs.existsSync(stagedLauncher)) {
+        fs.chmodSync(stagedLauncher, 0o755);
       }
 
-      // 2. Replace managed entries with staged bundle (auto-rollback on error)
+      // Atomic same-FS swap: node_modules & dist FIRST, plugin.json & mcp_config.json LAST.
+      // Moving existing targets into backupDir preserves symlinks cleanly without deleting external targets.
+      const swapped: Array<{ name: string; hadPrev: boolean }> = [];
       try {
         for (const name of MANAGED_PLUGIN_ENTRIES) {
           const staged = path.join(bundleDir, name);
           if (!fs.existsSync(staged)) continue;
           const target = path.join(this.pluginRoot, name);
-          removePathSafe(target);
-          copyRecursive(staged, target);
-        }
+          const backupPath = path.join(backupDir, name);
 
-        const launcher = path.join(this.pluginRoot, 'bin', 'paper-read-server');
-        if (fs.existsSync(launcher)) {
-          fs.chmodSync(launcher, 0o755);
+          let hadPrev = false;
+          try {
+            fs.lstatSync(target);
+            hadPrev = true;
+          } catch {
+            hadPrev = false;
+          }
+
+          if (hadPrev) {
+            moveEntryAtomic(target, backupPath);
+          }
+
+          try {
+            moveEntryAtomic(staged, target);
+          } catch (moveErr) {
+            if (hadPrev && fs.existsSync(backupPath)) {
+              moveEntryAtomic(backupPath, target);
+            }
+            throw moveErr;
+          }
+          swapped.push({ name, hadPrev });
         }
       } catch (swapErr) {
-        // Rollback
-        for (const name of backedUp) {
+        // Reverse-order rollback to exact pre-update state
+        for (let i = swapped.length - 1; i >= 0; i--) {
+          const { name, hadPrev } = swapped[i];
           const target = path.join(this.pluginRoot, name);
-          removePathSafe(target);
-          copyRecursive(path.join(backupDir, name), target);
+          const backupPath = path.join(backupDir, name);
+          try {
+            removePathSafe(target);
+            if (hadPrev) {
+              moveEntryAtomic(backupPath, target);
+            }
+          } catch {
+            // best-effort rollback
+          }
         }
         throw swapErr;
       }
@@ -639,6 +775,7 @@ export class PluginUpdater {
       return nextVersion;
     } finally {
       fs.rmSync(workRoot, { recursive: true, force: true });
+      releaseUpdateLock(lockPath);
     }
   }
 }

@@ -7,10 +7,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
-  Columns3,
-  Compass,
   CopyCheck,
-  FilePenLine,
   FileText,
   Folder,
   FolderInput,
@@ -20,14 +17,11 @@ import {
   Languages,
   LayoutGrid,
   Library,
-  Lightbulb,
   Loader2,
-  MessageCircleQuestion,
   Paperclip,
   Pencil,
   Plus,
   RefreshCw,
-  Scale,
   Search,
   Settings,
   Sparkles,
@@ -38,6 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiEngineSummary,
   CustomSkillRecord,
   LibraryViewMode,
   NoteKind,
@@ -55,6 +50,7 @@ import {
 } from '../../shared/skills';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
 import { usePaperThumbnails } from '../lib/pdfThumb';
+import { AiWorkbenchView } from './AiWorkbenchView';
 
 interface LibraryViewProps {
   papers: PaperRecord[];
@@ -62,6 +58,7 @@ interface LibraryViewProps {
   allTags: string[];
   notes: VaultNoteSummary[];
   skills?: CustomSkillRecord[];
+  aiEngineSummary?: AiEngineSummary | null;
   vaultPath: string;
   agenteroCatalogDetected: boolean;
   trashCount: number;
@@ -80,6 +77,7 @@ interface LibraryViewProps {
   onOpenVaultNote: (notePath: string) => void;
   onOpenImport: () => void;
   onOpenSettings: () => void;
+  onOpenAiEngineSettings?: () => void;
   onOpenTrash: () => void;
   onOpenDuplicates: () => void;
   onEditMetadata: (paper: PaperRecord) => void;
@@ -92,6 +90,7 @@ interface LibraryViewProps {
   onEditSkill?: (skill: CustomSkillRecord) => void;
   onAttachPapersContext: (papers: PaperRecord[]) => Promise<void>;
   onFoldersChanged?: (message: string) => Promise<void>;
+  onToast?: (msg: string) => void;
 }
 
 type SortKey = 'updated' | 'impact_factor' | 'year' | 'title';
@@ -194,6 +193,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   allTags,
   notes,
   skills,
+  aiEngineSummary = null,
   vaultPath,
   agenteroCatalogDetected,
   trashCount,
@@ -212,6 +212,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onOpenVaultNote,
   onOpenImport,
   onOpenSettings,
+  onOpenAiEngineSettings,
   onOpenTrash,
   onOpenDuplicates,
   onEditMetadata,
@@ -224,6 +225,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onEditSkill,
   onAttachPapersContext,
   onFoldersChanged,
+  onToast,
 }) => {
   const [selectedTopic, setSelectedTopic] = useState<string>('');
   const [selectedState, setSelectedState] = useState<ReadingState | 'all'>('all');
@@ -1421,109 +1423,23 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </div>
             )
           ) : section === 'skills' ? (
-            <div className="skills-workbench">
-              <div className="skills-workbench-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span style={{ fontWeight: 600 }}>
-                    AI 研究工作台 · {availableSkills.length} 个技能
-                  </span>
-                  {selectedPapers.length > 0 && (
-                    <>
-                      <span className="selection-count-pill">
-                        已选 {selectedPapers.length} 篇论文
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => setSelectedPaperIds(new Set())}
-                      >
-                        清空
-                      </button>
-                    </>
-                  )}
-                </div>
-                {onCreateSkill && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={onCreateSkill}
-                  >
-                    <Plus size={14} /> 新建 / 导入技能
-                  </button>
-                )}
-              </div>
-
-              <div className="skills-grid-minimal">
-                {availableSkills.map((skill) => {
-                  const IconComp =
-                    skill.id === 'paper-deep-read'
-                      ? BookOpen
-                      : skill.id === 'paper-compare'
-                        ? Columns3
-                        : skill.id === 'paper-qa'
-                          ? MessageCircleQuestion
-                          : skill.id === 'literature-survey'
-                            ? Compass
-                            : skill.id === 'paper-critique'
-                              ? Scale
-                              : skill.id === 'idea-evaluator'
-                                ? Lightbulb
-                                : skill.id === 'academic-writing'
-                                  ? FilePenLine
-                                  : Sparkles;
-                  return (
-                    <div key={skill.id} className="skill-card-wrap">
-                      <button
-                        type="button"
-                        className="skill-card-minimal"
-                        onClick={() =>
-                          onLaunchSkill(
-                            skill.id,
-                            skill.maxPapers === 1
-                              ? selectedPapers.slice(0, 1)
-                              : selectedPapers
-                          )
-                        }
-                      >
-                        <span
-                          className={`skill-card-icon ${
-                            (NOTE_KIND_META[skill.noteKind] || NOTE_KIND_META.general)
-                              .badgeClass
-                          }`}
-                        >
-                          <IconComp size={17} />
-                        </span>
-                        <span className="skill-card-text">
-                          <span className="skill-card-title-row">
-                            <span className="skill-card-title">{skill.titleZh}</span>
-                            {skill.source === 'custom' && (
-                              <span className="badge badge-done">自定义</span>
-                            )}
-                            {skill.source === 'builtin-overridden' && (
-                              <span className="badge badge-reading">已修改</span>
-                            )}
-                          </span>
-                          <span className="skill-card-sub">{skill.subtitleZh}</span>
-                        </span>
-                      </button>
-                      {onEditSkill && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm skill-card-edit-btn"
-                          title="编辑此技能的协议与指令"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onEditSkill(skill);
-                          }}
-                        >
-                          <Pencil size={12} /> 编辑
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+            <AiWorkbenchView
+              papers={papers}
+              skills={availableSkills}
+              initialSelectedPaperIds={Array.from(selectedPaperIds)}
+              aiEngineSummary={aiEngineSummary}
+              bridge={bridge}
+              caps={caps}
+              onOpenPaper={onOpenPaper}
+              onLaunchSkill={onLaunchSkill}
+              onCreateSkill={onCreateSkill}
+              onEditSkill={onEditSkill}
+              onOpenAiEngineSettings={onOpenAiEngineSettings}
+              onToast={(msg) => {
+                if (onToast) onToast(msg);
+                else void onFoldersChanged?.(msg);
+              }}
+            />
           ) : section === 'notes' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div
@@ -2005,7 +1921,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                                 className="btn btn-ghost btn-sm"
                                 onClick={() => onEditMetadata(p)}
                               >
-                                <Pencil size={12} /> 编辑
+                                <Pencil size={12} /> 编辑元数据
                               </button>
                               <button
                                 type="button"
@@ -2252,7 +2168,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                               className="btn btn-ghost btn-sm"
                               onClick={() => onEditMetadata(p)}
                             >
-                              编辑
+                              编辑元数据
                             </button>
                             <button
                               type="button"

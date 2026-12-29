@@ -5,6 +5,26 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.20.0] - 2026-12-29
+
+### 新增 / Added
+- **论文阅读背景主题引擎与暗夜插图真彩保护 / PDF Reading Background Theme Engine & Dark-Mode Figure Protection**：新增 5 套可持久化纸张背景（`跟随主题` / `纯净白` / `羊皮米 #f5efe0` / `护眼绿 #e6f2e8` / `暗夜 #1c1f26`），支持在 PDF 工具栏一键切换及在「设置 → 外观」配置。米色与护眼绿使用 `mix-blend-mode: multiply` 纸面染色保持文字锐利；暗夜模式采用校准深灰底与柔白字，并对 PaddleOCR 识别的 `figure` 插图自动叠加原始真彩图层防止医学/科研图表反色失真；「全文译」覆盖层与四色高亮同步适配全部背景色。
+- **面向普通用户的所见即所得富文本笔记 / WYSIWYG Rich-Text Notes Editor (Markdown-Backed)**：笔记面板默认升级为所见即所得富文本编辑器，提供直观排版工具栏（正文/H1/H2/H3、加粗、斜体、删除线、行内代码、无序/有序列表、引用、分割线、一键插入当前页码引用）与快捷键（`Cmd+B/I/E/1/2/3/S` 及 `# ` / `- ` / `> ` 空格自动排版）；底层仍无损读写标准 Markdown，自动隐藏并原样保留 YAML frontmatter，完整兼容 `[[双链]]`、`[p.N]` 跳页、LaTeX 公式、表格与相对路径插图，右上角保留低调的「源码」切换入口。
+- **统一缓存治理面板与 PDF 内存秒开缓存 / Unified Cache Governance & In-Memory PDF LRU Cache**：新增 `cache-manager.ts` 对封面缩略图 `thumbs/` 实施 250 张 / 40 MiB 磁盘 LRU 淘汰与孤儿清理；新增有界 4 篇 / 64 MiB 前端 PDF 内存 LRU 缓存实现近期论文零分片秒开；在「设置 → 常规」统一展示翻译、缩略图、期刊指标与内存 PDF 缓存占用，支持分类或一键清理，修改翻译提示词/模型时自动失效 L1 内存缓存。
+- **对话优先的统一 AI 研究工作台 / Chat-First Unified AI Research Workbench**：将左侧「AI 研究工作台」重构为多轮对话优先工作台，支持 0/1/多篇论文自由挂载、输入框内通过 `+ 技能` 或 `/` 直接触发所有研究技能，并提供可折叠「管理技能」抽屉新建或编辑自定义技能；阅读器右侧「AI 对话」输入框同步接入 `+ 技能` / `/` 技能选择器。
+
+### 优化 / Changed
+- **冷启动加速与代码精简 / Stale-While-Revalidate Cold Start & Bloat Cleanup**：已建索引的文库启动时直接从 SQLite 秒开渲染，`vault.rescan()` 与孤儿缩略图清理移至后台执行；移除已废弃的非 OCR 段落启发式代码、阅读页顶栏「AI 技能」下拉菜单与笔记面板空状态 AI 推荐提示。
+- **沉浸式默认单栏阅读、极简顶栏与可常驻翻译底栏 / Single-Column Default, Clean Reader Topbar & Auto-Dismiss Pinnable Dock**：打开论文默认以单栏 PDF 阅读展示，按需切换「单栏 / 双栏」；阅读页顶栏精简为仅保留「文库、论文标题、单栏/双栏、设置」，移除「编辑、删除、导入」及冗余折叠菜单；文库中的论文编辑操作统一更名为「编辑元数据」避免歧义；底部翻译栏默认点击空白处或外部区域自然收起，并新增「常驻」图钉按钮供按需锁定。
+
+### 修复 / Fixed
+- **修复自动更新中途被中断或并发写入时偶发 `node_modules`（如 `zod`）缺失的严重问题 / Fix Non-Atomic Auto-Update Swap Causing Missing `zod` After Reload**：
+  - 将 `src/server/updater.ts` 的更新暂存目录移至 `pluginRoot` 同分区，使用 O(1) 原子 `fs.renameSync` 交换 `node_modules` / `dist`，并将 `plugin.json` 与 `mcp_config.json` 调整为**最后**写入，彻底消除宿主监听到清单变更提前重启进程而截断 `node_modules` 拷贝的竞态窗口。
+  - 新增 `O_CREAT | O_EXCL` 跨进程更新锁（自动回收过期或已退出进程锁），以及更新前关键运行依赖（`zod`、`@modelcontextprotocol/sdk`、`pdfjs-dist`）完整性校验。
+  - 在 `scripts/package-release.mjs` 剔除 `zod/src` 下数百个无用 TypeScript 测试源码以加速解压，并新增隔离临时目录 `dist/server/index.js` 运行时导入冒烟检查。
+
+---
+
 ## [1.19.0] - 2026-12-29
 
 ### 新增 / Added

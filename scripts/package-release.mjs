@@ -79,12 +79,15 @@ try {
     }
   }
 
-  // 4b. Stability-safe pruning: remove ONLY verified non-runtime files (sourcemaps, .d.ts, unused pdfjs-dist browser bundles)
-  // Strictly preserves pdfjs-dist/legacy/build/, cmaps/, and standard_fonts/ for full CJK/PDF text fidelity.
+  // 4b. Stability-safe pruning: remove ONLY verified non-runtime files (sourcemaps, .d.ts, unused pdfjs-dist browser bundles, zod TS test sources)
+  // Strictly preserves pdfjs-dist/legacy/build/, cmaps/, standard_fonts/, and all runtime JS/CJS entrypoints.
   const pdfjsDst = path.join(nmDst, 'pdfjs-dist');
   for (const unusedSub of ['web', 'build', 'image_decoders', 'wasm', path.join('legacy', 'web'), path.join('legacy', 'image_decoders')]) {
     fs.rmSync(path.join(pdfjsDst, unusedSub), { recursive: true, force: true });
   }
+  // zod ships hundreds of unused TypeScript tests/benchmarks under zod/src; runtime uses index.js/v3/v4/v4-mini
+  fs.rmSync(path.join(nmDst, 'zod', 'src'), { recursive: true, force: true });
+
   const pruneNonRuntimeFiles = (dir) => {
     if (!fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -108,6 +111,37 @@ try {
   if (fs.existsSync(launcher)) {
     fs.chmodSync(launcher, 0o755);
   }
+
+  // 5b. Isolated self-contained runtime smoke test (runs inside os.tmpdir() with zero fallback to repo node_modules)
+  const requiredRuntimeFiles = [
+    'plugin.json',
+    'mcp_config.json',
+    'package.json',
+    'dist/server/index.js',
+    'dist/ui/index.html',
+    'node_modules/zod/package.json',
+    'node_modules/@modelcontextprotocol/sdk/package.json',
+    'node_modules/pdfjs-dist/package.json',
+  ];
+  for (const rel of requiredRuntimeFiles) {
+    if (!fs.existsSync(path.join(stageRoot, rel))) {
+      throw new Error(`Release bundle integrity check failed — missing ${rel}`);
+    }
+  }
+  execFileSync(
+    process.execPath,
+    [
+      '-e',
+      [
+        "const { z } = await import('zod');",
+        "if (typeof z?.string !== 'function') throw new Error('zod import failed');",
+        "await import('@modelcontextprotocol/sdk/server/mcp.js');",
+        "await import('./dist/server/pdf-extract.js');",
+        "await import('./dist/server/index.js');",
+      ].join(' '),
+    ],
+    { cwd: stageRoot, stdio: 'pipe' }
+  );
 
   // 6. Create tarball & SHA256SUMS.txt
   fs.rmSync(outDir, { recursive: true, force: true });

@@ -13,11 +13,13 @@ import {
 } from 'lucide-react';
 import type {
   AiEngineSummary,
+  CustomSkillRecord,
   NoteDocument,
   PaperChatMessage,
   PaperChatQuote,
   PaperChatThread,
   PaperRecord,
+  ResearchSkillId,
 } from '../../shared/types';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
 import { renderMarkdownWithLinksAndMath } from '../lib/markdown';
@@ -27,6 +29,7 @@ interface PaperChatPanelProps {
   currentPage: number;
   activeQuote: PaperChatQuote | null;
   focusNonce?: number;
+  skills?: CustomSkillRecord[];
   pendingRequest?: {
     question: string;
     quote?: PaperChatQuote;
@@ -40,6 +43,7 @@ interface PaperChatPanelProps {
   onJumpToPage: (page: number) => void;
   onInsertToNotes: (markdown: string) => Promise<void>;
   onSavedQaNote: (notePath: string) => void;
+  onLaunchSkill?: (skillId: ResearchSkillId, papers: PaperRecord[]) => void;
   onOpenAiEngineSettings: () => void;
   onToast: (msg: string) => void;
 }
@@ -49,6 +53,7 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
   currentPage,
   activeQuote,
   focusNonce,
+  skills = [],
   pendingRequest,
   onPendingRequestHandled,
   aiEngineSummary,
@@ -58,12 +63,14 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
   onJumpToPage,
   onInsertToNotes,
   onSavedQaNote,
+  onLaunchSkill,
   onOpenAiEngineSettings,
   onToast,
 }) => {
   const [messages, setMessages] = useState<PaperChatMessage[]>([]);
   const [loadingThread, setLoadingThread] = useState(true);
   const [input, setInput] = useState('');
+  const [showSkillPicker, setShowSkillPicker] = useState(false);
   const [sending, setSending] = useState(false);
   const [savingNote, setSavingNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -418,6 +425,58 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
           </div>
         )}
 
+        {(showSkillPicker || input.startsWith('/')) && skills.length > 0 && onLaunchSkill && (
+          <div className="composer-skill-popover">
+            <div className="composer-skill-popover-head">
+              <span>对当前论文运行科研技能</span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon btn-sm"
+                style={{ width: 20, height: 20 }}
+                onClick={() => {
+                  setShowSkillPicker(false);
+                  if (input.startsWith('/')) setInput('');
+                }}
+              >
+                <X size={11} />
+              </button>
+            </div>
+            <div className="composer-skill-list">
+              {skills
+                .filter((sk) => sk.minPapers <= 1)
+                .filter((sk) => {
+                  const q = input.startsWith('/') ? input.slice(1).trim().toLowerCase() : '';
+                  if (!q) return true;
+                  return (
+                    sk.titleZh.toLowerCase().includes(q) ||
+                    sk.id.toLowerCase().includes(q) ||
+                    sk.subtitleZh.toLowerCase().includes(q)
+                  );
+                })
+                .map((sk) => (
+                  <button
+                    key={sk.id}
+                    type="button"
+                    className="composer-skill-item"
+                    onClick={() => {
+                      setShowSkillPicker(false);
+                      if (input.startsWith('/')) setInput('');
+                      onLaunchSkill(sk.id, [paper]);
+                    }}
+                  >
+                    <Sparkles size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontWeight: 600, fontSize: 12 }}>{sk.titleZh}</div>
+                      <div style={{ fontSize: 11, color: 'var(--text-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {sk.subtitleZh}
+                      </div>
+                    </div>
+                  </button>
+                ))}
+            </div>
+          </div>
+        )}
+
         <form
           className="paper-chat-input-row"
           onSubmit={(e) => {
@@ -425,6 +484,17 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
             void sendQuestion(input);
           }}
         >
+          {skills.length > 0 && onLaunchSkill && (
+            <button
+              type="button"
+              className={`btn btn-sm ${showSkillPicker ? 'btn-primary' : 'btn-ghost'}`}
+              style={{ alignSelf: 'flex-end', height: 30, flexShrink: 0 }}
+              onClick={() => setShowSkillPicker((v) => !v)}
+              title="选择技能对当前论文执行（或输入 / 呼出）"
+            >
+              <Sparkles size={12} /> 技能
+            </button>
+          )}
           <textarea
             ref={textareaRef}
             className="textarea paper-chat-textarea"
@@ -435,12 +505,14 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void sendQuestion(input);
+              } else if (e.key === 'Escape') {
+                setShowSkillPicker(false);
               }
             }}
             placeholder={
               activeQuote
-                ? `围绕 p.${activeQuote.page} 选中内容提问…（Enter 发送）`
-                : `围绕当前第 ${currentPage} 页或整篇论文提问…（Enter 发送）`
+                ? `围绕 p.${activeQuote.page} 选中内容提问，或输入 / 选技能…`
+                : `围绕第 ${currentPage} 页提问，或输入 / 选技能…`
             }
           />
           <div className="paper-chat-send-col">

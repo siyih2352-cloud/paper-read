@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   BookOpen,
   CheckCircle2,
-  ChevronDown,
   Columns2,
   Download,
   ExternalLink,
@@ -14,14 +13,9 @@ import {
   Image,
   Loader2,
   MessageSquare,
-  MoreHorizontal,
-  Paperclip,
-  Pencil,
   Plus,
   Settings,
-  Sparkles,
   Square,
-  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -36,6 +30,7 @@ import type {
   PaperMark,
   PaperRecord,
   ParseJobStatus,
+  PdfPaperTheme,
   PublicPluginSettings,
   ResearchSkillId,
   SkillJobStatus,
@@ -63,7 +58,6 @@ import { DuplicatesModal } from './components/DuplicatesModal';
 import { MetadataModal } from './components/MetadataModal';
 import { SkillLauncherModal } from './components/SkillLauncherModal';
 import { SkillEditorModal } from './components/SkillEditorModal';
-import { RESEARCH_SKILLS } from '../shared/skills';
 
 export const App: React.FC = () => {
   const bridge = useMemo(() => new PaperReadHostBridge(), []);
@@ -105,7 +99,7 @@ export const App: React.FC = () => {
   const [activeLinkedNotePath, setActiveLinkedNotePath] = useState<string | null>(null);
   const [narrowTab, setNarrowTab] = useState<'pdf' | 'notes' | 'regions' | 'chat' | 'marks'>('pdf');
   const [splitRightTab, setSplitRightTab] = useState<'notes' | 'regions' | 'chat' | 'marks'>('notes');
-  const [splitEnabled, setSplitEnabled] = useState<boolean>(true);
+  const [splitEnabled, setSplitEnabled] = useState<boolean>(false);
   const [activeReaderPage, setActiveReaderPage] = useState<number>(1);
   const [activeReaderQuote, setActiveReaderQuote] = useState<PaperChatQuote | null>(null);
   const [chatFocusNonce, setChatFocusNonce] = useState(0);
@@ -144,14 +138,6 @@ export const App: React.FC = () => {
     open: boolean;
     skill?: CustomSkillRecord | null;
   }>({ open: false, skill: null });
-  const [showReaderSkillsMenu, setShowReaderSkillsMenu] = useState(false);
-  const [readerSkillsMenuPos, setReaderSkillsMenuPos] = useState<{ top: number; right: number }>({ top: 46, right: 10 });
-  const readerSkillsMenuRef = useRef<HTMLDivElement>(null);
-  const readerSkillsBtnRef = useRef<HTMLButtonElement>(null);
-  const [showTopbarMoreMenu, setShowTopbarMoreMenu] = useState(false);
-  const [topbarMoreMenuPos, setTopbarMoreMenuPos] = useState<{ top: number; right: number }>({ top: 46, right: 10 });
-  const topbarMoreMenuRef = useRef<HTMLDivElement>(null);
-  const topbarMoreBtnRef = useRef<HTMLButtonElement>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const pagePersistTimerRef = useRef<number | null>(null);
@@ -221,6 +207,18 @@ export const App: React.FC = () => {
       );
       bridge
         .callTool('app_update_settings', { themePreset: nextPreset })
+        .catch(() => {});
+    },
+    [bridge]
+  );
+
+  const handlePdfPaperThemeChange = useCallback(
+    (nextPaperTheme: PdfPaperTheme) => {
+      setSettings((prev) =>
+        prev ? { ...prev, pdfPaperTheme: nextPaperTheme } : prev
+      );
+      bridge
+        .callTool('app_update_settings', { pdfPaperTheme: nextPaperTheme })
         .catch(() => {});
     },
     [bridge]
@@ -606,37 +604,6 @@ export const App: React.FC = () => {
     if (document.body) document.body.scrollTop = 0;
   }, [view, activePaperId, activeNotePath]);
 
-  useEffect(() => {
-    if (!showReaderSkillsMenu && !showTopbarMoreMenu) return;
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (
-        showReaderSkillsMenu &&
-        !readerSkillsMenuRef.current?.contains(target) &&
-        !readerSkillsBtnRef.current?.contains(target)
-      ) {
-        setShowReaderSkillsMenu(false);
-      }
-      if (
-        showTopbarMoreMenu &&
-        !topbarMoreMenuRef.current?.contains(target) &&
-        !topbarMoreBtnRef.current?.contains(target)
-      ) {
-        setShowTopbarMoreMenu(false);
-      }
-    };
-    const onResize = () => {
-      setShowReaderSkillsMenu(false);
-      setShowTopbarMoreMenu(false);
-    };
-    document.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('resize', onResize);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('resize', onResize);
-    };
-  }, [showReaderSkillsMenu, showTopbarMoreMenu]);
-
   const openPaper = useCallback(
     (paperId: string, page?: number, markId?: string, regionId?: string) => {
       setActivePaperId(paperId);
@@ -645,8 +612,6 @@ export const App: React.FC = () => {
       setActiveReaderPage(page || 1);
       setActiveReaderQuote(null);
       setPendingChatRequest(null);
-      setShowReaderSkillsMenu(false);
-      setShowTopbarMoreMenu(false);
       setView('paper');
       setNarrowTab('pdf');
       if (page || markId || regionId) {
@@ -791,7 +756,6 @@ export const App: React.FC = () => {
 
   const handleLaunchSkill = useCallback(
     (skillId: ResearchSkillId, selectedPapers: PaperRecord[]) => {
-      setShowReaderSkillsMenu(false);
       setSkillModal({ skillId, papers: selectedPapers });
     },
     []
@@ -1012,8 +976,6 @@ export const App: React.FC = () => {
             <button
               className={`btn btn-ghost btn-sm${isWide ? '' : ' btn-icon'}`}
               onClick={() => {
-                setShowReaderSkillsMenu(false);
-                setShowTopbarMoreMenu(false);
                 setView('library');
                 refreshBootstrap(true);
               }}
@@ -1044,90 +1006,15 @@ export const App: React.FC = () => {
           </div>
 
           <div className="topbar-right">
-            {view === 'paper' && activePaper && (
-              <>
-                <button
-                  ref={readerSkillsBtnRef}
-                  className="btn btn-primary btn-sm"
-                  onClick={() => {
-                    setShowTopbarMoreMenu(false);
-                    setShowReaderSkillsMenu((prev) => {
-                      if (!prev) {
-                        const rect = readerSkillsBtnRef.current?.getBoundingClientRect();
-                        if (rect) {
-                          setReaderSkillsMenuPos({
-                            top: Math.round(rect.bottom + 6),
-                            right: Math.max(8, Math.round(window.innerWidth - rect.right)),
-                          });
-                        }
-                      }
-                      return !prev;
-                    });
-                  }}
-                  title="对当前论文运行 AI 科研技能"
-                >
-                  <Sparkles size={12} />
-                  AI 技能
-                  <ChevronDown size={12} />
-                </button>
-
-                {isWide ? (
-                  <>
-                    <button
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => setEditingMetaPaper(activePaper)}
-                      title="编辑元数据 / 标签 / 补挂 PDF"
-                    >
-                      <Pencil size={13} /> 编辑
-                    </button>
-                    <button
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => handleTrashPaper(activePaper)}
-                      title="移入回收站"
-                    >
-                      <Trash2 size={13} /> 删除
-                    </button>
-                    <button
-                      className={`btn btn-sm ${splitEnabled ? 'btn-primary' : 'btn-ghost'}`}
-                      onClick={() => setSplitEnabled((v) => !v)}
-                      title="切换 PDF + 侧栏左右双栏"
-                    >
-                      <Columns2 size={13} />
-                      {splitEnabled ? '双栏' : '单栏'}
-                    </button>
-                    <button
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => setShowImport(true)}
-                      title="导入论文"
-                    >
-                      <Plus size={14} /> 导入
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    ref={topbarMoreBtnRef}
-                    className="btn btn-ghost btn-icon btn-sm"
-                    onClick={() => {
-                      setShowReaderSkillsMenu(false);
-                      setShowTopbarMoreMenu((prev) => {
-                        if (!prev) {
-                          const rect = topbarMoreBtnRef.current?.getBoundingClientRect();
-                          if (rect) {
-                            setTopbarMoreMenuPos({
-                              top: Math.round(rect.bottom + 6),
-                              right: Math.max(8, Math.round(window.innerWidth - rect.right)),
-                            });
-                          }
-                        }
-                        return !prev;
-                      });
-                    }}
-                    title="更多操作"
-                  >
-                    <MoreHorizontal size={14} />
-                  </button>
-                )}
-              </>
+            {view === 'paper' && activePaper && isWide && (
+              <button
+                className={`btn btn-sm ${splitEnabled ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setSplitEnabled((v) => !v)}
+                title="切换单栏沉浸阅读与左右双栏（笔记 / 表图 / AI 对话）"
+              >
+                <Columns2 size={13} />
+                {splitEnabled ? '双栏' : '单栏'}
+              </button>
             )}
             {view !== 'paper' && (
               <button
@@ -1142,8 +1029,6 @@ export const App: React.FC = () => {
             <button
               className={`btn btn-ghost btn-sm${isWide ? '' : ' btn-icon'}`}
               onClick={() => {
-                setShowReaderSkillsMenu(false);
-                setShowTopbarMoreMenu(false);
                 setSettingsTab('general');
                 setShowSettings(true);
               }}
@@ -1298,6 +1183,7 @@ export const App: React.FC = () => {
             allTags={allTags}
             notes={notes}
             skills={skills}
+            aiEngineSummary={aiEngineSummary}
             vaultPath={settings?.vaultPath || '~/PaperRead'}
             agenteroCatalogDetected={agenteroCatalogDetected}
             trashCount={trashCount}
@@ -1319,6 +1205,10 @@ export const App: React.FC = () => {
               setSettingsTab('general');
               setShowSettings(true);
             }}
+            onOpenAiEngineSettings={() => {
+              setSettingsTab('ai_engine');
+              setShowSettings(true);
+            }}
             onOpenTrash={() => setShowTrash(true)}
             onOpenDuplicates={() => setShowDuplicates(true)}
             onEditMetadata={(p) => setEditingMetaPaper(p)}
@@ -1334,6 +1224,7 @@ export const App: React.FC = () => {
               await refreshBootstrap(true);
               showToast(msg);
             }}
+            onToast={showToast}
           />
         ) : view === 'vault_note' && activeNotePath ? (
           <div key={activeNotePath} className="side-pane full-width view-enter">
@@ -1347,7 +1238,6 @@ export const App: React.FC = () => {
               onOpenPaper={(pid, page, markId) => openPaper(pid, page, markId)}
               onOpenVaultNote={openVaultNote}
               onNotesChanged={() => refreshBootstrap(true)}
-              onLaunchSkill={handleLaunchSkill}
               onToast={showToast}
             />
           </div>
@@ -1364,6 +1254,13 @@ export const App: React.FC = () => {
               bilibiliModel={
                 settings?.translation?.bilibiliModel || 'Index-Translate-35B-A3B'
               }
+              translationSettingsKey={`${settings?.translation?.provider || ''}|${
+                settings?.translation?.bilibiliModel || ''
+              }|${settings?.translation?.openai?.model || ''}|${
+                settings?.translation?.customPrompt || ''
+              }`}
+              pdfPaperTheme={settings?.pdfPaperTheme || 'auto'}
+              onPdfPaperThemeChange={handlePdfPaperThemeChange}
               translationFontSize={settings?.translationFontSize ?? 14}
               hidden={!showSplit && narrowTab !== 'pdf'}
               bridge={bridge}
@@ -1471,6 +1368,7 @@ export const App: React.FC = () => {
                   {(showSplit ? splitRightTab : narrowTab) === 'notes' ? (
                     <NotesPanel
                       paper={activePaper}
+                      currentPage={activeReaderPage}
                       pdfDoc={pdfDoc}
                       layout={layout}
                       initialLinkedNotePath={activeLinkedNotePath}
@@ -1495,7 +1393,6 @@ export const App: React.FC = () => {
                         );
                       }}
                       onNotesChanged={() => refreshBootstrap(true)}
-                      onLaunchSkill={handleLaunchSkill}
                       onToast={showToast}
                     />
                   ) : (showSplit ? splitRightTab : narrowTab) === 'regions' ? (
@@ -1528,8 +1425,10 @@ export const App: React.FC = () => {
                       pendingRequest={pendingChatRequest}
                       onPendingRequestHandled={handlePendingChatHandled}
                       aiEngineSummary={aiEngineSummary}
+                      skills={skills}
                       bridge={bridge}
                       caps={caps}
+                      onLaunchSkill={handleLaunchSkill}
                       onClearActiveQuote={() => setActiveReaderQuote(null)}
                       onJumpToPage={(page) => {
                         if (!showSplit) setNarrowTab('pdf');
@@ -1617,6 +1516,7 @@ export const App: React.FC = () => {
           bridge={bridge}
           onClose={() => setShowSettings(false)}
           onThemePresetChange={handleThemePresetChange}
+          onPdfPaperThemeChange={handlePdfPaperThemeChange}
           onTitleDisplayModeChange={handleTitleDisplayModeChange}
           onUiFontSizeChange={handleUiFontSizeChange}
           onTranslationFontSizeChange={handleTranslationFontSizeChange}
@@ -1786,99 +1686,6 @@ export const App: React.FC = () => {
               </div>
             );
           })}
-        </div>
-      )}
-
-      {view === 'paper' && activePaper && showReaderSkillsMenu && (
-        <div
-          ref={readerSkillsMenuRef}
-          className="reader-skills-menu"
-          style={{
-            top: readerSkillsMenuPos.top,
-            right: readerSkillsMenuPos.right,
-          }}
-        >
-          {(skills.length > 0 ? skills : RESEARCH_SKILLS).map((sk) => (
-            <button
-              key={sk.id}
-              type="button"
-              className="reader-skills-menu-item"
-              onClick={() => handleLaunchSkill(sk.id, [activePaper])}
-            >
-              <span className="reader-skills-menu-title">
-                {sk.titleZh}
-                {'source' in sk && sk.source === 'custom' && (
-                  <span className="badge badge-done" style={{ marginLeft: 6 }}>
-                    自定义
-                  </span>
-                )}
-              </span>
-              <span className="reader-skills-menu-sub">{sk.subtitleZh}</span>
-            </button>
-          ))}
-          {caps.canUpdateContext && (
-            <>
-              <div className="reader-skills-menu-divider" />
-              <button
-                type="button"
-                className="reader-skills-menu-item"
-                onClick={() => {
-                  setShowReaderSkillsMenu(false);
-                  void handleAttachPapersContext([activePaper]);
-                }}
-              >
-                <span
-                  className="reader-skills-menu-title"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                >
-                  <Paperclip size={11} /> 挂载到对话上下文
-                </span>
-              </button>
-            </>
-          )}
-        </div>
-      )}
-
-      {view === 'paper' && activePaper && showTopbarMoreMenu && (
-        <div
-          ref={topbarMoreMenuRef}
-          className="topbar-more-menu"
-          style={{
-            top: topbarMoreMenuPos.top,
-            right: topbarMoreMenuPos.right,
-          }}
-        >
-          <button
-            type="button"
-            className="topbar-more-item"
-            onClick={() => {
-              setShowTopbarMoreMenu(false);
-              setEditingMetaPaper(activePaper);
-            }}
-          >
-            <Pencil size={13} /> 编辑元数据
-          </button>
-          <button
-            type="button"
-            className="topbar-more-item"
-            onClick={() => {
-              setShowTopbarMoreMenu(false);
-              setShowImport(true);
-            }}
-          >
-            <Plus size={13} /> 导入论文
-          </button>
-          <div className="reader-skills-menu-divider" />
-          <button
-            type="button"
-            className="topbar-more-item danger"
-            onClick={() => {
-              setShowTopbarMoreMenu(false);
-              void handleTrashPaper(activePaper);
-            }}
-          >
-            <Trash2 size={13} /> 移入回收站
-          </button>
         </div>
       )}
 

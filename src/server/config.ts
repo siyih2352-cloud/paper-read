@@ -6,6 +6,7 @@ import type {
   BilibiliTranslateModel,
   CliEngineKind,
   LibraryViewMode,
+  PdfPaperTheme,
   PluginSettings,
   PublicPluginSettings,
   ThemePreset,
@@ -39,6 +40,20 @@ function normalizeThemePreset(val: unknown): ThemePreset {
   return typeof val === 'string' && VALID_THEME_PRESETS.has(val as ThemePreset)
     ? (val as ThemePreset)
     : 'default';
+}
+
+const VALID_PDF_PAPER_THEMES: ReadonlySet<PdfPaperTheme> = new Set([
+  'auto',
+  'white',
+  'beige',
+  'green',
+  'dark',
+]);
+
+function normalizePdfPaperTheme(val: unknown): PdfPaperTheme {
+  return typeof val === 'string' && VALID_PDF_PAPER_THEMES.has(val as PdfPaperTheme)
+    ? (val as PdfPaperTheme)
+    : 'auto';
 }
 
 export const DEFAULT_VAULT_DIR = path.join(os.homedir(), 'PaperRead');
@@ -105,6 +120,7 @@ export function getDefaultSettings(): PluginSettings {
     libraryViewMode: 'cards',
     titleDisplayMode: 'original',
     themePreset: 'default',
+    pdfPaperTheme: 'auto',
     autoTagOnImport: true,
   };
 }
@@ -250,6 +266,7 @@ export class ConfigStore {
           ? s.titleDisplayMode
           : 'original',
       themePreset: normalizeThemePreset(s.themePreset),
+      pdfPaperTheme: normalizePdfPaperTheme(s.pdfPaperTheme),
       autoTagOnImport: s.autoTagOnImport !== false,
       lastOpenedPaperId: s.lastOpenedPaperId,
       lastOpenedPage: s.lastOpenedPage,
@@ -313,6 +330,7 @@ export class ConfigStore {
     libraryViewMode?: LibraryViewMode;
     titleDisplayMode?: TitleDisplayMode;
     themePreset?: ThemePreset;
+    pdfPaperTheme?: PdfPaperTheme;
     autoTagOnImport?: boolean;
     lastOpenedPaperId?: string;
     lastOpenedPage?: number;
@@ -396,6 +414,10 @@ export class ConfigStore {
         patch.themePreset !== undefined
           ? normalizeThemePreset(patch.themePreset)
           : normalizeThemePreset(cur.themePreset),
+      pdfPaperTheme:
+        patch.pdfPaperTheme !== undefined
+          ? normalizePdfPaperTheme(patch.pdfPaperTheme)
+          : normalizePdfPaperTheme(cur.pdfPaperTheme),
       autoTagOnImport:
         patch.autoTagOnImport !== undefined
           ? Boolean(patch.autoTagOnImport)

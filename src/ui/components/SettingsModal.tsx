@@ -24,13 +24,17 @@ import {
   type CliEngineKind,
   type CliInstallJobStatus,
   type JournalMetrics,
+  type PdfPaperTheme,
   type PublicPluginSettings,
   type ThemePreset,
   type TitleDisplayMode,
   type TranslateResult,
   type TranslationCacheStats,
+  type UnifiedCacheOverview,
   type UpdateStatus,
 } from '../../shared/types';
+import { clearPdfMemoryCache, getPdfMemoryCacheStats } from '../lib/pdfCache';
+import { clearMemoryThumbCache } from '../lib/pdfThumb';
 import type { PaperReadHostBridge } from '../lib/mcp';
 import { THEME_PRESETS } from '../lib/themes';
 
@@ -43,6 +47,7 @@ interface SettingsModalProps {
   onClose: () => void;
   onSaved: (next: PublicPluginSettings, engineSummary?: AiEngineSummary) => void;
   onThemePresetChange?: (preset: ThemePreset) => void;
+  onPdfPaperThemeChange?: (paperTheme: PdfPaperTheme) => void;
   onTitleDisplayModeChange?: (mode: TitleDisplayMode) => void;
   onUiFontSizeChange?: (size: number) => void;
   onTranslationFontSizeChange?: (size: number) => void;
@@ -80,6 +85,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSaved,
   onThemePresetChange,
+  onPdfPaperThemeChange,
   onTitleDisplayModeChange,
   onUiFontSizeChange,
   onTranslationFontSizeChange,
@@ -95,6 +101,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Appearance (live preview + immediate persist)
   const [themePreset, setThemePreset] = useState<ThemePreset>(
     settings.themePreset || 'default'
+  );
+  const [pdfPaperTheme, setPdfPaperTheme] = useState<PdfPaperTheme>(
+    settings.pdfPaperTheme || 'auto'
   );
   const [titleDisplayMode, setTitleDisplayMode] = useState<TitleDisplayMode>(
     settings.titleDisplayMode || 'original'
@@ -203,12 +212,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
   const [cacheStats, setCacheStats] = useState<TranslationCacheStats | null>(null);
+  const [cacheOverview, setCacheOverview] = useState<UnifiedCacheOverview | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
+  const [cacheActionMsg, setCacheActionMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const loadUnifiedCacheOverview = async () => {
+    try {
+      const res = await bridge.callTool<{ overview: UnifiedCacheOverview }>(
+        'app_get_cache_overview',
+        {}
+      );
+      if (res?.overview) {
+        setCacheOverview(res.overview);
+        setCacheStats(res.overview.translation);
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     if (activeTab !== 'general') return;
     let cancelled = false;
+    void loadUnifiedCacheOverview();
     bridge
       .callTool<{ status: UpdateStatus }>('app_get_update_status', {})
       .then((res) => {
@@ -225,16 +252,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   useEffect(() => {
     if (activeTab !== 'translation') return;
-    let cancelled = false;
-    bridge
-      .callTool<{ stats: TranslationCacheStats }>('app_get_translation_cache_stats', {})
-      .then((res) => {
-        if (!cancelled && res?.stats) setCacheStats(res.stats);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
+    void loadUnifiedCacheOverview();
   }, [activeTab, bridge]);
 
   const refreshCliDetection = async () => {
@@ -421,20 +439,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleClearTranslationCache = async () => {
+  const handleClearUnifiedCache = async (
+    scope: 'all' | 'translation' | 'thumbnails' | 'easyscholar'
+  ) => {
     setClearingCache(true);
+    setCacheActionMsg(null);
     try {
       const res = await bridge.callTool<{
         clearedCount: number;
-        stats: TranslationCacheStats;
-      }>('app_clear_translation_cache', {});
-      if (res?.stats) setCacheStats(res.stats);
-      setTestResult(`已清空 ${res?.clearedCount ?? 0} 条缓存`);
+        overview: UnifiedCacheOverview;
+      }>('app_clear_cache', { scope });
+      if (scope === 'all' || scope === 'thumbnails') {
+        clearMemoryThumbCache();
+      }
+      if (scope === 'all') {
+        clearPdfMemoryCache();
+      }
+      if (res?.overview) {
+        setCacheOverview(res.overview);
+        setCacheStats(res.overview.translation);
+      }
+      const label =
+        scope === 'all'
+          ? '全部缓存'
+          : scope === 'translation'
+            ? '译文缓存'
+            : scope === 'thumbnails'
+              ? '封面缩略图'
+              : '期刊指标缓存';
+      const msg = `已清理${label}（${res?.clearedCount ?? 0} 项）`;
+      setCacheActionMsg(msg);
+      if (scope === 'translation') setTestResult(msg);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setClearingCache(false);
     }
+  };
+
+  const handleClearTranslationCache = async () => {
+    await handleClearUnifiedCache('translation');
   };
 
   const handleTestTranslate = async () => {
@@ -536,6 +580,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         defaultTopic,
         autoTagOnImport,
         themePreset,
+        pdfPaperTheme,
         titleDisplayMode,
         uiFontSize,
         translationFontSize,
@@ -750,6 +795,78 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   )}
                 </div>
+
+                <div className="settings-card">
+                  <div className="settings-card-head">
+                    <span>统一缓存管理</span>
+                    <span className="badge">
+                      {cacheOverview
+                        ? `${(
+                            (cacheOverview.totalBytes + getPdfMemoryCacheStats().bytes) /
+                            (1024 * 1024)
+                          ).toFixed(2)} MB`
+                        : '读取中…'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 11.5 }}>
+                    <div className="settings-switch-row">
+                      <span style={{ color: 'var(--text-2)' }}>
+                        译文缓存：{cacheOverview ? `${cacheOverview.translation.count} 条 · ${(cacheOverview.translation.approxBytes / 1024).toFixed(1)} KB` : '…'}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={clearingCache || !cacheOverview || cacheOverview.translation.count === 0}
+                        onClick={() => handleClearUnifiedCache('translation')}
+                      >
+                        清理
+                      </button>
+                    </div>
+                    <div className="settings-switch-row">
+                      <span style={{ color: 'var(--text-2)' }}>
+                        封面缩略图（上限 40 MB）：{cacheOverview ? `${cacheOverview.thumbnails.count} 张 · ${(cacheOverview.thumbnails.bytes / 1024).toFixed(1)} KB` : '…'}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={clearingCache || !cacheOverview || cacheOverview.thumbnails.count === 0}
+                        onClick={() => handleClearUnifiedCache('thumbnails')}
+                      >
+                        清理
+                      </button>
+                    </div>
+                    <div className="settings-switch-row">
+                      <span style={{ color: 'var(--text-2)' }}>
+                        期刊指标缓存：{cacheOverview ? `${cacheOverview.easyscholar.count} 条 · ${(cacheOverview.easyscholar.bytes / 1024).toFixed(1)} KB` : '…'}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={clearingCache || !cacheOverview || cacheOverview.easyscholar.count === 0}
+                        onClick={() => handleClearUnifiedCache('easyscholar')}
+                      >
+                        清理
+                      </button>
+                    </div>
+                    <div className="settings-switch-row">
+                      <span style={{ color: 'var(--text-2)' }}>
+                        近期内存 PDF（秒开缓存）：{getPdfMemoryCacheStats().count} 篇 · {(getPdfMemoryCacheStats().bytes / (1024 * 1024)).toFixed(1)} MB
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={clearingCache}
+                        onClick={() => handleClearUnifiedCache('all')}
+                      >
+                        {clearingCache ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
+                        一键清空全部
+                      </button>
+                    </div>
+                    {cacheActionMsg && (
+                      <div style={{ color: 'var(--success)', fontSize: 11 }}>{cacheActionMsg}</div>
+                    )}
+                  </div>
+                </div>
               </>
             )}
 
@@ -946,6 +1063,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           onClick={() => {
                             setTitleDisplayMode(mode);
                             onTitleDisplayModeChange?.(mode);
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="settings-switch-row">
+                    <span>论文阅读纸面背景</span>
+                    <div className="segmented">
+                      {(
+                        [
+                          ['auto', '跟随主题'],
+                          ['white', '纯净白'],
+                          ['beige', '羊皮米'],
+                          ['green', '护眼绿'],
+                          ['dark', '暗夜'],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className={pdfPaperTheme === mode ? 'active' : ''}
+                          onClick={() => {
+                            setPdfPaperTheme(mode);
+                            onPdfPaperThemeChange?.(mode);
                           }}
                         >
                           {label}

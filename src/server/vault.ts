@@ -675,6 +675,17 @@ export class VaultEngine {
     }
   }
 
+  hasIndexedPapers(): boolean {
+    try {
+      const row = this.db.prepare('SELECT 1 AS ok FROM papers LIMIT 1').get() as
+        | { ok?: number }
+        | undefined;
+      return Boolean(row?.ok);
+    } catch {
+      return false;
+    }
+  }
+
   async rescan(): Promise<{
     papersIndexed: number;
     papersTotal: number;

@@ -1408,9 +1408,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       <span className="page-cite-chip">
                         {hit.sourceType === 'pdf_page'
                           ? `PDF · p.${hit.pageNum}`
-                          : hit.sourceType === 'mark'
-                            ? `批注 · p.${hit.pageNum}`
-                            : '笔记'}
+                          : hit.sourceType === 'overlay_zh'
+                            ? `全文译 · p.${hit.pageNum}`
+                            : hit.sourceType === 'mark'
+                              ? `批注 · p.${hit.pageNum}`
+                              : '笔记'}
                       </span>
                     </div>
                     <div className="search-hit-snippet">{hit.snippet}</div>

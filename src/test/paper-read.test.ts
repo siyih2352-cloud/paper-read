@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -64,6 +65,16 @@ import {
   askPaperChat,
   saveChatAsQaNote,
 } from '../server/paper-chat.js';
+import {
+  hashOverlaySourceText,
+  splitTranslationAcrossBoxes,
+} from '../shared/overlay-hash.js';
+import {
+  buildLogicalOverlayUnits,
+  estimateInitialOverlayTypography,
+  extractPageOverlaySlices,
+  type RawPageTextSpan,
+} from '../shared/overlay-layout.js';
 
 function createSampleTwoPagePdf(
   page1Content: string,
@@ -2031,6 +2042,635 @@ test('v1.17.0: lean open_paper trajectory, read_paper_pages cap/dedup & persiste
     } catch {
       // already closed
     }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Full-text PDF overlay layout engine: hybrid 2-column XY-Cut, 5 scientific guardrails, stitching & proportional CJK split', () => {
+  let idSeq = 1;
+  const mkSpan = (
+    text: string,
+    x: number,
+    y: number,
+    w: number,
+    h = 0.013,
+    isRotated = false
+  ): RawPageTextSpan => ({
+    id: idSeq++,
+    text,
+    x,
+    y,
+    w,
+    h,
+    isRotated,
+  });
+
+  // 1. Page 1: running header/footer, rotated margin watermark, spanning Title + Author boilerplate + Abstract, and 2-column body with cross-column continuation
+  const p1Spans: RawPageTextSpan[] = [
+    // Running header & rotated margin watermark -> skipped
+    mkSpan('Circulation Research | Vol 138 | December 2026', 0.08, 0.024, 0.42, 0.011),
+    mkSpan('Downloaded from ahajournals.org at SCMC on Dec 29, 2026', 0.965, 0.35, 0.014, 0.32, true),
+    // Spanning Paper Title -> kept as heading
+    mkSpan(
+      'Chemerin-CMKLR1 Signaling Drives Coronary Artery Aneurysm Remodeling in Kawasaki Disease',
+      0.08,
+      0.085,
+      0.84,
+      0.022
+    ),
+    // Author roster & correspondence email -> skipped as frontmatter boilerplate
+    mkSpan('Xiaomin He 1,2*, Wenhao Zhao 1, Mei Lin 2,3, David Chen 3', 0.12, 0.132, 0.72, 0.012),
+    mkSpan('Correspondence: hexiaomin@scmc.edu.cn', 0.12, 0.155, 0.45, 0.011),
+    // Spanning Abstract -> kept as paragraph
+    mkSpan('Abstract', 0.08, 0.19, 0.12, 0.016),
+    mkSpan(
+      'Background: Coronary artery aneurysms remain the most severe cardiovascular complication in pediatric patients with acute Kawasaki disease.',
+      0.08,
+      0.218,
+      0.84,
+      0.013
+    ),
+    mkSpan(
+      'We investigated whether circulating chemerin and kynurenine pathway metabolites predict aneurysm progression during pressure overload.',
+      0.08,
+      0.236,
+      0.82,
+      0.013
+    ),
+    // Two-column Introduction (Left col x=0.08..0.46, Right col x=0.54..0.92)
+    mkSpan('1. Introduction', 0.08, 0.31, 0.22, 0.016),
+    mkSpan('Kawasaki disease is an acute systemic vasculitis affecting young children.', 0.08, 0.345, 0.38, 0.013),
+    mkSpan('Persistent vascular inflammation leads to medial elastin breakdown.', 0.08, 0.364, 0.37, 0.013),
+    mkSpan('Recent transcriptomic studies showed that macrophage activation was', 0.08, 0.405, 0.38, 0.013),
+    mkSpan('closely regulated by adipokine receptors in vascular smooth muscle,', 0.08, 0.424, 0.38, 0.013),
+    mkSpan('and clinical progression of giant coronary aneurysms was strongly associated with', 0.08, 0.443, 0.38, 0.013),
+    // Right column top continues the left column's unfinished sentence!
+    mkSpan('elevated plasma chemerin levels and CMKLR1 upregulation in acute lesions [12].', 0.54, 0.345, 0.38, 0.013),
+    mkSpan('Furthermore, blocking CMKLR1 attenuated vascular wall dilation in mice.', 0.54, 0.364, 0.37, 0.013),
+    mkSpan('In addition, metabolic profiling revealed that tryptophan catabolism via IDO1', 0.54, 0.405, 0.38, 0.013),
+    mkSpan('accelerated kynurenine accumulation in coronary endothelial cells during', 0.54, 0.424, 0.38, 0.013),
+    // Running footer page number -> skipped
+    mkSpan('142', 0.49, 0.968, 0.025, 0.011),
+  ];
+
+  const p1Res = extractPageOverlaySlices({ pageNum: 1, spans: p1Spans });
+  assert.equal(p1Res.layoutSource, 'local');
+  assert.equal(p1Res.columns.length, 2);
+
+  const p1Texts = p1Res.slices.map((s) => s.sourceText);
+  // Header, watermark, author roster, email, and footer must be excluded
+  assert.equal(p1Texts.some((t) => t.includes('Circulation Research')), false);
+  assert.equal(p1Texts.some((t) => t.includes('Downloaded from')), false);
+  assert.equal(p1Texts.some((t) => t.includes('hexiaomin@scmc.edu.cn')), false);
+  assert.equal(p1Texts.some((t) => t.includes('Wenhao Zhao')), false);
+  assert.equal(p1Texts.some((t) => t === '142'), false);
+  // Paper Title, Abstract, Section Heading, and 2-column body paragraphs must be retained
+  assert.equal(
+    p1Res.slices.some(
+      (s) => s.kind === 'heading' && s.sourceText.includes('Chemerin-CMKLR1 Signaling')
+    ),
+    true
+  );
+  assert.equal(
+    p1Res.slices.some(
+      (s) => s.kind === 'paragraph' && s.sourceText.includes('Coronary artery aneurysms remain')
+    ),
+    true
+  );
+  // Same-page cross-column continuation must be linked
+  const col1Tail = p1Res.slices.find((s) =>
+    s.sourceText.includes('strongly associated with')
+  );
+  const col2Head = p1Res.slices.find((s) =>
+    s.sourceText.includes('elevated plasma chemerin levels')
+  );
+  assert.ok(col1Tail && col2Head);
+  assert.equal(col1Tail.continuedToId, col2Head.id);
+  assert.equal(col2Head.continuedFromId, col1Tail.id);
+
+  // 2. Page 2: cross-page continuation from Page 1 + Figure internal labels + Table 1 cells + Formula + Captions
+  const p2Spans: RawPageTextSpan[] = [
+    // First body paragraph continues Page 1's unfinished "during" sentence!
+    mkSpan('sustained hemodynamic pressure overload in juvenile murine models [15].', 0.08, 0.08, 0.38, 0.013),
+    mkSpan('These findings motivated a prospective validation cohort at our center.', 0.08, 0.099, 0.38, 0.013),
+    // Embedded Figure 1 internal labels (inside visualBox x=0.08..0.46, y=0.15..0.38) -> skipped
+    mkSpan('Survival (%)', 0.09, 0.18, 0.09, 0.011),
+    mkSpan('WT (n=15)', 0.25, 0.21, 0.08, 0.011),
+    mkSpan('Cmklr1-/- (n=15)', 0.25, 0.23, 0.11, 0.011),
+    mkSpan('p = 0.0018', 0.31, 0.28, 0.08, 0.011),
+    // Figure 1 Caption -> kept as caption!
+    mkSpan(
+      'Figure 1. Kaplan-Meier survival curves and coronary luminal diameter in WT versus Cmklr1-knockout mice.',
+      0.08,
+      0.405,
+      0.38,
+      0.012
+    ),
+    // Standalone display formula -> skipped
+    mkSpan('Z = (D_obs - D_pred) / SD_BSA   (1)', 0.12, 0.48, 0.30, 0.013),
+    // Normal Results paragraph in left column -> kept
+    mkSpan('2. Results', 0.08, 0.54, 0.16, 0.016),
+    mkSpan('Among 240 enrolled children, 42 developed medium-to-giant aneurysms.', 0.08, 0.575, 0.38, 0.013),
+    mkSpan('Multivariable regression confirmed chemerin as an independent predictor.', 0.08, 0.594, 0.38, 0.013),
+    // Right column: Table 1 Caption (kept!) + 3-column wide-gap statistical Table rows (skipped!)
+    mkSpan(
+      'Table 1. Baseline clinical and echocardiographic parameters of enrolled Kawasaki disease patients.',
+      0.54,
+      0.08,
+      0.38,
+      0.012
+    ),
+    // Table row 1 (4 wide-gapped cells)
+    mkSpan('Variable', 0.54, 0.13, 0.07, 0.011),
+    mkSpan('Non-CAA', 0.66, 0.13, 0.07, 0.011),
+    mkSpan('CAA', 0.78, 0.13, 0.05, 0.011),
+    mkSpan('P value', 0.87, 0.13, 0.05, 0.011),
+    // Table row 2
+    mkSpan('Age (yr)', 0.54, 0.155, 0.07, 0.011),
+    mkSpan('3.4 ± 1.5', 0.66, 0.155, 0.07, 0.011),
+    mkSpan('2.1 ± 1.1', 0.78, 0.155, 0.06, 0.011),
+    mkSpan('< 0.001', 0.87, 0.155, 0.05, 0.011),
+    // Table row 3
+    mkSpan('Male, n (%)', 0.54, 0.18, 0.08, 0.011),
+    mkSpan('112 (56.6%)', 0.66, 0.18, 0.08, 0.011),
+    mkSpan('31 (73.8%)', 0.78, 0.18, 0.07, 0.011),
+    mkSpan('0.038', 0.87, 0.18, 0.04, 0.011),
+    // Normal right-column prose below table -> kept
+    mkSpan('Patients in the aneurysm group exhibited higher serum chemerin at admission.', 0.54, 0.28, 0.38, 0.013),
+    mkSpan('Receiver operating characteristic analysis yielded an AUC of 0.87.', 0.54, 0.299, 0.37, 0.013),
+  ];
+
+  const p2Res = extractPageOverlaySlices({
+    pageNum: 2,
+    spans: p2Spans,
+    visualBoxes: [{ x: 0.08, y: 0.15, w: 0.38, h: 0.23 }],
+  });
+  const p2Texts = p2Res.slices.map((s) => s.sourceText);
+
+  // Figure internals, Table 1 cells, and Equation (1) must all be skipped
+  assert.equal(p2Texts.some((t) => t.includes('Survival (%)')), false);
+  assert.equal(p2Texts.some((t) => t.includes('Cmklr1-/- (n=15)')), false);
+  assert.equal(p2Texts.some((t) => t.includes('3.4 ± 1.5')), false);
+  assert.equal(p2Texts.some((t) => t.includes('112 (56.6%)')), false);
+  assert.equal(p2Texts.some((t) => t.includes('D_obs - D_pred')), false);
+  // Figure 1 Caption, Table 1 Caption, and Results paragraphs must be kept
+  assert.equal(
+    p2Res.slices.some((s) => s.kind === 'caption' && s.sourceText.startsWith('Figure 1.')),
+    true
+  );
+  assert.equal(
+    p2Res.slices.some((s) => s.kind === 'caption' && s.sourceText.startsWith('Table 1.')),
+    true
+  );
+  assert.equal(
+    p2Res.slices.some((s) => s.sourceText.includes('Among 240 enrolled children')),
+    true
+  );
+
+  // Verify cross-column AND cross-page logical stitching across Page 1 -> Page 2
+  const logicalUnits = buildLogicalOverlayUnits([p1Res, p2Res]);
+  const crossPageUnit = logicalUnits.find(
+    (u) =>
+      u.text.includes('kynurenine accumulation in coronary endothelial cells during') &&
+      u.text.includes('sustained hemodynamic pressure overload')
+  );
+  assert.ok(crossPageUnit, 'Expected Page 1 -> Page 2 split paragraph to stitch');
+  assert.equal(crossPageUnit.slices.length, 2);
+  assert.equal(crossPageUnit.slices[0].page, 1);
+  assert.equal(crossPageUnit.slices[1].page, 2);
+
+  // 3. Page 3: References State Machine + Appendix resumption
+  const p3Spans: RawPageTextSpan[] = [
+    mkSpan('In conclusion, targeting CMKLR1 offers a promising therapeutic strategy.', 0.08, 0.08, 0.84, 0.013),
+    mkSpan('References', 0.08, 0.14, 0.18, 0.016),
+    mkSpan('[1] He X, Zhao W, et al. Chemerin in pediatric vasculitis. Circulation. 2025;151:210-224.', 0.08, 0.18, 0.84, 0.012),
+    mkSpan('[2] McCrindle BW, et al. Diagnosis and management of Kawasaki disease. Circulation. 2017;135:e927-e999.', 0.08, 0.22, 0.84, 0.012),
+    mkSpan('Appendix A. Supplementary Experimental Procedures', 0.08, 0.30, 0.56, 0.016),
+    mkSpan('Coronary tissues were fixed in 4% paraformaldehyde and stained with Elastica van Gieson.', 0.08, 0.34, 0.84, 0.013),
+  ];
+  const p3Res = extractPageOverlaySlices({ pageNum: 3, spans: p3Spans });
+  const p3Texts = p3Res.slices.map((s) => s.sourceText);
+  assert.equal(p3Texts.some((t) => t.includes('In conclusion, targeting CMKLR1')), true);
+  assert.equal(p3Texts.some((t) => t === 'References'), true);
+  assert.equal(p3Texts.some((t) => t.includes('Chemerin in pediatric vasculitis')), false);
+  assert.equal(p3Texts.some((t) => t.includes('McCrindle BW')), false);
+  assert.equal(p3Texts.some((t) => t.includes('Appendix A.')), true);
+  assert.equal(p3Texts.some((t) => t.includes('Elastica van Gieson')), true);
+  assert.equal(p3Res.nextInReferencesSection, false);
+
+  // 4. Proportional CJK splitter: respects punctuation & never cuts inside ASCII tokens (CMKLR1, 95% CI, P < 0.001)
+  const fullZh =
+    '急性期川崎病患儿血浆 chemerin 与受体 CMKLR1 表达显著升高，且与巨大冠状动脉瘤形成独立相关（OR = 2.84, 95% CI 1.45-5.58, P < 0.001）[12]。';
+  const splitParts = splitTranslationAcrossBoxes(fullZh, [0.42, 0.58]);
+  assert.equal(splitParts.length, 2);
+  assert.ok(splitParts[0].length > 8 && splitParts[1].length > 8);
+  const rejoined = splitParts.join('');
+  assert.ok(rejoined.includes('CMKLR1'));
+  assert.ok(rejoined.includes('95% CI'));
+  assert.ok(rejoined.includes('0.001'));
+  assert.equal(splitParts[0].endsWith('，'), true);
+
+  // 5. Auto-fit typography bounds check (82% floor)
+  const fitShort = estimateInitialOverlayTypography({
+    bbox: { x: 0.08, y: 0.2, w: 0.38, h: 0.14 },
+    avgLineHeight: 0.016,
+    kind: 'paragraph',
+    translationLength: 45,
+    pageWidthPx: 680,
+    pageHeightPx: 960,
+  });
+  const fitDense = estimateInitialOverlayTypography({
+    bbox: { x: 0.08, y: 0.2, w: 0.38, h: 0.045 },
+    avgLineHeight: 0.016,
+    kind: 'paragraph',
+    translationLength: 190,
+    pageWidthPx: 680,
+    pageHeightPx: 960,
+  });
+  assert.ok(fitShort.lineHeight >= 1.38);
+  assert.ok(fitDense.fontSizePx >= fitDense.minFontSizePx);
+  assert.ok(fitDense.fontSizePx < fitShort.fontSizePx);
+
+  // 6. Dual-source PaddleOCR fusion: skips figure/table/formula regions and guards adjacent column spans
+  const ocrFusion = extractPageOverlaySlices({
+    pageNum: 1,
+    spans: p1Spans,
+    paddleRegions: [
+      {
+        id: 'p1-reg-title',
+        page: 1,
+        order: 0,
+        kind: 'heading',
+        rawLabel: 'doc_title',
+        bbox: { x: 0.07, y: 0.08, w: 0.86, h: 0.035 },
+        content: '# Chemerin-CMKLR1 Signaling Drives Coronary Artery Aneurysm Remodeling in Kawasaki Disease',
+      },
+      {
+        id: 'p1-reg-fig',
+        page: 1,
+        order: 1,
+        kind: 'figure',
+        rawLabel: 'image',
+        bbox: { x: 0.08, y: 0.5, w: 0.38, h: 0.25 },
+        content: '',
+      },
+      {
+        id: 'p1-reg-col1',
+        page: 1,
+        order: 2,
+        kind: 'paragraph',
+        rawLabel: 'text',
+        // Deliberately slightly wide bbox (x+w = 0.55) to verify column gutter guard blocks right-column spans!
+        bbox: { x: 0.07, y: 0.335, w: 0.48, h: 0.06 },
+        content: 'Kawasaki disease is an acute systemic vasculitis affecting young children.',
+        continuedTo: 'p1-reg-col2',
+      },
+      {
+        id: 'p1-reg-col2',
+        page: 1,
+        order: 3,
+        kind: 'paragraph',
+        rawLabel: 'text',
+        bbox: { x: 0.53, y: 0.335, w: 0.40, h: 0.06 },
+        content: 'elevated plasma chemerin levels and CMKLR1 upregulation in acute lesions [12].',
+        continuedFrom: 'p1-reg-col1',
+      },
+    ],
+  });
+  assert.equal(ocrFusion.layoutSource, 'paddle');
+  assert.equal(ocrFusion.slices.length, 3); // figure skipped!
+  const fusedCol1 = ocrFusion.slices.find((s) => s.regionId === 'p1-reg-col1')!;
+  const fusedCol2 = ocrFusion.slices.find((s) => s.regionId === 'p1-reg-col2')!;
+  // Column gutter guard must prevent right-column text from leaking into fusedCol1
+  assert.equal(fusedCol1.sourceText.includes('elevated plasma chemerin'), false);
+  assert.equal(fusedCol1.continuedToId, fusedCol2.id);
+
+  // 7. Word-fragmented pdflatex single-column vs 2-column vs 3-column column detection
+  const fragmented1Col: RawPageTextSpan[] = [];
+  for (let row = 0; row < 10; row++) {
+    const y = 0.12 + row * 0.025;
+    for (let colWord = 0; colWord < 8; colWord++) {
+      fragmented1Col.push(
+        mkSpan(`word${colWord}`, 0.10 + colWord * 0.098, y, 0.091, 0.013)
+      );
+    }
+  }
+  assert.equal(
+    extractPageOverlaySlices({ pageNum: 1, spans: fragmented1Col }).columns.length,
+    1
+  );
+
+  const fragmented3Col: RawPageTextSpan[] = [];
+  for (let row = 0; row < 8; row++) {
+    const y = 0.12 + row * 0.03;
+    fragmented3Col.push(mkSpan('Left column prose line', 0.05, y, 0.26, 0.012));
+    fragmented3Col.push(mkSpan('Middle column prose line', 0.37, y, 0.26, 0.012));
+    fragmented3Col.push(mkSpan('Right column prose line', 0.69, y, 0.26, 0.012));
+  }
+  assert.equal(
+    extractPageOverlaySlices({ pageNum: 1, spans: fragmented3Col }).columns.length,
+    3
+  );
+});
+
+test('Full-text PDF overlay MCP E2E: batch translation, local->paddle zero-API-call upgrade & Chinese search_vault', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+
+  // Start local deterministic mock OpenAI-compatible translation endpoint
+  let overlayLlmCallCount = 0;
+  const seenPrompts: string[] = [];
+  const mockServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(body) as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const userPrompt =
+        parsed.messages?.find((m) => m.role === 'user')?.content || '';
+      if (userPrompt.includes('in-place PDF layout overlay')) {
+        overlayLlmCallCount++;
+        seenPrompts.push(userPrompt);
+      }
+
+      let zh = '默认学术中文译文。';
+      if (userPrompt.includes('Chemerin-CMKLR1')) {
+        zh = 'chemerin-CMKLR1 信号轴驱动川崎病冠状动脉瘤血管重塑';
+      } else if (userPrompt.includes('kynurenine pathway')) {
+        zh =
+          '研究显示压力负荷下犬尿氨酸代谢通路激活，显著增加儿童冠状动脉瘤风险（OR = 2.61, 95% CI 1.32-5.14, P < 0.001）[8]。';
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: zh } }],
+        })
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const addr = mockServer.address() as { port: number };
+  const mockBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+  const serverEntry = path.resolve(process.cwd(), 'dist/server/index.js');
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverEntry, '--data-dir', dataDir, '--vault', vaultPath],
+    env: {
+      ...process.env,
+      PAPERREAD_VAULT: vaultPath,
+      PAPERREAD_DATA_DIR: dataDir,
+    },
+  });
+  const client = new Client({ name: 'overlay-e2e-test', version: '1.0.0' });
+
+  try {
+    await client.connect(transport);
+
+    await client.callTool({
+      name: 'app_update_settings',
+      arguments: {
+        translation: {
+          provider: 'openai',
+          targetLang: 'zh-CN',
+          openai: {
+            baseUrl: mockBaseUrl,
+            apiKey: 'mock-overlay-key',
+            model: 'mock-biomed-translator',
+          },
+        },
+      },
+    });
+
+    const pdfBuf = createSampleTwoPagePdf(
+      'Chemerin-CMKLR1 axis in Kawasaki disease',
+      'Kynurenine pathway under pressure overload'
+    );
+    const upRes = await client.callTool({
+      name: 'app_upload_pdf',
+      arguments: {
+        filename: 'kd-overlay.pdf',
+        pdf_base64: pdfBuf.toString('base64'),
+        topic: 'cardiology',
+      },
+    });
+    const paperId = (
+      upRes.structuredContent as { paper: { paperId: string } }
+    ).paper.paperId;
+
+    const titleText =
+      'Chemerin-CMKLR1 Signaling Drives Coronary Artery Aneurysm Remodeling';
+    const stitchedCol1 =
+      'Prospective clinical profiling demonstrated that activation of the kynurenine pathway';
+    const stitchedCol2 =
+      'significantly increased coronary aneurysm risk under pressure overload (P < 0.001) [8].';
+    const stitchedFull = `${stitchedCol1} ${stitchedCol2}`;
+
+    // 1. Batch translate in 'local' layout mode (1 heading + 1 cross-column 2-slice paragraph)
+    const batchRes = await client.callTool({
+      name: 'app_translate_overlay_batch',
+      arguments: {
+        paper_id: paperId,
+        layout_source: 'local',
+        total_pages: 2,
+        items: [
+          {
+            logical_id: 'p1-ov-1',
+            text: titleText,
+            kind: 'heading',
+            slices: [
+              {
+                id: 'p1-ov-1',
+                page: 1,
+                order: 0,
+                bbox: { x: 0.08, y: 0.08, w: 0.84, h: 0.05 },
+                source_text: titleText,
+              },
+            ],
+          },
+          {
+            logical_id: 'chain-p2-ov-1',
+            text: stitchedFull,
+            kind: 'paragraph',
+            slices: [
+              {
+                id: 'p2-ov-1',
+                page: 2,
+                order: 0,
+                bbox: { x: 0.08, y: 0.72, w: 0.38, h: 0.12 },
+                source_text: stitchedCol1,
+              },
+              {
+                id: 'p2-ov-2',
+                page: 2,
+                order: 1,
+                bbox: { x: 0.54, y: 0.08, w: 0.38, h: 0.14 },
+                source_text: stitchedCol2,
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    assert.equal(overlayLlmCallCount, 2);
+    // Verify medical overlay prompt rules were passed to LLM
+    assert.ok(seenPrompts.some((p) => p.includes('CMKLR1') && p.includes('95% CI')));
+
+    const batchSc = batchRes.structuredContent as {
+      blocks: Array<{
+        id: string;
+        page: number;
+        translation: string;
+        fullLogicalTranslation?: string;
+      }>;
+      translatedPages: number[];
+      hasOverlay: boolean;
+    };
+    assert.equal(batchSc.hasOverlay, true);
+    assert.deepEqual(batchSc.translatedPages, [1, 2]);
+    assert.equal(batchSc.blocks.length, 3);
+    assert.ok(batchSc.blocks[0].translation.includes('冠状动脉瘤'));
+    // Both cross-column slices carry proportional split text AND full logical translation for bottom dock
+    assert.ok(batchSc.blocks[1].translation.length > 5);
+    assert.ok(batchSc.blocks[2].translation.length > 5);
+    assert.ok(batchSc.blocks[1].fullLogicalTranslation?.includes('犬尿氨酸'));
+
+    // 2. Verify persisted source/overlay.zh-CN.json on disk & 0-call reload via app_get_paper_overlay
+    const overlayFile = path.join(vaultPath, paperId, 'source', 'overlay.zh-CN.json');
+    assert.equal(fs.existsSync(overlayFile), true);
+    const getRes = await client.callTool({
+      name: 'app_get_paper_overlay',
+      arguments: { paper_id: paperId },
+    });
+    const loadedOverlay = (
+      getRes.structuredContent as {
+        overlay: {
+          layoutSource: string;
+          blocks: unknown[];
+          translationMap: Record<string, { translation: string }>;
+        };
+      }
+    ).overlay;
+    assert.equal(loadedOverlay.layoutSource, 'local');
+    assert.equal(loadedOverlay.blocks.length, 3);
+    assert.ok(
+      loadedOverlay.translationMap[hashOverlaySourceText(stitchedFull)]?.translation.includes(
+        '犬尿氨酸'
+      )
+    );
+
+    // 3. Upgrade layout_source from 'local' -> 'paddle' with refined OCR boxes: MUST reuse persisted translationMap with ZERO new LLM calls!
+    const paddleUpgradeRes = await client.callTool({
+      name: 'app_translate_overlay_batch',
+      arguments: {
+        paper_id: paperId,
+        layout_source: 'paddle',
+        total_pages: 2,
+        items: [
+          {
+            logical_id: 'ocr-p1-1',
+            text: titleText,
+            kind: 'heading',
+            slices: [
+              {
+                id: 'ocr-p1-1',
+                page: 1,
+                order: 0,
+                bbox: { x: 0.075, y: 0.078, w: 0.85, h: 0.052 },
+                source_text: titleText,
+                region_id: 'p1-blk-1',
+              },
+            ],
+          },
+          {
+            logical_id: 'ocr-p2-chain',
+            text: stitchedFull,
+            kind: 'paragraph',
+            slices: [
+              {
+                id: 'ocr-p2-1',
+                page: 2,
+                order: 0,
+                bbox: { x: 0.08, y: 0.71, w: 0.38, h: 0.13 },
+                source_text: stitchedCol1,
+                region_id: 'p2-blk-1',
+              },
+              {
+                id: 'ocr-p2-2',
+                page: 2,
+                order: 1,
+                bbox: { x: 0.54, y: 0.08, w: 0.38, h: 0.14 },
+                source_text: stitchedCol2,
+                region_id: 'p2-blk-2',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(
+      overlayLlmCallCount,
+      2,
+      'Expected zero extra LLM requests during local->paddle upgrade'
+    );
+    const upgradedSc = paddleUpgradeRes.structuredContent as {
+      layoutSource: string;
+      blocks: Array<{ id: string; regionId?: string }>;
+    };
+    assert.equal(upgradedSc.layoutSource, 'paddle');
+    assert.equal(upgradedSc.blocks[0].regionId, 'p1-blk-1');
+
+    // 4. Verify Chinese full-text search (search_vault) hits English PDF pages via sourceType === 'overlay_zh'!
+    const searchRes = await client.callTool({
+      name: 'search_vault',
+      arguments: {
+        query: '犬尿氨酸代谢通路',
+        scope: 'papers',
+        paper_id: paperId,
+      },
+    });
+    const searchHits = (
+      searchRes.structuredContent as {
+        hits: Array<{ sourceType: string; pageNum: number; cite: string; snippet: string }>;
+      }
+    ).hits;
+    assert.ok(searchHits.length >= 1, 'Expected Chinese overlay search hit');
+    assert.equal(searchHits[0].sourceType, 'overlay_zh');
+    assert.equal(searchHits[0].pageNum, 2);
+    assert.equal(searchHits[0].cite, `${paperId}#p2`);
+
+    // 5. Clear paper overlay -> removes file and FTS5 chunks cleanly
+    const clearRes = await client.callTool({
+      name: 'app_clear_paper_overlay',
+      arguments: { paper_id: paperId },
+    });
+    assert.equal((clearRes.structuredContent as { cleared: boolean }).cleared, true);
+    assert.equal(fs.existsSync(overlayFile), false);
+
+    const searchAfterClear = await client.callTool({
+      name: 'search_vault',
+      arguments: {
+        query: '犬尿氨酸代谢通路',
+        scope: 'papers',
+        paper_id: paperId,
+      },
+    });
+    const hitsAfterClear = (
+      searchAfterClear.structuredContent as { hits: unknown[] }
+    ).hits;
+    assert.equal(hitsAfterClear.length, 0);
+  } finally {
+    try {
+      await client.close();
+    } catch {
+      // ignore
+    }
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

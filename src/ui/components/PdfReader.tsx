@@ -9,6 +9,7 @@ import {
   ChevronRight,
   ChevronUp,
   ExternalLink,
+  Eye,
   FilePlus2,
   Languages,
   ListTree,
@@ -35,6 +36,8 @@ import type {
   PaperChatQuote,
   PaperLayout,
   PaperMark,
+  PaperOverlayBlock,
+  PaperOverlayDocument,
   PaperRecord,
   PaperRegion,
   ParseJobStatus,
@@ -54,6 +57,15 @@ import {
 } from '../lib/sentence';
 import { extractPaperToc, type TocItem } from '../lib/toc';
 import { clearPdfCropCache } from '../lib/pdfCrop';
+import {
+  PdfTranslationOverlay,
+  type OverflowHoverPayload,
+} from './PdfTranslationOverlay';
+import {
+  buildLogicalOverlayUnits,
+  extractSinglePageOverlay,
+  type PageOverlayExtractionResult,
+} from '../lib/overlayExtractor';
 
 // Register bundled worker on globalThis so pdf.js runs in-thread without `new Worker()`
 // (strictly required under Antigravity MCP App CSP `default-src 'none'`).
@@ -226,7 +238,14 @@ interface PdfPageCardProps {
   activeSentenceRects?: MarkRect[];
   pulsingMarkId?: string;
   pulsingRegionId?: string;
+  overlayEnabled?: boolean;
+  overlayBlocks?: PaperOverlayBlock[];
+  isTranslatingOverlayPage?: boolean;
+  peekingOriginal?: boolean;
+  activeOverlayBlockId?: string;
   onSelectMark?: (mark: PaperMark) => void;
+  onClickOverlayBlock?: (block: PaperOverlayBlock, shiftKey: boolean) => void;
+  onHoverOverlayOverflow?: (payload: OverflowHoverPayload | null) => void;
   onClickPagePoint: (params: {
     pageEl: HTMLElement;
     pageNum: number;
@@ -280,7 +299,14 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     activeSentenceRects,
     pulsingMarkId,
     pulsingRegionId,
+    overlayEnabled = false,
+    overlayBlocks = [],
+    isTranslatingOverlayPage = false,
+    peekingOriginal = false,
+    activeOverlayBlockId,
     onSelectMark,
+    onClickOverlayBlock,
+    onHoverOverlayOverflow,
     onClickPagePoint,
     onDoubleClickWord,
   }) => {
@@ -292,6 +318,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     const hoverCoordsRef = useRef<{ x: number; y: number } | null>(null);
 
     const [inRange, setInRange] = useState(pageNum <= 3);
+    const [canvasReadyVersion, setCanvasReadyVersion] = useState(0);
     const [hoveredRegionId, setHoveredRegionId] = useState<string | null>(null);
     const [hoverPreviewRects, setHoverPreviewRects] = useState<MarkRect[]>([]);
     const hoverPreviewRectsRef = useRef<MarkRect[]>([]);
@@ -375,6 +402,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
           return;
         }
         if (cancelled) return;
+        setCanvasReadyVersion((v) => v + 1);
 
         textLayerDiv.innerHTML = '';
         textLayerDiv.style.setProperty('--total-scale-factor', String(viewport.scale));
@@ -424,6 +452,15 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     }, [pdfDoc, pageNum, scale, inRange]);
 
     const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (
+        overlayEnabled &&
+        !peekingOriginal &&
+        (e.target as HTMLElement | null)?.closest('.overlay-block')
+      ) {
+        if (hoveredRegionId) setHoveredRegionId(null);
+        if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
+        return;
+      }
       if (clickMode === 'off') {
         if (hoveredRegionId) setHoveredRegionId(null);
         if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
@@ -608,7 +645,9 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     return (
       <div
         ref={containerRef}
-        className={`pdf-page-wrapper${hasHoverTarget ? ' hover-clickable' : ''}`}
+        className={`pdf-page-wrapper${hasHoverTarget ? ' hover-clickable' : ''}${
+          overlayEnabled ? ' has-fulltext-overlay' : ''
+        }`}
         data-page-num={pageNum}
         style={{ width: dims.w, height: dims.h }}
         onMouseMove={handleMouseMove}
@@ -619,6 +658,21 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       >
         <div className="pdf-page-number-badge">p.{pageNum}</div>
         <canvas ref={canvasRef} />
+
+        {/* Full-Text In-Place Chinese Overlay Layer */}
+        {overlayEnabled && inRange && onClickOverlayBlock && onHoverOverlayOverflow && (
+          <PdfTranslationOverlay
+            blocks={overlayBlocks}
+            isTranslatingPage={isTranslatingOverlayPage}
+            peekingOriginal={peekingOriginal}
+            canvasRef={canvasRef}
+            canvasReadyVersion={canvasReadyVersion}
+            pageDims={dims}
+            activeBlockId={activeOverlayBlockId}
+            onClickBlock={onClickOverlayBlock}
+            onHoverOverflow={onHoverOverlayOverflow}
+          />
+        )}
 
         {/* Highlight Marks Layer */}
         <div className="marks-layer">
@@ -826,6 +880,31 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [findQuery, setFindQuery] = useState('');
   const [findHits, setFindHits] = useState<SearchHit[]>([]);
   const [findLoading, setFindLoading] = useState(false);
+
+  // Full-text in-place Chinese overlay translation state & viewport-first scheduler refs
+  const [overlayEnabled, setOverlayEnabled] = useState(false);
+  const [hasSavedOverlay, setHasSavedOverlay] = useState(Boolean(paper.hasOverlay));
+  const [overlayBlocksByPage, setOverlayBlocksByPage] = useState<
+    Map<number, PaperOverlayBlock[]>
+  >(() => new Map());
+  const [overlayTranslatedPages, setOverlayTranslatedPages] = useState<Set<number>>(
+    () => new Set()
+  );
+  const [overlayActivePages, setOverlayActivePages] = useState<Set<number>>(
+    () => new Set()
+  );
+  const [overlayRunning, setOverlayRunning] = useState(false);
+  const [peekingKeyHeld, setPeekingKeyHeld] = useState(false);
+  const [peekingBtnHeld, setPeekingBtnHeld] = useState(false);
+  const peekingOriginal = peekingKeyHeld || peekingBtnHeld;
+  const [activeOverlayBlockId, setActiveOverlayBlockId] = useState<string | undefined>();
+  const [overflowHover, setOverflowHover] = useState<OverflowHoverPayload | null>(null);
+
+  const overlayRunTokenRef = useRef(0);
+  const currentPageRef = useRef(currentPage);
+  currentPageRef.current = currentPage;
+  const bilibiliModelRef = useRef(bilibiliModel);
+  bilibiliModelRef.current = bilibiliModel;
 
   const committedScaleRef = useRef(scale);
   committedScaleRef.current = scale;
@@ -1200,6 +1279,17 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       const inInput = tag === 'input' || tag === 'textarea' || tag === 'select';
 
+      if (e.key === 'Alt') {
+        setPeekingKeyHeld(true);
+        setOverflowHover(null);
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        setOverlayEnabled((v) => !v);
+        return;
+      }
+
       if (e.metaKey || e.ctrlKey) {
         if (e.key === '=' || e.key === '+') {
           e.preventDefault();
@@ -1231,8 +1321,23 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         }
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') {
+        setPeekingKeyHeld(false);
+      }
+    };
+    const resetPeek = () => {
+      setPeekingKeyHeld(false);
+      setPeekingBtnHeld(false);
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', resetPeek);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', resetPeek);
+    };
   }, [hidden, dockState, stepSentence]);
 
   // Load PDF in chunks over app-only MCP tools
@@ -1250,6 +1355,15 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       setSelectedRegionId(undefined);
       setActiveHighlights([]);
       setReturnPage(null);
+      overlayRunTokenRef.current++;
+      setOverlayEnabled(false);
+      setHasSavedOverlay(Boolean(paper.hasOverlay));
+      setOverlayBlocksByPage(new Map());
+      setOverlayTranslatedPages(new Set());
+      setOverlayActivePages(new Set());
+      setOverlayRunning(false);
+      setActiveOverlayBlockId(undefined);
+      setOverflowHover(null);
       handledJumpNonceRef.current = null;
       programmaticScrollUntilRef.current = 0;
       lastScrollTopRef.current = 0;
@@ -1457,6 +1571,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   }, []);
 
   const handleScroll = useCallback(() => {
+    setOverflowHover((prev) => (prev ? null : prev));
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null;
@@ -1595,6 +1710,10 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     const range = sel.getRangeAt(0);
     let node: Node | null = range.commonAncestorContainer;
     if (node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+    if ((node as HTMLElement | null)?.closest('.fulltext-overlay-layer')) {
+      // Preserve native text selection inside Chinese overlay blocks for Cmd+C copying
+      return;
+    }
     const pageEl = (node as HTMLElement | null)?.closest<HTMLElement>(
       '.pdf-page-wrapper'
     );
@@ -1657,6 +1776,375 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       });
     },
     [regionsById, dockState, appendSegmentIntoDock, triggerDockTranslation]
+  );
+
+  // Viewport-first (P0 currentPage -> P1 adjacent -> P2 remaining) full-text overlay scheduler.
+  // Caps concurrent MCP batches at 2 to strictly respect Antigravity's 24-call host limit.
+  useEffect(() => {
+    if (!overlayEnabled || !pdfDoc) {
+      overlayRunTokenRef.current++;
+      setOverlayRunning(false);
+      setOverlayActivePages(new Set());
+      setOverflowHover(null);
+      return;
+    }
+
+    const token = ++overlayRunTokenRef.current;
+    const doc = pdfDoc;
+    const totalPages = doc.numPages;
+    const desiredLayoutSource: 'local' | 'paddle' =
+      layout && layout.regions.length > 0 ? 'paddle' : 'local';
+
+    let firstErrorNotified = false;
+
+    const runScheduler = async () => {
+      setOverlayRunning(true);
+      const blocksMap = new Map<number, PaperOverlayBlock[]>();
+      const completedPages = new Set<number>();
+      const knownSliceIds = new Set<string>();
+
+      try {
+        const res = await bridge.callTool<{ overlay: PaperOverlayDocument | null }>(
+          'app_get_paper_overlay',
+          { paper_id: paper.paperId }
+        );
+        if (overlayRunTokenRef.current !== token) return;
+
+        const persisted = res.overlay;
+        if (persisted && persisted.blocks.length > 0) {
+          setHasSavedOverlay(true);
+        }
+
+        if (persisted && persisted.layoutSource === desiredLayoutSource) {
+          for (const blk of persisted.blocks) {
+            const list = blocksMap.get(blk.page) || [];
+            list.push(blk);
+            blocksMap.set(blk.page, list);
+            knownSliceIds.add(blk.id);
+          }
+          for (const p of persisted.translatedPages || []) {
+            if (p >= 1 && p <= totalPages) completedPages.add(p);
+          }
+          setOverlayBlocksByPage(new Map(blocksMap));
+          setOverlayTranslatedPages(new Set(completedPages));
+        } else {
+          // Layout upgraded (e.g. local -> paddle): server retains translationMap for fast re-mapping
+          setOverlayBlocksByPage(new Map());
+          setOverlayTranslatedPages(new Set());
+        }
+      } catch {
+        // Proceed with fresh extraction if no persisted overlay exists
+      }
+
+      if (overlayRunTokenRef.current !== token) return;
+      if (completedPages.size >= totalPages) {
+        setOverlayRunning(false);
+        setOverlayActivePages(new Set());
+        return;
+      }
+
+      const inFlightPages = new Set<number>();
+      const failedPages = new Set<number>();
+      const extractedCache = new Map<number, Promise<PageOverlayExtractionResult>>();
+
+      const getExtractedPage = (p: number): Promise<PageOverlayExtractionResult> => {
+        const hit = extractedCache.get(p);
+        if (hit) return hit;
+        const job = extractSinglePageOverlay({
+          pdfDoc: doc,
+          pageNum: p,
+          layout,
+        });
+        extractedCache.set(p, job);
+        return job;
+      };
+
+      const pickHighestPriorityPage = (): number | null => {
+        const cur = Math.max(1, Math.min(totalPages, currentPageRef.current));
+        const candidates: number[] = [cur];
+        if (cur + 1 <= totalPages) candidates.push(cur + 1);
+        if (cur - 1 >= 1) candidates.push(cur - 1);
+        for (let p = cur + 2; p <= totalPages; p++) candidates.push(p);
+        for (let p = cur - 2; p >= 1; p--) candidates.push(p);
+
+        for (const p of candidates) {
+          if (
+            !completedPages.has(p) &&
+            !inFlightPages.has(p) &&
+            !failedPages.has(p)
+          ) {
+            return p;
+          }
+        }
+        return null;
+      };
+
+      const mergeIncomingBlocks = (incoming: PaperOverlayBlock[]) => {
+        if (incoming.length === 0) return;
+        for (const blk of incoming) {
+          knownSliceIds.add(blk.id);
+          const list = blocksMap.get(blk.page) || [];
+          const existIdx = list.findIndex((x) => x.id === blk.id);
+          if (existIdx >= 0) {
+            list[existIdx] = blk;
+          } else {
+            list.push(blk);
+          }
+          list.sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.bbox.y - b.bbox.y);
+          blocksMap.set(blk.page, list);
+        }
+        setOverlayBlocksByPage(new Map(blocksMap));
+        setHasSavedOverlay(true);
+      };
+
+      const BATCH_SIZE = 7;
+      const WORKER_COUNT = 2;
+
+      const workerLoop = async () => {
+        while (overlayRunTokenRef.current === token) {
+          const pageNum = pickHighestPriorityPage();
+          if (pageNum === null) break;
+
+          inFlightPages.add(pageNum);
+          setOverlayActivePages(new Set(inFlightPages));
+
+          try {
+            const neighborPages: PageOverlayExtractionResult[] = [];
+            if (pageNum > 1 && extractedCache.has(pageNum - 1)) {
+              neighborPages.push(await getExtractedPage(pageNum - 1));
+            }
+            const curExtracted = await getExtractedPage(pageNum);
+            neighborPages.push(curExtracted);
+            if (pageNum < totalPages) {
+              neighborPages.push(await getExtractedPage(pageNum + 1));
+            }
+
+            if (overlayRunTokenRef.current !== token) break;
+
+            const allUnits = buildLogicalOverlayUnits(neighborPages);
+            const pendingUnits = allUnits.filter(
+              (u) =>
+                u.slices.some((s) => s.page === pageNum) &&
+                u.slices.some((s) => !knownSliceIds.has(s.id))
+            );
+
+            if (pendingUnits.length === 0) {
+              completedPages.add(pageNum);
+              setOverlayTranslatedPages(new Set(completedPages));
+              continue;
+            }
+
+            let pageHadError = false;
+            for (let start = 0; start < pendingUnits.length; start += BATCH_SIZE) {
+              if (overlayRunTokenRef.current !== token) break;
+              const chunk = pendingUnits.slice(start, start + BATCH_SIZE);
+              const batchRes = await bridge.callTool<{
+                blocks: PaperOverlayBlock[];
+                translatedPages: number[];
+                errors?: Array<{ logicalId: string; error: string }>;
+              }>('app_translate_overlay_batch', {
+                paper_id: paper.paperId,
+                layout_source: desiredLayoutSource,
+                total_pages: totalPages,
+                bilibili_model: bilibiliModelRef.current,
+                items: chunk.map((u) => ({
+                  logical_id: u.logicalId,
+                  text: u.text,
+                  kind: u.kind,
+                  slices: u.slices.map((s) => ({
+                    id: s.id,
+                    page: s.page,
+                    order: s.order,
+                    bbox: s.bbox,
+                    avg_line_height: s.avgLineHeight,
+                    source_text: s.sourceText,
+                    region_id: s.regionId,
+                  })),
+                })),
+              });
+
+              if (overlayRunTokenRef.current !== token) break;
+              mergeIncomingBlocks(batchRes.blocks || []);
+              if (batchRes.errors && batchRes.errors.length > 0) {
+                pageHadError = true;
+                if (!firstErrorNotified) {
+                  firstErrorNotified = true;
+                  onToast(`部分段落翻译暂未完成：${batchRes.errors[0].error}`);
+                }
+              }
+            }
+
+            if (overlayRunTokenRef.current !== token) break;
+            if (pageHadError) {
+              failedPages.add(pageNum);
+            } else {
+              completedPages.add(pageNum);
+              setOverlayTranslatedPages(new Set(completedPages));
+            }
+          } catch (err) {
+            failedPages.add(pageNum);
+            if (!firstErrorNotified && overlayRunTokenRef.current === token) {
+              firstErrorNotified = true;
+              onToast(
+                `全文翻译请求异常：${err instanceof Error ? err.message : String(err)}`
+              );
+            }
+          } finally {
+            inFlightPages.delete(pageNum);
+            if (overlayRunTokenRef.current === token) {
+              setOverlayActivePages(new Set(inFlightPages));
+            }
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: WORKER_COUNT }, () => workerLoop()));
+      if (overlayRunTokenRef.current === token) {
+        setOverlayRunning(false);
+        setOverlayActivePages(new Set());
+      }
+    };
+
+    void runScheduler();
+    return () => {
+      overlayRunTokenRef.current++;
+    };
+  }, [overlayEnabled, pdfDoc, layout, paper.paperId, bridge, onToast]);
+
+  const handleRetranslateCurrentOverlayPage = useCallback(async () => {
+    if (!pdfDoc || !overlayEnabled) return;
+    const pageNum = currentPage;
+    const desiredLayoutSource: 'local' | 'paddle' =
+      layout && layout.regions.length > 0 ? 'paddle' : 'local';
+
+    setOverlayActivePages((prev) => new Set(prev).add(pageNum));
+    try {
+      const neighbors: PageOverlayExtractionResult[] = [
+        await extractSinglePageOverlay({ pdfDoc, pageNum, layout }),
+      ];
+      if (pageNum < pdfDoc.numPages) {
+        neighbors.push(
+          await extractSinglePageOverlay({ pdfDoc, pageNum: pageNum + 1, layout })
+        );
+      }
+      const units = buildLogicalOverlayUnits(neighbors).filter((u) =>
+        u.slices.some((s) => s.page === pageNum)
+      );
+      if (units.length === 0) {
+        onToast(`第 ${pageNum} 页没有需要覆盖翻译的正文区块`);
+        return;
+      }
+
+      const newPageBlocks: PaperOverlayBlock[] = [];
+      for (let start = 0; start < units.length; start += 7) {
+        const chunk = units.slice(start, start + 7);
+        const res = await bridge.callTool<{ blocks: PaperOverlayBlock[] }>(
+          'app_translate_overlay_batch',
+          {
+            paper_id: paper.paperId,
+            layout_source: desiredLayoutSource,
+            total_pages: pdfDoc.numPages,
+            bilibili_model: bilibiliModel,
+            force_refresh: true,
+            ...(start === 0 ? { replace_pages: [pageNum] } : {}),
+            items: chunk.map((u) => ({
+              logical_id: u.logicalId,
+              text: u.text,
+              kind: u.kind,
+              slices: u.slices.map((s) => ({
+                id: s.id,
+                page: s.page,
+                order: s.order,
+                bbox: s.bbox,
+                avg_line_height: s.avgLineHeight,
+                source_text: s.sourceText,
+                region_id: s.regionId,
+              })),
+            })),
+          }
+        );
+        newPageBlocks.push(...(res.blocks || []));
+      }
+
+      setOverlayBlocksByPage((prev) => {
+        const next = new Map(prev);
+        const byPage = new Map<number, PaperOverlayBlock[]>();
+        for (const blk of newPageBlocks) {
+          const list = byPage.get(blk.page) || [];
+          list.push(blk);
+          byPage.set(blk.page, list);
+        }
+        for (const [p, list] of byPage.entries()) {
+          list.sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.bbox.y - b.bbox.y);
+          if (p === pageNum) {
+            next.set(p, list);
+          } else {
+            const existing = (next.get(p) || []).filter(
+              (x) => !list.some((nb) => nb.id === x.id)
+            );
+            next.set(p, [...existing, ...list]);
+          }
+        }
+        return next;
+      });
+      setOverlayTranslatedPages((prev) => new Set(prev).add(pageNum));
+      setHasSavedOverlay(true);
+      onToast(`已重新翻译第 ${pageNum} 页`);
+    } catch (err) {
+      onToast(`重译本页失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setOverlayActivePages((prev) => {
+        const next = new Set(prev);
+        next.delete(pageNum);
+        return next;
+      });
+    }
+  }, [pdfDoc, overlayEnabled, currentPage, layout, bridge, paper.paperId, bilibiliModel, onToast]);
+
+  const handleClickOverlayBlock = useCallback(
+    (blk: PaperOverlayBlock, shiftKey: boolean) => {
+      const shouldAppend = Boolean((appendMode || shiftKey) && dockState);
+      if (shouldAppend) {
+        appendSegmentIntoDock({
+          text: blk.sourceText,
+          page: blk.page,
+          rects: [blk.bbox],
+        });
+        return;
+      }
+
+      const region = blk.regionId ? regionsById.get(blk.regionId) : undefined;
+      const sourceText = blk.fullLogicalSource || blk.sourceText;
+      const translationText = blk.fullLogicalTranslation || blk.translation;
+      const translateRes: TranslateResult = {
+        translation: translationText,
+        providerUsed: blk.providerUsed || '全文译',
+        sourceText,
+        targetLang: 'zh-CN',
+        cached: true,
+      };
+
+      translateCacheRef.current.set(
+        `${bilibiliModel}::${sourceText.replace(/\s+/g, ' ').trim()}`,
+        translateRes
+      );
+
+      setActiveOverlayBlockId(blk.id);
+      setSelectedRegionId(region?.id);
+      setActiveHighlights([{ page: blk.page, rects: [blk.bbox] }]);
+      setDockState({
+        text: sourceText,
+        page: blk.page,
+        rects: [blk.bbox],
+        region,
+        isSentence: false,
+        segments: [{ text: sourceText, page: blk.page, rects: [blk.bbox] }],
+        stitchedLabel: blk.fullLogicalSource ? '已拼接跨栏/跨页完整段' : undefined,
+        translating: false,
+        result: translateRes,
+      });
+    },
+    [appendMode, dockState, appendSegmentIntoDock, regionsById, bilibiliModel]
   );
 
   const handleClickExistingMark = useCallback(
@@ -2262,6 +2750,72 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             </button>
           )}
 
+          {paper.hasPdf && (
+            <div className="overlay-toolbar-group">
+              <button
+                type="button"
+                className={`btn btn-sm ${overlayEnabled ? 'btn-primary' : 'btn-ghost'}`}
+                disabled={!pdfDoc}
+                onClick={() => setOverlayEnabled((v) => !v)}
+                title={
+                  overlayEnabled
+                    ? '关闭全文中文覆盖层，恢复原版英文 PDF（快捷键 Cmd+Shift+Y）'
+                    : hasSavedOverlay
+                      ? '开启一键全文中文覆盖（已有本地持久化译文，0 秒即显；快捷键 Cmd+Shift+Y）'
+                      : '开启一键全文中文覆盖：按原排版盖住英文，自动保护图表/三线表/公式（快捷键 Cmd+Shift+Y）'
+                }
+              >
+                {overlayEnabled && overlayRunning ? (
+                  <Loader2 size={12} className="spin" />
+                ) : (
+                  <Languages size={13} />
+                )}
+                <span>
+                  {overlayEnabled
+                    ? overlayRunning && pdfDoc
+                      ? `全文译 ${overlayTranslatedPages.size}/${pdfDoc.numPages}`
+                      : '全文译 ✓'
+                    : '全文译'}
+                </span>
+                {!overlayEnabled && hasSavedOverlay && (
+                  <span className="overlay-cached-dot" title="已保存本地全文译文" />
+                )}
+              </button>
+
+              {overlayEnabled && (
+                <>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${peekingOriginal ? 'btn-primary' : 'btn-ghost'}`}
+                    onPointerDown={() => {
+                      setPeekingBtnHeld(true);
+                      setOverflowHover(null);
+                    }}
+                    onPointerUp={() => setPeekingBtnHeld(false)}
+                    onPointerLeave={() => setPeekingBtnHeld(false)}
+                    onPointerCancel={() => setPeekingBtnHeld(false)}
+                    title="按住此按钮（或按住键盘 Option / Alt 键）临时透视底下原版英文"
+                  >
+                    <Eye size={12} />
+                    透视
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon btn-sm"
+                    disabled={overlayActivePages.has(currentPage)}
+                    onClick={handleRetranslateCurrentOverlayPage}
+                    title={`用当前翻译模型重新翻译第 ${currentPage} 页`}
+                  >
+                    <RotateCw
+                      size={12}
+                      className={overlayActivePages.has(currentPage) ? 'spin' : ''}
+                    />
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
           {caps.canUpdateContext && (
             <button
               type="button"
@@ -2602,7 +3156,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   })()}
                   pulsingMarkId={pulsingMarkId}
                   pulsingRegionId={pulsingRegionId}
+                  overlayEnabled={overlayEnabled}
+                  overlayBlocks={overlayBlocksByPage.get(pageNum) || []}
+                  isTranslatingOverlayPage={overlayActivePages.has(pageNum)}
+                  peekingOriginal={peekingOriginal}
+                  activeOverlayBlockId={activeOverlayBlockId}
                   onSelectMark={handleClickExistingMark}
+                  onClickOverlayBlock={handleClickOverlayBlock}
+                  onHoverOverlayOverflow={setOverflowHover}
                   onClickPagePoint={handleClickPagePoint}
                   onDoubleClickWord={handleDoubleClickWord}
                 />
@@ -2611,6 +3172,39 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           )}
         </div>
       </div>
+
+      {/* Floating Full-Translation Card for Extreme Overflow Overlay Blocks (Rendered outside page overflow:hidden) */}
+      {overlayEnabled && !peekingOriginal && overflowHover && (
+        <div
+          className="overlay-overflow-floating-card"
+          style={(() => {
+            const r = overflowHover.anchorRect;
+            const winH = window.innerHeight || 720;
+            const winW = window.innerWidth || 1024;
+            const cardW = Math.min(440, Math.max(240, r.width + 48));
+            const left = Math.max(12, Math.min(winW - cardW - 12, r.left));
+            const spaceBelow = winH - r.bottom;
+            if (spaceBelow < 180 && r.top > 180) {
+              return {
+                left,
+                width: cardW,
+                bottom: Math.max(12, winH - r.top + 6),
+              };
+            }
+            return {
+              left,
+              width: cardW,
+              top: Math.min(winH - 100, r.bottom + 6),
+            };
+          })()}
+        >
+          <div className="overlay-overflow-floating-meta">
+            <span>完整译文 · p.{overflowHover.block.page}</span>
+            <span>单击段落可在底部栏对照英文原文</span>
+          </div>
+          <div>{overflowHover.block.translation}</div>
+        </div>
+      )}
 
       {/* Floating Jump-Back Pill after clicking Figure/Table reference */}
       {returnPage !== null && (

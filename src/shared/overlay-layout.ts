@@ -1364,7 +1364,12 @@ export function extractPageOverlaySlices(params: {
 export function buildLogicalOverlayUnits(
   pagesResults: PageOverlayExtractionResult[]
 ): LogicalOverlayTranslationUnit[] {
-  const orderedPages = [...pagesResults].sort((a, b) => a.page - b.page);
+  const orderedPages = [...pagesResults]
+    .sort((a, b) => a.page - b.page)
+    .map((pr) => ({
+      ...pr,
+      slices: pr.slices.map((s) => ({ ...s })),
+    }));
   const allSlices: ExtractedOverlaySlice[] = [];
   const sliceById = new Map<string, ExtractedOverlaySlice>();
 

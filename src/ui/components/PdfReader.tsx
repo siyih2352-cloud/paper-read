@@ -1844,6 +1844,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       }
 
       const inFlightPages = new Set<number>();
+      const inFlightSliceIds = new Set<string>();
       const failedPages = new Set<number>();
       const extractedCache = new Map<number, Promise<PageOverlayExtractionResult>>();
 
@@ -1925,12 +1926,22 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             const pendingUnits = allUnits.filter(
               (u) =>
                 u.slices.some((s) => s.page === pageNum) &&
-                u.slices.some((s) => !knownSliceIds.has(s.id))
+                u.slices.some((s) => !knownSliceIds.has(s.id)) &&
+                u.slices.every((s) => !inFlightSliceIds.has(s.id))
             );
 
             if (pendingUnits.length === 0) {
-              completedPages.add(pageNum);
-              setOverlayTranslatedPages(new Set(completedPages));
+              const stillInFlightOnPage = allUnits.some(
+                (u) =>
+                  u.slices.some((s) => s.page === pageNum) &&
+                  u.slices.some((s) => inFlightSliceIds.has(s.id))
+              );
+              if (stillInFlightOnPage) {
+                await new Promise((resolve) => setTimeout(resolve, 150));
+              } else {
+                completedPages.add(pageNum);
+                setOverlayTranslatedPages(new Set(completedPages));
+              }
               continue;
             }
 
@@ -1938,30 +1949,48 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             for (let start = 0; start < pendingUnits.length; start += BATCH_SIZE) {
               if (overlayRunTokenRef.current !== token) break;
               const chunk = pendingUnits.slice(start, start + BATCH_SIZE);
-              const batchRes = await bridge.callTool<{
+              const chunkSliceIds: string[] = [];
+              for (const u of chunk) {
+                for (const s of u.slices) {
+                  inFlightSliceIds.add(s.id);
+                  chunkSliceIds.push(s.id);
+                }
+              }
+              let batchRes: {
                 blocks: PaperOverlayBlock[];
                 translatedPages: number[];
                 errors?: Array<{ logicalId: string; error: string }>;
-              }>('app_translate_overlay_batch', {
-                paper_id: paper.paperId,
-                layout_source: desiredLayoutSource,
-                total_pages: totalPages,
-                bilibili_model: bilibiliModelRef.current,
-                items: chunk.map((u) => ({
-                  logical_id: u.logicalId,
-                  text: u.text,
-                  kind: u.kind,
-                  slices: u.slices.map((s) => ({
-                    id: s.id,
-                    page: s.page,
-                    order: s.order,
-                    bbox: s.bbox,
-                    avg_line_height: s.avgLineHeight,
-                    source_text: s.sourceText,
-                    region_id: s.regionId,
+              };
+              try {
+                batchRes = await bridge.callTool<{
+                  blocks: PaperOverlayBlock[];
+                  translatedPages: number[];
+                  errors?: Array<{ logicalId: string; error: string }>;
+                }>('app_translate_overlay_batch', {
+                  paper_id: paper.paperId,
+                  layout_source: desiredLayoutSource,
+                  total_pages: totalPages,
+                  bilibili_model: bilibiliModelRef.current,
+                  items: chunk.map((u) => ({
+                    logical_id: u.logicalId,
+                    text: u.text,
+                    kind: u.kind,
+                    slices: u.slices.map((s) => ({
+                      id: s.id,
+                      page: s.page,
+                      order: s.order,
+                      bbox: s.bbox,
+                      avg_line_height: s.avgLineHeight,
+                      source_text: s.sourceText,
+                      region_id: s.regionId,
+                    })),
                   })),
-                })),
-              });
+                });
+              } finally {
+                for (const id of chunkSliceIds) {
+                  inFlightSliceIds.delete(id);
+                }
+              }
 
               if (overlayRunTokenRef.current !== token) break;
               mergeIncomingBlocks(batchRes.blocks || []);

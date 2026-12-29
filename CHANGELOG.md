@@ -5,6 +5,20 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.18.0] - 2026-12-29
+
+### 新增 / Added
+- **一键原地全文 PDF 中文覆盖翻译（`全文译`，PR #2） / One-Click In-Place Full-Text PDF Chinese Overlay Translation (`#2`)**：
+  - **原地 DOM 覆盖与纸面底色采样**：直接在原 PDF 段落包围盒上原地渲染中文译文（快捷键 `Cmd/Ctrl+Shift+Y`），不修改原 PDF、不降低矢量图与公式清晰度；自动采样段落四周 `<canvas>` 像素底色以融合顶刊彩色摘要框，提供两阶段自适应字号/行高（最低 `82%` 可读下限）及溢出完整译文浮层兜底。
+  - **双语透视与精读栏无损联动**：按住 `Option (Alt)` 键或点击工具栏「透视」按钮可即时半透明显露底层英文原版；单击任意中文覆盖块可直接唤醒底部精读栏对照英文原文与译文（零额外 API 调用），完整保留四色高亮、查词、插入 `NOTES.md` 与上下文提问，并支持在译文块内自由划选复制中文。
+  - **免解析即开即译 + PaddleOCR 双源融合与五大科研保护区**：未运行 PaddleOCR 时直接基于 `pdf.js` 内存几何与多栏 XY-Cut 引擎提取正文并支持单/双/三栏与跨栏标题带；自动保护**插图内坐标轴文字、三线表统计单元格、独立数学公式、页眉页脚/旋转水印及文末 `References` 参考文献列表**；已有 `layout.json` 时自动升级为双源融合，并通过 `translationMap` 实现 `local -> paddle` 零 API 消耗无缝迁移。
+  - **跨栏/跨页合译、视口优先调度与 Vault 中文全文检索**：跨栏/跨页断段先拼接为完整逻辑段落送译再按包围盒面积在自然标点处切分（不截断基因/统计英文符号）；按 `P0 当前页 → P1 相邻页 → P2 后台页` 动态插队调度并严守并发上限；译文原子化持久化至 `source/overlay.<lang>.json` 并同步写入 `fts_chunks`（`overlay_zh`），支持在文库中直接用中文检索英文 PDF 页码。
+
+### 修复 / Fixed
+- **全文翻译并发调度与缩放重排加固 / Harden Overlay Scheduler Concurrency & Zoom Re-Measurement**：将 `buildLogicalOverlayUnits` 改为浅拷贝切片避免并发调用时原地修改缓存跨页链表；在阅读器双路调度器中增加 `inFlightSliceIds` 去重防止相邻页跨页断段重复派发；为 `PdfTranslationOverlay` 的二阶段溢出重排 `useLayoutEffect` 补全 `pageDims` 依赖，确保微调缩放时准确重测溢出状态。
+
+---
+
 ## [1.17.2] - 2026-12-29
 
 ### 修复 / Fixed

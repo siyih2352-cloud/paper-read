@@ -171,7 +171,15 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
       if (!isOverflowing) {
         setIsOverflowing(true);
       }
-    }, [fontSize, lineHeight, initialFit.minFontSizePx, isOverflowing, block.translation]);
+    }, [
+      fontSize,
+      lineHeight,
+      initialFit.minFontSizePx,
+      isOverflowing,
+      block.translation,
+      pageDims.w,
+      pageDims.h,
+    ]);
 
     const handleMouseEnter = () => {
       if (!isOverflowing || !boxRef.current) return;

@@ -7,6 +7,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   ExternalLink,
   Eye,
@@ -46,6 +47,7 @@ import {
   type PaperRegion,
   type ParseJobStatus,
   type PdfPaperTheme,
+  type PdfReadViewMode,
   type SearchHit,
   type TranslateResult,
 } from '../../shared/types';
@@ -69,9 +71,16 @@ import { clearPdfCropCache } from '../lib/pdfCrop';
 import {
   PdfTranslationOverlay,
   type OverflowHoverPayload,
+  type OverlayFailedMarker,
+  type OverlayPendingMarker,
   type OverlaySentenceSelection,
   type ResolvedPaperTheme,
+  type SourcePeekPayload,
 } from './PdfTranslationOverlay';
+import {
+  BilingualReaderView,
+  type BilingualPendingUnit,
+} from './BilingualReaderView';
 import {
   buildLogicalOverlayUnits,
   extractSinglePageOverlay,
@@ -169,8 +178,12 @@ const SYSTEM_OVERLAY_FONTS: Array<{
   label: string;
   sampleFont: string;
 }> = [
+  {
+    id: 'serif',
+    label: '学术衬线',
+    sampleFont: "ui-serif, 'Times New Roman', 'Songti SC', 'SimSun', serif",
+  },
   { id: 'sans', label: '系统黑体', sampleFont: "'PingFang SC', 'Microsoft YaHei', sans-serif" },
-  { id: 'serif', label: '学术宋体', sampleFont: "'Songti SC', 'SimSun', serif" },
   { id: 'kaiti', label: '书卷楷体', sampleFont: "'Kaiti SC', 'KaiTi', serif" },
   { id: 'fangsong', label: '公文仿宋', sampleFont: "'STFangsong', 'FangSong', serif" },
 ];
@@ -262,8 +275,11 @@ interface PdfReaderProps {
   onPdfPaperThemeChange?: (nextTheme: PdfPaperTheme) => void;
   overlayFontFamily?: OverlayFontFamily;
   overlayFontScale?: number;
+  overlayPreserveCitations?: boolean;
   onOverlayFontFamilyChange?: (nextFamily: OverlayFontFamily) => void;
   onOverlayFontScaleChange?: (nextScale: number) => void;
+  onOverlayPreserveCitationsChange?: (nextVal: boolean) => void;
+  onCompareModeChange?: (isCompare: boolean) => void;
   translationFontSize?: number;
   hidden?: boolean;
   bridge: PaperReadHostBridge;
@@ -333,9 +349,13 @@ interface PdfPageCardProps {
   visualRefTargets?: Map<string, VisualRefTarget>;
   overlayEnabled?: boolean;
   overlayBlocks?: PaperOverlayBlock[];
+  overlayPendingMarkers?: OverlayPendingMarker[];
+  overlayFailedMarkers?: OverlayFailedMarker[];
   isTranslatingOverlayPage?: boolean;
   peekingOriginal?: boolean;
   activeOverlayBlockId?: string;
+  pairedHoverBlockId?: string | null;
+  pairedHoverBbox?: MarkRect | null;
   paperTheme?: ResolvedPaperTheme;
   documentBodyLineHeight?: number;
   overlayFontFamily?: OverlayFontFamily;
@@ -343,6 +363,9 @@ interface PdfPageCardProps {
   onSelectMark?: (mark: PaperMark) => void;
   onSelectOverlaySentence?: (selection: OverlaySentenceSelection) => void;
   onHoverOverlayOverflow?: (payload: OverflowHoverPayload | null) => void;
+  onHoverOverlayBlockId?: (blockId: string | null) => void;
+  onPeekOverlaySource?: (payload: SourcePeekPayload) => void;
+  onRetryOverlayUnit?: (logicalId: string) => void;
   onJumpToVisualRef?: (
     fromPage: number,
     target: VisualRefTarget,
@@ -408,16 +431,23 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     visualRefTargets,
     overlayEnabled = false,
     overlayBlocks = [],
+    overlayPendingMarkers = [],
+    overlayFailedMarkers = [],
     isTranslatingOverlayPage = false,
     peekingOriginal = false,
     activeOverlayBlockId,
+    pairedHoverBlockId,
+    pairedHoverBbox,
     paperTheme = 'white',
     documentBodyLineHeight,
-    overlayFontFamily = 'sans',
-    overlayFontScale = 0.95,
+    overlayFontFamily = 'serif',
+    overlayFontScale = 1.0,
     onSelectMark,
     onSelectOverlaySentence,
     onHoverOverlayOverflow,
+    onHoverOverlayBlockId,
+    onPeekOverlaySource,
+    onRetryOverlayUnit,
     onJumpToVisualRef,
     onJumpBackFromTarget,
     onClickPagePoint,
@@ -709,6 +739,18 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         const nx = (coords.x - rect.left) / rect.width;
         const ny = (coords.y - rect.top) / rect.height;
 
+        // Cross-pane hover pairing in Compare mode (when hovering original left pane)
+        if (!overlayEnabled && onHoverOverlayBlockId && overlayBlocks.length > 0) {
+          const matchedBlk = overlayBlocks.find(
+            (b) =>
+              nx >= b.bbox.x - 0.005 &&
+              nx <= b.bbox.x + b.bbox.w + 0.005 &&
+              ny >= b.bbox.y - 0.005 &&
+              ny <= b.bbox.y + b.bbox.h + 0.005
+          );
+          onHoverOverlayBlockId(matchedBlk ? matchedBlk.id : null);
+        }
+
         const hit = hitTestRegion(regions, nx, ny);
         if (!hit) {
           setHoveredRegionId(null);
@@ -791,6 +833,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       }
       setHoveredRegionId(null);
       if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
+      if (!overlayEnabled && onHoverOverlayBlockId) onHoverOverlayBlockId(null);
     };
 
     const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -870,10 +913,15 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
           />
         )}
 
-        {/* Full-Text In-Place Chinese Overlay Layer */}
+        {/* Full-Text In-Place Chinese Overlay Layer (Two-Layer Split: Paper Backing z:3 + Crisp Text z:6) */}
         {overlayEnabled && inRange && onSelectOverlaySentence && onHoverOverlayOverflow && (
           <PdfTranslationOverlay
             blocks={overlayBlocks}
+            visualRegions={regions.filter(
+              (r) => r.kind === 'figure' || r.kind === 'table' || r.kind === 'formula'
+            )}
+            pendingMarkers={overlayPendingMarkers}
+            failedMarkers={overlayFailedMarkers}
             isTranslatingPage={isTranslatingOverlayPage}
             peekingOriginal={peekingOriginal}
             paperTheme={paperTheme}
@@ -885,9 +933,26 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
             canvasReadyVersion={canvasReadyVersion}
             pageDims={dims}
             activeBlockId={activeOverlayBlockId}
+            pairedHoverBlockId={pairedHoverBlockId}
             onSelectSentence={onSelectOverlaySentence}
             onHoverRects={setHoverPreviewRects}
+            onHoverBlockId={onHoverOverlayBlockId}
             onHoverOverflow={onHoverOverlayOverflow}
+            onPeekSource={onPeekOverlaySource}
+            onRetryFailedUnit={onRetryOverlayUnit}
+          />
+        )}
+
+        {/* Compare Mode Cross-Pane Paired Highlight on Original Left Pane */}
+        {!overlayEnabled && pairedHoverBbox && (
+          <div
+            className="compare-paired-highlight"
+            style={{
+              left: `${Math.max(0, pairedHoverBbox.x - 0.004) * 100}%`,
+              top: `${Math.max(0, pairedHoverBbox.y - 0.003) * 100}%`,
+              width: `${Math.min(1, pairedHoverBbox.w + 0.008) * 100}%`,
+              height: `${Math.min(1, pairedHoverBbox.h + 0.006) * 100}%`,
+            }}
           />
         )}
 
@@ -1088,10 +1153,13 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   translationSettingsKey = '',
   pdfPaperTheme = 'auto',
   onPdfPaperThemeChange,
-  overlayFontFamily = 'sans',
-  overlayFontScale = 0.95,
+  overlayFontFamily = 'serif',
+  overlayFontScale = 1.0,
+  overlayPreserveCitations = false,
   onOverlayFontFamilyChange,
   onOverlayFontScaleChange,
+  onOverlayPreserveCitationsChange,
+  onCompareModeChange,
   translationFontSize = 14,
   hidden = false,
   bridge,
@@ -1113,11 +1181,16 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 }) => {
   const isParsed = Boolean(layout && layout.regions.length > 0);
   const paneRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const compareLeftScrollRef = useRef<HTMLDivElement>(null);
+  const compareRightScrollRef = useRef<HTMLDivElement>(null);
+  const compareSyncLockRef = useRef<{ source: 'left' | 'right'; until: number } | null>(null);
   const stackRef = useRef<HTMLDivElement>(null);
   const attachFileRef = useRef<HTMLInputElement>(null);
   const dockRef = useRef<HTMLDivElement>(null);
   const overlayPopoverRef = useRef<HTMLDivElement>(null);
+  const sourcePeekRef = useRef<HTMLDivElement>(null);
 
   const onPageChangeRef = useRef(onPageChange);
   onPageChangeRef.current = onPageChange;
@@ -1300,14 +1373,38 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [findHits, setFindHits] = useState<SearchHit[]>([]);
   const [findLoading, setFindLoading] = useState(false);
 
-  // Full-text in-place Chinese overlay translation state & viewport-first scheduler refs
-  const [overlayEnabled, setOverlayEnabled] = useState(false);
+  // Full-text Agentero-inspired 4-view reading mode: 原文 / 译文 / 对照 / 双语
+  const [viewMode, setViewMode] = useState<PdfReadViewMode>('original');
+  const overlayEnabled = viewMode !== 'original';
   const [hasSavedOverlay, setHasSavedOverlay] = useState(Boolean(paper.hasOverlay));
   const [overlayBlocksByPage, setOverlayBlocksByPage] = useState<
     Map<number, PaperOverlayBlock[]>
   >(() => new Map());
+  const [overlayPendingByPage, setOverlayPendingByPage] = useState<
+    Map<number, OverlayPendingMarker[]>
+  >(() => new Map());
+  const [bilingualPendingUnits, setBilingualPendingUnits] = useState<BilingualPendingUnit[]>(
+    []
+  );
+  const [compareHoveredBlockId, setCompareHoveredBlockId] = useState<string | null>(null);
+  const [sourcePeek, setSourcePeek] = useState<SourcePeekPayload | null>(null);
+  const [sourcePeekRetranslating, setSourcePeekRetranslating] = useState(false);
+  const [sourcePeekCopied, setSourcePeekCopied] = useState(false);
 
-  // Compute ONE single uniform body line height across the entire paper so every page & paragraph matches
+  // Notify parent when entering/leaving Compare view so right drawer auto-collapses for 50/50 split
+  const onCompareModeChangeRef = useRef(onCompareModeChange);
+  onCompareModeChangeRef.current = onCompareModeChange;
+  useEffect(() => {
+    onCompareModeChangeRef.current?.(viewMode === 'compare');
+  }, [viewMode]);
+
+  useEffect(() => {
+    return () => {
+      onCompareModeChangeRef.current?.(false);
+    };
+  }, []);
+
+  // Compute ONE single uniform body font size across the entire paper so every page & paragraph matches
   const documentBodyLineHeight = useMemo(() => {
     const allBlocks: PaperOverlayBlock[] = [];
     for (const list of overlayBlocksByPage.values()) {
@@ -1333,11 +1430,47 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [activeOverlayBlockId, setActiveOverlayBlockId] = useState<string | undefined>();
   const [overflowHover, setOverflowHover] = useState<OverflowHoverPayload | null>(null);
 
+  const failedMarkersByPage = useMemo(() => {
+    const map = new Map<number, OverlayFailedMarker[]>();
+    for (const u of overlayFailedUnits.values()) {
+      for (const sl of u.slices) {
+        const list = map.get(sl.page) || [];
+        list.push({
+          id: sl.id,
+          logicalId: u.logicalId,
+          bbox: sl.bbox,
+        });
+        map.set(sl.page, list);
+      }
+    }
+    return map;
+  }, [overlayFailedUnits]);
+
+  const compareHoveredBlock = useMemo(() => {
+    if (!compareHoveredBlockId) return null;
+    for (const list of overlayBlocksByPage.values()) {
+      const hit = list.find((b) => b.id === compareHoveredBlockId);
+      if (hit) return hit;
+    }
+    return null;
+  }, [compareHoveredBlockId, overlayBlocksByPage]);
+
   const overlayRunTokenRef = useRef(0);
   const currentPageRef = useRef(currentPage);
   currentPageRef.current = currentPage;
   const bilibiliModelRef = useRef(bilibiliModel);
   bilibiliModelRef.current = bilibiliModel;
+  const preserveCitationsRef = useRef(overlayPreserveCitations);
+  const prevPreserveCitationsRef = useRef(overlayPreserveCitations);
+  const skipPersistedOnceRef = useRef(false);
+  preserveCitationsRef.current = overlayPreserveCitations;
+
+  useEffect(() => {
+    if (prevPreserveCitationsRef.current !== overlayPreserveCitations) {
+      prevPreserveCitationsRef.current = overlayPreserveCitations;
+      skipPersistedOnceRef.current = true;
+    }
+  }, [overlayPreserveCitations]);
 
   const committedScaleRef = useRef(scale);
   committedScaleRef.current = scale;
@@ -1370,13 +1503,15 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
   // Auto-Fit Width ResizeObserver: smoothly GPU-scales during window/pane resize drag,
   // then commits a crisp offscreen-buffered redraw after 120ms settle with ZERO flicker.
+  // Automatically adapts to 50/50 split width in Compare mode.
   useEffect(() => {
-    const container = scrollRef.current;
-    if (!container || !pdfDoc || !autoFitWidth || hidden) return;
+    const container =
+      viewMode === 'compare' ? compareLeftScrollRef.current : scrollRef.current;
+    if (!container || !pdfDoc || !autoFitWidth || hidden || viewMode === 'bilingual') return;
 
     const computeFitScale = (clientW: number): number => {
       const baseW = firstPageBaseWidthRef.current || 595;
-      const avail = Math.max(240, clientW - 28);
+      const avail = Math.max(200, clientW - 28);
       return Number(
         Math.max(MIN_SCALE, Math.min(MAX_SCALE, avail / baseW)).toFixed(3)
       );
@@ -1401,7 +1536,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       }
 
       // Live 60fps GPU preview while dragging split-pane or window edge
-      if (stackRef.current) {
+      if (stackRef.current && viewMode !== 'compare') {
         const ratio = targetScale / committedScaleRef.current;
         stackRef.current.style.transformOrigin = 'top center';
         stackRef.current.style.transform = `scale(${ratio})`;
@@ -1413,7 +1548,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       }
       resizeFitTimerRef.current = window.setTimeout(() => {
         resizeFitTimerRef.current = null;
-        const latestW = scrollRef.current?.clientWidth || clientW;
+        const latestEl =
+          viewMode === 'compare' ? compareLeftScrollRef.current : scrollRef.current;
+        const latestW = latestEl?.clientWidth || clientW;
         const finalScale = computeFitScale(latestW);
         if (stackRef.current) {
           stackRef.current.style.transform = '';
@@ -1425,7 +1562,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       }, 120);
     };
 
-    // Fit immediately when autoFitWidth is turned on or returning from hidden tab
+    // Fit immediately when autoFitWidth is turned on, switching into Compare, or returning from hidden tab
     syncWidth(container.clientWidth, true);
 
     const ro = new ResizeObserver((entries) => {
@@ -1446,7 +1583,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         stackRef.current.style.transformOrigin = '';
       }
     };
-  }, [pdfDoc, autoFitWidth, hidden]);
+  }, [pdfDoc, autoFitWidth, hidden, viewMode]);
 
   // Extract multi-level Table of Contents (H1 / H2 / H3) from PDF outline, font hierarchy, and layout headings
   useEffect(() => {
@@ -1697,44 +1834,60 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     };
   }, []);
 
-  // Close bottom dock automatically whenever entering full-text overlay mode
+  // Close bottom dock automatically whenever entering any translated view; clean popovers on mode switch
   useEffect(() => {
-    if (overlayEnabled) {
+    setSourcePeek(null);
+    setOverflowHover(null);
+    setCompareHoveredBlockId(null);
+    if (viewMode === 'translated' || viewMode === 'bilingual') {
       setDockState(null);
       setAppendMode(false);
-    } else {
+    } else if (viewMode === 'original') {
       setOverlayPopover(null);
       setActiveOverlayBlockId(undefined);
     }
-  }, [overlayEnabled]);
+  }, [viewMode]);
 
-  // Dismiss overlay sentence popover on outside click
+  // Dismiss overlay sentence popover & right-click source peek card on outside click
   useEffect(() => {
-    if (!overlayPopover) return;
+    if (!overlayPopover && !sourcePeek) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (overlayPopoverRef.current?.contains(e.target as Node)) return;
-      if ((e.target as HTMLElement | null)?.closest('.overlay-block')) return;
-      setOverlayPopover(null);
-      setActiveHighlights([]);
-      setActiveOverlayBlockId(undefined);
+      const target = e.target as HTMLElement | null;
+      if (overlayPopover && !overlayPopoverRef.current?.contains(target)) {
+        if (!target?.closest('.overlay-block')) {
+          setOverlayPopover(null);
+          setActiveHighlights([]);
+          setActiveOverlayBlockId(undefined);
+        }
+      }
+      if (sourcePeek && !sourcePeekRef.current?.contains(target)) {
+        setSourcePeek(null);
+      }
     };
     window.addEventListener('mousedown', onPointerDown);
     return () => window.removeEventListener('mousedown', onPointerDown);
-  }, [overlayPopover]);
+  }, [overlayPopover, sourcePeek]);
+
+  const handleSelectViewMode = useCallback(
+    (nextMode: PdfReadViewMode) => {
+      if (nextMode !== 'original' && !isParsed) {
+        if (hasParserToken) {
+          onToast('全文翻译视图需要基于版面解析结果，正在为你启动 PaddleOCR 解析…');
+          onStartParse(false);
+        } else {
+          onToast('请先配置百度 PaddleOCR Access Token 并解析版面后再启用全文翻译视图');
+          onOpenParserSettings?.();
+        }
+        return;
+      }
+      setViewMode(nextMode);
+    },
+    [isParsed, hasParserToken, onStartParse, onOpenParserSettings, onToast]
+  );
 
   const handleToggleOverlayMode = useCallback(() => {
-    if (!overlayEnabled && !isParsed) {
-      if (hasParserToken) {
-        onToast('全文译需要基于版面解析结果，正在为你启动 PaddleOCR 解析…');
-        onStartParse(false);
-      } else {
-        onToast('请先配置百度 PaddleOCR Access Token 并解析版面后再启用全文译');
-        onOpenParserSettings?.();
-      }
-      return;
-    }
-    setOverlayEnabled((v) => !v);
-  }, [overlayEnabled, isParsed, hasParserToken, onStartParse, onOpenParserSettings, onToast]);
+    handleSelectViewMode(viewMode === 'original' ? 'translated' : 'original');
+  }, [viewMode, handleSelectViewMode]);
 
   // Keyboard shortcuts: Cmd+/-/0 zoom, Cmd+F find, Cmd+Shift+Y full-text overlay, Esc dismiss
   useEffect(() => {
@@ -1775,7 +1928,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       }
 
       if (!inInput && e.key === 'Escape') {
-        if (overlayPopover) {
+        if (sourcePeek) {
+          setSourcePeek(null);
+        } else if (overlayPopover) {
           setOverlayPopover(null);
           setActiveHighlights([]);
           setActiveOverlayBlockId(undefined);
@@ -1804,7 +1959,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', resetPeek);
     };
-  }, [hidden, dockState, overlayPopover, handleToggleOverlayMode]);
+  }, [hidden, dockState, overlayPopover, sourcePeek, handleToggleOverlayMode]);
 
   // Load PDF in chunks over app-only MCP tools
   useEffect(() => {
@@ -1823,15 +1978,19 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       setJumpBackState(null);
       setPulsingTarget(null);
       overlayRunTokenRef.current++;
-      setOverlayEnabled(false);
+      setViewMode('original');
       setHasSavedOverlay(Boolean(paper.hasOverlay));
       setOverlayBlocksByPage(new Map());
+      setOverlayPendingByPage(new Map());
+      setBilingualPendingUnits([]);
       setOverlayTranslatedPages(new Set());
       setOverlayActivePages(new Set());
       setOverlayRunning(false);
       setOverlayFailedUnits(new Map());
       setRetryingFailedOverlay(false);
       setActiveOverlayBlockId(undefined);
+      setCompareHoveredBlockId(null);
+      setSourcePeek(null);
       setOverflowHover(null);
       setOverlayPopover(null);
       handledJumpNonceRef.current = null;
@@ -1975,30 +2134,47 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
   const scrollToPage = useCallback(
     (pageNum: number, highlightId?: string, regionId?: string, yNorm?: number) => {
-      if (!scrollRef.current || !pdfDoc) return;
+      if (!pdfDoc) return;
       const clamped = Math.max(1, Math.min(pdfDoc.numPages, pageNum));
-      const target = scrollRef.current.querySelector<HTMLElement>(
-        `[data-page-num="${clamped}"]`
-      );
-      if (target) {
-        const containerRect = scrollRef.current.getBoundingClientRect();
+
+      const scrollSingleContainer = (container: HTMLDivElement | null) => {
+        if (!container) return;
+        const target = container.querySelector<HTMLElement>(
+          `[data-page-num="${clamped}"]`
+        );
+        if (!target) return;
+        const containerRect = container.getBoundingClientRect();
         const targetRect = target.getBoundingClientRect();
         const pageTopInContainer =
-          scrollRef.current.scrollTop + (targetRect.top - containerRect.top);
-        programmaticScrollUntilRef.current = Date.now() + 450;
+          container.scrollTop + (targetRect.top - containerRect.top);
         if (typeof yNorm === 'number' && yNorm > 0.02) {
           const offsetWithinPage = Math.max(0, target.offsetHeight * yNorm - 24);
-          scrollRef.current.scrollTo({
+          container.scrollTo({
             top: Math.max(0, pageTopInContainer + offsetWithinPage),
             behavior: 'smooth',
           });
         } else {
-          scrollRef.current.scrollTo({
+          container.scrollTo({
             top: Math.max(0, pageTopInContainer - 12),
             behavior: 'smooth',
           });
         }
+      };
+
+      programmaticScrollUntilRef.current = Date.now() + 450;
+      if (viewMode === 'compare') {
+        compareSyncLockRef.current = { source: 'left', until: Date.now() + 500 };
+        scrollSingleContainer(compareLeftScrollRef.current);
+        scrollSingleContainer(compareRightScrollRef.current);
+      } else if (viewMode === 'bilingual') {
+        const el = bodyRef.current?.querySelector<HTMLElement>(
+          `[data-bilingual-page="${clamped}"]`
+        );
+        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else {
+        scrollSingleContainer(scrollRef.current);
       }
+
       setCurrentPage(clamped);
       setPageInput(String(clamped));
       onPageChangeRef.current?.(clamped);
@@ -2012,7 +2188,60 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         setTimeout(() => setPulsingRegionId(undefined), 3200);
       }
     },
-    [pdfDoc]
+    [pdfDoc, viewMode]
+  );
+
+  const handleComparePaneScroll = useCallback(
+    (source: 'left' | 'right') => {
+      setOverflowHover((prev) => (prev ? null : prev));
+      setOverlayPopover((prev) => (prev ? null : prev));
+      setSourcePeek((prev) => (prev ? null : prev));
+
+      const lock = compareSyncLockRef.current;
+      if (lock && lock.source !== source && Date.now() < lock.until) {
+        return;
+      }
+      const srcEl =
+        source === 'left' ? compareLeftScrollRef.current : compareRightScrollRef.current;
+      const dstEl =
+        source === 'left' ? compareRightScrollRef.current : compareLeftScrollRef.current;
+      if (!srcEl || !dstEl) return;
+
+      compareSyncLockRef.current = { source, until: Date.now() + 80 };
+      const srcMax = Math.max(1, srcEl.scrollHeight - srcEl.clientHeight);
+      const dstMax = Math.max(1, dstEl.scrollHeight - dstEl.clientHeight);
+      const ratio = srcEl.scrollTop / srcMax;
+      const targetTop = Math.round(ratio * dstMax);
+      if (Math.abs(dstEl.scrollTop - targetTop) > 1) {
+        dstEl.scrollTop = targetTop;
+      }
+
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        const pages = srcEl.querySelectorAll<HTMLElement>('.pdf-page-wrapper');
+        const cRect = srcEl.getBoundingClientRect();
+        let bestPage = currentPageRef.current;
+        let bestOverlap = -1;
+        pages.forEach((el) => {
+          const r = el.getBoundingClientRect();
+          const ov = Math.max(
+            0,
+            Math.min(r.bottom, cRect.bottom) - Math.max(r.top, cRect.top)
+          );
+          if (ov > bestOverlap) {
+            bestOverlap = ov;
+            bestPage = Number(el.dataset.pageNum || 1);
+          }
+        });
+        if (bestPage !== currentPageRef.current) {
+          setCurrentPage(bestPage);
+          setPageInput(String(bestPage));
+          onPageChangeRef.current?.(bestPage);
+        }
+      });
+    },
+    []
   );
 
   // Execute each jumpRequest at most once (keyed by nonce) so re-renders, scrolling,
@@ -2060,6 +2289,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const handleScroll = useCallback(() => {
     setOverflowHover((prev) => (prev ? null : prev));
     setOverlayPopover((prev) => (prev ? null : prev));
+    setSourcePeek((prev) => (prev ? null : prev));
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null;
@@ -2285,12 +2515,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   );
 
   // Viewport-first (P0 currentPage -> P1 adjacent -> P2 remaining) full-text overlay scheduler (OCR-only).
-  // Caps concurrent MCP batches at 2 to strictly respect Antigravity's 24-call host limit.
+  // Caps concurrent MCP batches at 1 worker to strictly respect Antigravity's 24-call host limit.
   useEffect(() => {
     if (!overlayEnabled || !pdfDoc || !isParsed) {
       overlayRunTokenRef.current++;
       setOverlayRunning(false);
       setOverlayActivePages(new Set());
+      setOverlayPendingByPage(new Map());
+      setBilingualPendingUnits([]);
       setOverlayFailedUnits(new Map());
       setOverflowHover(null);
       return;
@@ -2300,6 +2532,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     const doc = pdfDoc;
     const totalPages = doc.numPages;
     const desiredLayoutSource = 'paddle' as const;
+    const preserveCitations = preserveCitationsRef.current;
 
     let firstErrorNotified = false;
 
@@ -2308,6 +2541,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       const blocksMap = new Map<number, PaperOverlayBlock[]>();
       const completedPages = new Set<number>();
       const knownSliceIds = new Set<string>();
+      const pendingByLogicalId = new Map<string, BilingualPendingUnit>();
+
+      const publishBilingualPending = () => {
+        if (overlayRunTokenRef.current !== token) return;
+        setBilingualPendingUnits(Array.from(pendingByLogicalId.values()));
+      };
 
       try {
         const res = await bridge.callTool<{ overlay: PaperOverlayDocument | null }>(
@@ -2321,7 +2560,11 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           setHasSavedOverlay(true);
         }
 
+        const forceReextractForToggle = skipPersistedOnceRef.current;
+        skipPersistedOnceRef.current = false;
+
         if (
+          !forceReextractForToggle &&
           persisted &&
           persisted.layoutSource === desiredLayoutSource &&
           (persisted.extractorVersion ?? 1) === OVERLAY_EXTRACTOR_VERSION
@@ -2332,13 +2575,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             blocksMap.set(blk.page, list);
             knownSliceIds.add(blk.id);
           }
-          for (const p of persisted.translatedPages || []) {
-            if (p >= 1 && p <= totalPages) completedPages.add(p);
-          }
+          // NEVER blindly mark persisted.translatedPages as completed: a page with even 1
+          // stitched or partial-batch block would otherwise permanently skip its remaining
+          // paragraphs! Every page is verified in <3ms against knownSliceIds below, skipping
+          // fully-covered pages with 0 network calls and automatically finishing partial pages.
           setOverlayBlocksByPage(new Map(blocksMap));
-          setOverlayTranslatedPages(new Set(completedPages));
+          setOverlayTranslatedPages(new Set());
         } else {
-          // Layout upgraded (e.g. local -> paddle): server retains translationMap for fast re-mapping
+          // Layout or extractor upgraded: server retains translationMap for zero-cost re-mapping
           setOverlayBlocksByPage(new Map());
           setOverlayTranslatedPages(new Set());
         }
@@ -2347,16 +2591,26 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       }
 
       if (overlayRunTokenRef.current !== token) return;
-      if (completedPages.size >= totalPages) {
-        setOverlayRunning(false);
-        setOverlayActivePages(new Set());
-        return;
-      }
 
       const inFlightPages = new Set<number>();
       const inFlightSliceIds = new Set<string>();
+      const inFlightMarkersBySliceId = new Map<
+        string,
+        { page: number; marker: OverlayPendingMarker }
+      >();
       const failedPages = new Set<number>();
       const extractedCache = new Map<number, Promise<PageOverlayExtractionResult>>();
+
+      const publishPendingMarkers = () => {
+        if (overlayRunTokenRef.current !== token) return;
+        const map = new Map<number, OverlayPendingMarker[]>();
+        for (const entry of inFlightMarkersBySliceId.values()) {
+          const list = map.get(entry.page) || [];
+          list.push(entry.marker);
+          map.set(entry.page, list);
+        }
+        setOverlayPendingByPage(map);
+      };
 
       const getExtractedPage = (p: number): Promise<PageOverlayExtractionResult> => {
         const hit = extractedCache.get(p);
@@ -2365,6 +2619,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           pdfDoc: doc,
           pageNum: p,
           layout,
+          preserveCitations,
         });
         extractedCache.set(p, job);
         return job;
@@ -2394,6 +2649,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         if (incoming.length === 0) return;
         for (const blk of incoming) {
           knownSliceIds.add(blk.id);
+          if (blk.logicalGroupId) pendingByLogicalId.delete(blk.logicalGroupId);
+          pendingByLogicalId.delete(blk.id);
           const list = blocksMap.get(blk.page) || [];
           const existIdx = list.findIndex((x) => x.id === blk.id);
           if (existIdx >= 0) {
@@ -2405,6 +2662,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           blocksMap.set(blk.page, list);
         }
         setOverlayBlocksByPage(new Map(blocksMap));
+        publishBilingualPending();
         setHasSavedOverlay(true);
       };
 
@@ -2417,7 +2675,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           if (pageNum === null) break;
 
           inFlightPages.add(pageNum);
-          setOverlayActivePages(new Set(inFlightPages));
 
           try {
             const neighborPages: PageOverlayExtractionResult[] = [];
@@ -2455,17 +2712,45 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               continue;
             }
 
+            setOverlayActivePages((prev) => new Set(prev).add(pageNum));
+
+            for (const u of pendingUnits) {
+              const firstSlice = u.slices[0];
+              if (!pendingByLogicalId.has(u.logicalId)) {
+                pendingByLogicalId.set(u.logicalId, {
+                  logicalId: u.logicalId,
+                  page: firstSlice.page,
+                  order: firstSlice.order,
+                  kind: u.kind,
+                  headingLevel: u.headingLevel,
+                  sourceText: u.text,
+                  regionId: firstSlice.regionId,
+                  status: 'pending',
+                });
+              }
+            }
+            publishBilingualPending();
+
             let pageHadError = false;
             for (let start = 0; start < pendingUnits.length; start += BATCH_SIZE) {
               if (overlayRunTokenRef.current !== token) break;
               const chunk = pendingUnits.slice(start, start + BATCH_SIZE);
               const chunkSliceIds: string[] = [];
               for (const u of chunk) {
+                const existing = pendingByLogicalId.get(u.logicalId);
+                if (existing) existing.status = 'running';
                 for (const s of u.slices) {
                   inFlightSliceIds.add(s.id);
+                  inFlightMarkersBySliceId.set(s.id, {
+                    page: s.page,
+                    marker: { id: s.id, bbox: s.bbox },
+                  });
                   chunkSliceIds.push(s.id);
                 }
               }
+              publishPendingMarkers();
+              publishBilingualPending();
+
               let batchRes: {
                 blocks: PaperOverlayBlock[];
                 translatedPages: number[];
@@ -2481,20 +2766,28 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   layout_source: desiredLayoutSource,
                   total_pages: totalPages,
                   bilibili_model: bilibiliModelRef.current,
+                  preserve_citations: preserveCitations,
                   items: chunk.map((u) => ({
                     logical_id: u.logicalId,
                     text: u.text,
                     kind: u.kind,
                     heading_level: u.headingLevel,
                     is_bold: u.isBold,
+                    is_italic: u.isItalic,
                     slices: u.slices.map((s) => ({
                       id: s.id,
                       page: s.page,
                       order: s.order,
                       heading_level: s.headingLevel,
                       is_bold: s.isBold,
+                      is_italic: s.isItalic,
                       bbox: s.bbox,
                       avg_line_height: s.avgLineHeight,
+                      source_font_size: s.sourceFontSize,
+                      first_line_indent: s.firstLineIndent,
+                      text_align: s.textAlign,
+                      column_x1: s.columnX1,
+                      column_x2: s.columnX2,
                       source_text: s.sourceText,
                       region_id: s.regionId,
                     })),
@@ -2502,36 +2795,51 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 });
               } catch (batchErr) {
                 pageHadError = true;
+                const errMsg =
+                  batchErr instanceof Error ? batchErr.message : String(batchErr);
                 setOverlayFailedUnits((prev) => {
                   const next = new Map(prev);
-                  for (const u of chunk) next.set(u.logicalId, u);
+                  for (const u of chunk) {
+                    next.set(u.logicalId, u);
+                    const pEntry = pendingByLogicalId.get(u.logicalId);
+                    if (pEntry) {
+                      pEntry.status = 'failed';
+                      pEntry.error = errMsg;
+                    }
+                  }
                   return next;
                 });
+                publishBilingualPending();
                 if (!firstErrorNotified && overlayRunTokenRef.current === token) {
                   firstErrorNotified = true;
-                  onToast(
-                    `部分段落翻译失败，可点击顶部「重译」按钮补译：${
-                      batchErr instanceof Error ? batchErr.message : String(batchErr)
-                    }`
-                  );
+                  onToast(`部分段落翻译失败，可点击段尾「重译」按钮补译：${errMsg}`);
                 }
                 continue;
               } finally {
                 for (const id of chunkSliceIds) {
                   inFlightSliceIds.delete(id);
+                  inFlightMarkersBySliceId.delete(id);
                 }
+                publishPendingMarkers();
               }
 
               if (overlayRunTokenRef.current !== token) break;
               mergeIncomingBlocks(batchRes.blocks || []);
 
-              const failedIds = new Set((batchRes.errors || []).map((e) => e.logicalId));
+              const errById = new Map(
+                (batchRes.errors || []).map((e) => [e.logicalId, e.error])
+              );
               setOverlayFailedUnits((prev) => {
                 let changed = false;
                 const next = new Map(prev);
                 for (const u of chunk) {
-                  if (failedIds.has(u.logicalId)) {
+                  if (errById.has(u.logicalId)) {
                     next.set(u.logicalId, u);
+                    const pEntry = pendingByLogicalId.get(u.logicalId);
+                    if (pEntry) {
+                      pEntry.status = 'failed';
+                      pEntry.error = errById.get(u.logicalId);
+                    }
                     changed = true;
                   } else if (next.has(u.logicalId)) {
                     next.delete(u.logicalId);
@@ -2540,13 +2848,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 }
                 return changed ? next : prev;
               });
+              publishBilingualPending();
 
               if (batchRes.errors && batchRes.errors.length > 0) {
                 pageHadError = true;
                 if (!firstErrorNotified) {
                   firstErrorNotified = true;
                   onToast(
-                    `有段落翻译暂未成功（可点工具栏补译）：${batchRes.errors[0].error}`
+                    `有段落翻译暂未成功（可点段尾或顶部重译）：${batchRes.errors[0].error}`
                   );
                 }
               }
@@ -2580,6 +2889,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       if (overlayRunTokenRef.current === token) {
         setOverlayRunning(false);
         setOverlayActivePages(new Set());
+        setOverlayPendingByPage(new Map());
       }
     };
 
@@ -2587,7 +2897,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     return () => {
       overlayRunTokenRef.current++;
     };
-  }, [overlayEnabled, pdfDoc, layout, paper.paperId, bridge, onToast]);
+  }, [overlayEnabled, pdfDoc, layout, paper.paperId, overlayPreserveCitations, bridge, onToast]);
 
   const handleRetryFailedOverlayUnits = useCallback(async () => {
     if (!pdfDoc || !overlayEnabled || !isParsed || retryingFailedOverlay) return;
@@ -2611,6 +2921,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             layout_source: 'paddle',
             total_pages: pdfDoc.numPages,
             bilibili_model: bilibiliModel,
+            preserve_citations: overlayPreserveCitations,
             force_refresh: true,
             items: chunk.map((u) => ({
               logical_id: u.logicalId,
@@ -2618,14 +2929,21 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               kind: u.kind,
               heading_level: u.headingLevel,
               is_bold: u.isBold,
+              is_italic: u.isItalic,
               slices: u.slices.map((s) => ({
                 id: s.id,
                 page: s.page,
                 order: s.order,
                 heading_level: s.headingLevel,
                 is_bold: s.isBold,
+                is_italic: s.isItalic,
                 bbox: s.bbox,
                 avg_line_height: s.avgLineHeight,
+                source_font_size: s.sourceFontSize,
+                first_line_indent: s.firstLineIndent,
+                text_align: s.textAlign,
+                column_x1: s.columnX1,
+                column_x2: s.columnX2,
                 source_text: s.sourceText,
                 region_id: s.regionId,
               })),
@@ -2659,6 +2977,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             }
           }
           setOverlayFailedUnits(new Map(remainingFailed));
+          setBilingualPendingUnits((prev) =>
+            prev.filter((p) => remainingFailed.has(p.logicalId))
+          );
         } catch {
           // keep chunk in remainingFailed
         }
@@ -2680,11 +3001,226 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     isParsed,
     retryingFailedOverlay,
     overlayFailedUnits,
+    overlayPreserveCitations,
     bridge,
     paper.paperId,
     bilibiliModel,
     onToast,
   ]);
+
+  const handleRetrySingleFailedUnit = useCallback(
+    async (logicalId: string) => {
+      if (!pdfDoc || !isParsed) return;
+      const unit = overlayFailedUnits.get(logicalId);
+      if (!unit) return;
+
+      // Show tail spinner on this unit while retrying
+      setOverlayPendingByPage((prev) => {
+        const next = new Map(prev);
+        for (const s of unit.slices) {
+          const list = [...(next.get(s.page) || []), { id: s.id, bbox: s.bbox }];
+          next.set(s.page, list);
+        }
+        return next;
+      });
+
+      try {
+        const res = await bridge.callTool<{
+          blocks: PaperOverlayBlock[];
+          errors?: Array<{ logicalId: string; error: string }>;
+        }>('app_translate_overlay_batch', {
+          paper_id: paper.paperId,
+          layout_source: 'paddle',
+          total_pages: pdfDoc.numPages,
+          bilibili_model: bilibiliModel,
+          preserve_citations: overlayPreserveCitations,
+          force_refresh: true,
+          items: [
+            {
+              logical_id: unit.logicalId,
+              text: unit.text,
+              kind: unit.kind,
+              heading_level: unit.headingLevel,
+              is_bold: unit.isBold,
+              is_italic: unit.isItalic,
+              slices: unit.slices.map((s) => ({
+                id: s.id,
+                page: s.page,
+                order: s.order,
+                heading_level: s.headingLevel,
+                is_bold: s.isBold,
+                is_italic: s.isItalic,
+                bbox: s.bbox,
+                avg_line_height: s.avgLineHeight,
+                source_font_size: s.sourceFontSize,
+                first_line_indent: s.firstLineIndent,
+                text_align: s.textAlign,
+                column_x1: s.columnX1,
+                column_x2: s.columnX2,
+                source_text: s.sourceText,
+                region_id: s.regionId,
+              })),
+            },
+          ],
+        });
+
+        const incoming = res.blocks || [];
+        if (incoming.length > 0) {
+          setOverlayBlocksByPage((prev) => {
+            const next = new Map(prev);
+            for (const blk of incoming) {
+              const list = [...(next.get(blk.page) || [])];
+              const idx = list.findIndex((x) => x.id === blk.id);
+              if (idx >= 0) list[idx] = blk;
+              else list.push(blk);
+              list.sort(
+                (a, b) => (a.order ?? 0) - (b.order ?? 0) || a.bbox.y - b.bbox.y
+              );
+              next.set(blk.page, list);
+            }
+            return next;
+          });
+          setOverlayFailedUnits((prev) => {
+            const next = new Map(prev);
+            next.delete(logicalId);
+            return next;
+          });
+          setBilingualPendingUnits((prev) =>
+            prev.filter((p) => p.logicalId !== logicalId)
+          );
+          setHasSavedOverlay(true);
+          onToast('已重新翻译该段落');
+        } else {
+          onToast(
+            `单段重译失败：${res.errors?.[0]?.error || '请稍后再试'}`
+          );
+        }
+      } catch (err) {
+        onToast(`单段重译失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setOverlayPendingByPage((prev) => {
+          const next = new Map(prev);
+          const rmIds = new Set(unit.slices.map((s) => s.id));
+          for (const [p, list] of next.entries()) {
+            const filtered = list.filter((m) => !rmIds.has(m.id));
+            if (filtered.length === 0) next.delete(p);
+            else next.set(p, filtered);
+          }
+          return next;
+        });
+      }
+    },
+    [
+      pdfDoc,
+      isParsed,
+      overlayFailedUnits,
+      overlayPreserveCitations,
+      bridge,
+      paper.paperId,
+      bilibiliModel,
+      onToast,
+    ]
+  );
+
+  const handleRetranslateSingleBlock = useCallback(
+    async (block: PaperOverlayBlock) => {
+      if (!pdfDoc || !isParsed) return;
+      // Collect all sibling slices if part of a stitched cross-column/cross-page logical group
+      const groupSlices: PaperOverlayBlock[] = [];
+      if (block.logicalGroupId) {
+        for (const list of overlayBlocksByPage.values()) {
+          for (const b of list) {
+            if (b.logicalGroupId === block.logicalGroupId) {
+              groupSlices.push(b);
+            }
+          }
+        }
+        groupSlices.sort(
+          (a, b) => a.page - b.page || (a.order ?? 0) - (b.order ?? 0)
+        );
+      }
+      const slicesToRun = groupSlices.length > 0 ? groupSlices : [block];
+      const logicalText = block.fullLogicalSource || block.sourceText;
+      const logicalId = block.logicalGroupId || block.id;
+
+      try {
+        const res = await bridge.callTool<{ blocks: PaperOverlayBlock[] }>(
+          'app_translate_overlay_batch',
+          {
+            paper_id: paper.paperId,
+            layout_source: 'paddle',
+            total_pages: pdfDoc.numPages,
+            bilibili_model: bilibiliModel,
+            preserve_citations: overlayPreserveCitations,
+            force_refresh: true,
+            items: [
+              {
+                logical_id: logicalId,
+                text: logicalText,
+                kind: block.kind,
+                heading_level: block.headingLevel,
+                is_bold: block.isBold,
+                is_italic: block.isItalic,
+                slices: slicesToRun.map((s) => ({
+                  id: s.id,
+                  page: s.page,
+                  order: s.order,
+                  heading_level: s.headingLevel,
+                  is_bold: s.isBold,
+                  is_italic: s.isItalic,
+                  bbox: s.bbox,
+                  avg_line_height: s.avgLineHeight,
+                  source_font_size: s.sourceFontSize,
+                  first_line_indent: s.firstLineIndent,
+                  text_align: s.textAlign,
+                  column_x1: s.columnX1,
+                  column_x2: s.columnX2,
+                  source_text: s.sourceText,
+                  region_id: s.regionId,
+                })),
+              },
+            ],
+          }
+        );
+
+        const incoming = res.blocks || [];
+        if (incoming.length > 0) {
+          setOverlayBlocksByPage((prev) => {
+            const next = new Map(prev);
+            for (const blk of incoming) {
+              const list = [...(next.get(blk.page) || [])];
+              const idx = list.findIndex((x) => x.id === blk.id);
+              if (idx >= 0) list[idx] = blk;
+              else list.push(blk);
+              list.sort(
+                (a, b) => (a.order ?? 0) - (b.order ?? 0) || a.bbox.y - b.bbox.y
+              );
+              next.set(blk.page, list);
+            }
+            return next;
+          });
+          setSourcePeek((prev) => {
+            if (!prev) return null;
+            const updated = incoming.find((b) => b.id === prev.block.id);
+            return updated ? { ...prev, block: updated } : prev;
+          });
+          onToast('已用当前模型重新翻译本段');
+        }
+      } catch (err) {
+        onToast(`单段重译失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [
+      pdfDoc,
+      isParsed,
+      overlayBlocksByPage,
+      overlayPreserveCitations,
+      bridge,
+      paper.paperId,
+      bilibiliModel,
+      onToast,
+    ]
+  );
 
   const handleRetranslateCurrentOverlayPage = useCallback(async () => {
     if (!pdfDoc || !overlayEnabled || !isParsed) return;
@@ -2694,11 +3230,21 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     setOverlayActivePages((prev) => new Set(prev).add(pageNum));
     try {
       const neighbors: PageOverlayExtractionResult[] = [
-        await extractSinglePageOverlay({ pdfDoc, pageNum, layout }),
+        await extractSinglePageOverlay({
+          pdfDoc,
+          pageNum,
+          layout,
+          preserveCitations: overlayPreserveCitations,
+        }),
       ];
       if (pageNum < pdfDoc.numPages) {
         neighbors.push(
-          await extractSinglePageOverlay({ pdfDoc, pageNum: pageNum + 1, layout })
+          await extractSinglePageOverlay({
+            pdfDoc,
+            pageNum: pageNum + 1,
+            layout,
+            preserveCitations: overlayPreserveCitations,
+          })
         );
       }
       const units = buildLogicalOverlayUnits(neighbors).filter((u) =>
@@ -2719,6 +3265,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             layout_source: desiredLayoutSource,
             total_pages: pdfDoc.numPages,
             bilibili_model: bilibiliModel,
+            preserve_citations: overlayPreserveCitations,
             force_refresh: true,
             ...(start === 0 ? { replace_pages: [pageNum] } : {}),
             items: chunk.map((u) => ({
@@ -2727,14 +3274,21 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               kind: u.kind,
               heading_level: u.headingLevel,
               is_bold: u.isBold,
+              is_italic: u.isItalic,
               slices: u.slices.map((s) => ({
                 id: s.id,
                 page: s.page,
                 order: s.order,
                 heading_level: s.headingLevel,
                 is_bold: s.isBold,
+                is_italic: s.isItalic,
                 bbox: s.bbox,
                 avg_line_height: s.avgLineHeight,
+                source_font_size: s.sourceFontSize,
+                first_line_indent: s.firstLineIndent,
+                text_align: s.textAlign,
+                column_x1: s.columnX1,
+                column_x2: s.columnX2,
                 source_text: s.sourceText,
                 region_id: s.regionId,
               })),
@@ -2789,7 +3343,18 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         return next;
       });
     }
-  }, [pdfDoc, overlayEnabled, currentPage, layout, bridge, paper.paperId, bilibiliModel, onToast]);
+  }, [
+    pdfDoc,
+    overlayEnabled,
+    isParsed,
+    currentPage,
+    layout,
+    overlayPreserveCitations,
+    bridge,
+    paper.paperId,
+    bilibiliModel,
+    onToast,
+  ]);
 
   // Full-text overlay single-click -> recognize clicked Chinese sentence & open floating Highlight / Ask AI / Note popover (never opens bottom dock)
   const handleSelectOverlaySentence = useCallback(
@@ -3297,13 +3862,15 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       return;
     }
     setAutoFitWidth(true);
-    if (!pdfDoc || !scrollRef.current) return;
+    const activeScroll =
+      viewMode === 'compare' ? compareLeftScrollRef.current : scrollRef.current;
+    if (!pdfDoc || !activeScroll) return;
     const p = await pdfDoc.getPage(currentPage);
     const vp = p.getViewport({ scale: 1 });
     firstPageBaseWidthRef.current = vp.width || firstPageBaseWidthRef.current;
     const next = Math.max(
       MIN_SCALE,
-      Math.min(MAX_SCALE, (scrollRef.current.clientWidth - 28) / firstPageBaseWidthRef.current)
+      Math.min(MAX_SCALE, (activeScroll.clientWidth - 28) / firstPageBaseWidthRef.current)
     );
     setScale(Number(next.toFixed(3)));
   };
@@ -3423,39 +3990,41 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
           {paper.hasPdf && (
             <div className="overlay-toolbar-group">
-              <button
-                type="button"
-                className={`btn btn-sm ${overlayEnabled ? 'btn-primary' : 'btn-ghost'}`}
-                disabled={!pdfDoc}
-                onClick={handleToggleOverlayMode}
-                title={
-                  !isParsed
-                    ? '需先完成 PaddleOCR 版面解析后再启用全文译'
-                    : overlayEnabled
-                      ? '关闭全文中文覆盖层，恢复原版英文 PDF（快捷键 Cmd+Shift+Y）'
-                      : hasSavedOverlay
-                        ? '开启一键全文中文覆盖（已有本地持久化译文，0 秒即显；快捷键 Cmd+Shift+Y）'
-                        : '开启一键全文中文覆盖：按原排版盖住英文，自动保护图表/三线表/公式（快捷键 Cmd+Shift+Y）'
-                }
+              <div
+                className="segmented view-mode-segmented"
+                title="切换阅读视图：原文 / 译文（原版面覆盖）/ 对照（左右同步）/ 双语（逐段流式）；快捷键 Cmd+Shift+Y"
               >
-                {overlayEnabled && overlayRunning ? (
-                  <Loader2 size={12} className="spin" />
-                ) : (
-                  <Languages size={13} />
-                )}
-                <span>
-                  {overlayEnabled
-                    ? overlayRunning && pdfDoc
-                      ? `全文译 ${overlayTranslatedPages.size}/${pdfDoc.numPages}`
-                      : '全文译 ✓'
-                    : '全文译'}
-                </span>
-                {!overlayEnabled && hasSavedOverlay && (
-                  <span className="overlay-cached-dot" title="已保存本地全文译文" />
-                )}
-              </button>
+                {(
+                  [
+                    { id: 'original', label: '原文' },
+                    { id: 'translated', label: '译文' },
+                    { id: 'compare', label: '对照' },
+                    { id: 'bilingual', label: '双语' },
+                  ] as Array<{ id: PdfReadViewMode; label: string }>
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={viewMode === m.id ? 'active' : ''}
+                    disabled={!pdfDoc}
+                    onClick={() => handleSelectViewMode(m.id)}
+                  >
+                    {m.label}
+                    {m.id === 'translated' && viewMode === 'original' && hasSavedOverlay && (
+                      <span className="overlay-cached-dot" title="已有本地持久化译文" />
+                    )}
+                  </button>
+                ))}
+              </div>
 
-              {overlayEnabled && (
+              {overlayEnabled && overlayRunning && pdfDoc && (
+                <span className="overlay-progress-badge" title="正在后台逐页翻译">
+                  <Loader2 size={11} className="spin" />
+                  {overlayTranslatedPages.size}/{pdfDoc.numPages}
+                </span>
+              )}
+
+              {(viewMode === 'translated' || viewMode === 'compare') && (
                 <>
                   <button
                     type="button"
@@ -3484,27 +4053,28 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                       className={overlayActivePages.has(currentPage) ? 'spin' : ''}
                     />
                   </button>
-                  {overlayFailedUnits.size > 0 && (
-                    <button
-                      type="button"
-                      className="btn btn-sm overlay-retry-failed-btn"
-                      disabled={retryingFailedOverlay}
-                      onClick={handleRetryFailedOverlayUnits}
-                      title="仅重新翻译未成功的段落（不重复翻译已成功段落）"
-                    >
-                      {retryingFailedOverlay ? (
-                        <Loader2 size={12} className="spin" />
-                      ) : (
-                        <AlertCircle size={12} />
-                      )}
-                      <span>
-                        {retryingFailedOverlay
-                          ? '补译中…'
-                          : `${overlayFailedUnits.size} 段失败 · 点此重译`}
-                      </span>
-                    </button>
-                  )}
                 </>
+              )}
+
+              {overlayEnabled && overlayFailedUnits.size > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm overlay-retry-failed-btn"
+                  disabled={retryingFailedOverlay}
+                  onClick={handleRetryFailedOverlayUnits}
+                  title="仅重新翻译未成功的段落（不重复翻译已成功段落）"
+                >
+                  {retryingFailedOverlay ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : (
+                    <AlertCircle size={12} />
+                  )}
+                  <span>
+                    {retryingFailedOverlay
+                      ? '补译中…'
+                      : `${overlayFailedUnits.size} 段失败 · 补译`}
+                  </span>
+                </button>
               )}
             </div>
           )}
@@ -3687,18 +4257,30 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                     >
                       A+
                     </button>
-                    {Math.abs(overlayFontScale - 0.95) > 0.005 && (
+                    {Math.abs(overlayFontScale - 1.0) > 0.005 && (
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
                         style={{ fontSize: 10.5 }}
-                        onClick={() => onOverlayFontScaleChange?.(0.95)}
+                        onClick={() => onOverlayFontScaleChange?.(1.0)}
                       >
                         重置
                       </button>
                     )}
                   </div>
                 </div>
+
+                <label
+                  className="typography-toggle-row"
+                  title="默认隐藏正文中的 [1] 或上标数字引用；开启后将在译文中完整保留并保护引用编号"
+                >
+                  <span>译文保留引用编号 [1]</span>
+                  <input
+                    type="checkbox"
+                    checked={overlayPreserveCitations}
+                    onChange={(e) => onOverlayPreserveCitationsChange?.(e.target.checked)}
+                  />
+                </label>
 
                 <div className="typography-popover-divider" />
 
@@ -3885,8 +4467,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         </div>
       )}
 
-      {/* Reader Body: Optional Left TOC Sidebar + Scrollable PDF Canvas Stack */}
-      <div className="pdf-reader-body">
+      {/* Reader Body: Optional Left TOC Sidebar + 4-Mode Reading Canvas */}
+      <div ref={bodyRef} className="pdf-reader-body">
         {showToc && isNarrowReader && (
           <div className="pdf-toc-backdrop" onClick={() => setShowToc(false)} />
         )}
@@ -3948,7 +4530,162 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           </aside>
         )}
 
-        {/* Scrollable PDF canvas stack */}
+        {/* View Mode Content: Bilingual Flowing / Side-by-Side Compare / Single PDF Stack */}
+        {viewMode === 'bilingual' ? (
+          <BilingualReaderView
+            paperId={paper.paperId}
+            paperTitle={paper.title}
+            paperTitleZh={paper.titleZh}
+            pdfDoc={pdfDoc}
+            layout={layout}
+            overlayBlocksByPage={overlayBlocksByPage}
+            pendingUnits={bilingualPendingUnits}
+            currentPage={currentPage}
+            paperTheme={resolvedPaperTheme}
+            overlayFontFamily={overlayFontFamily}
+            overlayFontScale={overlayFontScale}
+            isTranslating={overlayRunning}
+            onCurrentPageChange={(p) => {
+              if (p !== currentPage) {
+                setCurrentPage(p);
+                setPageInput(String(p));
+                onPageChangeRef.current?.(p);
+              }
+            }}
+            onJumpToPage={(page, regionId) => {
+              setViewMode('translated');
+              requestAnimationFrame(() => {
+                scrollToPage(page, undefined, regionId);
+              });
+            }}
+            onRetranslateBlock={(blk) => void handleRetranslateSingleBlock(blk)}
+            onRetryFailedUnit={(lid) => void handleRetrySingleFailedUnit(lid)}
+            onAskAi={(quote) => sendQuoteToSideChat(quote)}
+            onInsertToNotes={async ({ page, text, translation }) => {
+              await insertToNotes({ page, text, isSentence: false }, translation);
+            }}
+            onToast={onToast}
+          />
+        ) : viewMode === 'compare' ? (
+          <div className={`pdf-compare-split paper-theme-${resolvedPaperTheme}`}>
+            {/* Left Pane: Original English PDF (Synchronized Scroll + Paired Hover) */}
+            <div className="pdf-compare-column">
+              <div className="pdf-compare-pane-label">原文</div>
+              <div
+                ref={compareLeftScrollRef}
+                className={`pdf-scroll-container pdf-compare-scroll paper-theme-${resolvedPaperTheme}`}
+                onScroll={() => handleComparePaneScroll('left')}
+                onMouseUp={handleMouseUp}
+              >
+                {pdfDoc && (
+                  <div className="pdf-pages-stack">
+                    {Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1).map(
+                      (pageNum) => (
+                        <PdfPageCard
+                          key={`${paper.paperId}-cmp-l-p${pageNum}`}
+                          pdfDoc={pdfDoc}
+                          pageNum={pageNum}
+                          scale={scale}
+                          marks={marksByPage.get(pageNum) || []}
+                          regions={regionsByPage.get(pageNum) || []}
+                          regionsById={regionsById}
+                          clickMode={clickMode}
+                          selectedRegionId={selectedRegionId}
+                          activeSentenceRects={(() => {
+                            const rects = activeHighlights
+                              .filter((h) => h.page === pageNum)
+                              .flatMap((h) => h.rects);
+                            return rects.length > 0 ? rects : undefined;
+                          })()}
+                          pulsingMarkId={pulsingMarkId}
+                          pulsingRegionId={pulsingRegionId}
+                          visualRefTargets={visualRefTargets}
+                          overlayEnabled={false}
+                          overlayBlocks={overlayBlocksByPage.get(pageNum) || []}
+                          pairedHoverBbox={
+                            compareHoveredBlock?.page === pageNum
+                              ? compareHoveredBlock.bbox
+                              : null
+                          }
+                          paperTheme={resolvedPaperTheme}
+                          onHoverOverlayBlockId={setCompareHoveredBlockId}
+                          onSelectMark={handleClickExistingMark}
+                          onJumpToVisualRef={handleJumpToVisualRef}
+                          onClickPagePoint={handleClickPagePoint}
+                          onDoubleClickWord={handleDoubleClickWord}
+                        />
+                      )
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="pdf-compare-divider" aria-hidden="true" />
+
+            {/* Right Pane: Translated PDF Overlay (Synchronized Scroll + Paired Hover) */}
+            <div className="pdf-compare-column">
+              <div className="pdf-compare-pane-label">译文</div>
+              <div
+                ref={compareRightScrollRef}
+                className={`pdf-scroll-container pdf-compare-scroll paper-theme-${resolvedPaperTheme}`}
+                onScroll={() => handleComparePaneScroll('right')}
+                onMouseUp={handleMouseUp}
+              >
+                {pdfDoc && (
+                  <div className="pdf-pages-stack">
+                    {Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1).map(
+                      (pageNum) => (
+                        <PdfPageCard
+                          key={`${paper.paperId}-cmp-r-p${pageNum}`}
+                          pdfDoc={pdfDoc}
+                          pageNum={pageNum}
+                          scale={scale}
+                          marks={marksByPage.get(pageNum) || []}
+                          regions={regionsByPage.get(pageNum) || []}
+                          regionsById={regionsById}
+                          clickMode={clickMode}
+                          selectedRegionId={selectedRegionId}
+                          activeSentenceRects={(() => {
+                            const rects = activeHighlights
+                              .filter((h) => h.page === pageNum)
+                              .flatMap((h) => h.rects);
+                            return rects.length > 0 ? rects : undefined;
+                          })()}
+                          pulsingMarkId={pulsingMarkId}
+                          pulsingRegionId={pulsingRegionId}
+                          visualRefTargets={visualRefTargets}
+                          overlayEnabled={true}
+                          overlayBlocks={overlayBlocksByPage.get(pageNum) || []}
+                          overlayPendingMarkers={overlayPendingByPage.get(pageNum) || []}
+                          overlayFailedMarkers={failedMarkersByPage.get(pageNum) || []}
+                          isTranslatingOverlayPage={overlayActivePages.has(pageNum)}
+                          peekingOriginal={peekingOriginal}
+                          activeOverlayBlockId={activeOverlayBlockId}
+                          pairedHoverBlockId={compareHoveredBlockId}
+                          paperTheme={resolvedPaperTheme}
+                          documentBodyLineHeight={documentBodyLineHeight}
+                          overlayFontFamily={overlayFontFamily}
+                          overlayFontScale={overlayFontScale}
+                          onSelectMark={handleClickExistingMark}
+                          onSelectOverlaySentence={handleSelectOverlaySentence}
+                          onHoverOverlayOverflow={setOverflowHover}
+                          onHoverOverlayBlockId={setCompareHoveredBlockId}
+                          onPeekOverlaySource={setSourcePeek}
+                          onRetryOverlayUnit={(lid) => void handleRetrySingleFailedUnit(lid)}
+                          onJumpToVisualRef={handleJumpToVisualRef}
+                          onClickPagePoint={handleClickPagePoint}
+                          onDoubleClickWord={handleDoubleClickWord}
+                        />
+                      )
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+        /* Scrollable PDF canvas stack (Original or In-Place Translated) */
         <div
           ref={scrollRef}
           className={`pdf-scroll-container paper-theme-${resolvedPaperTheme}`}
@@ -4117,8 +4854,10 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                       : undefined
                   }
                   visualRefTargets={visualRefTargets}
-                  overlayEnabled={overlayEnabled}
+                  overlayEnabled={viewMode === 'translated'}
                   overlayBlocks={overlayBlocksByPage.get(pageNum) || []}
+                  overlayPendingMarkers={overlayPendingByPage.get(pageNum) || []}
+                  overlayFailedMarkers={failedMarkersByPage.get(pageNum) || []}
                   isTranslatingOverlayPage={overlayActivePages.has(pageNum)}
                   peekingOriginal={peekingOriginal}
                   activeOverlayBlockId={activeOverlayBlockId}
@@ -4129,6 +4868,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   onSelectMark={handleClickExistingMark}
                   onSelectOverlaySentence={handleSelectOverlaySentence}
                   onHoverOverlayOverflow={setOverflowHover}
+                  onPeekOverlaySource={setSourcePeek}
+                  onRetryOverlayUnit={(lid) => void handleRetrySingleFailedUnit(lid)}
                   onJumpToVisualRef={handleJumpToVisualRef}
                   onJumpBackFromTarget={handleJumpBack}
                   onClickPagePoint={handleClickPagePoint}
@@ -4138,7 +4879,102 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             </div>
           )}
         </div>
+        )}
       </div>
+
+      {/* Agentero Right-Click Source Peek Card (Original English + Copy + Single-Block Retranslate + Ask AI) */}
+      {overlayEnabled && !peekingOriginal && sourcePeek && (
+        <div
+          ref={sourcePeekRef}
+          className="overlay-source-peek-card"
+          style={(() => {
+            const winH = window.innerHeight || 720;
+            const winW = window.innerWidth || 1024;
+            const cardW = Math.min(440, Math.max(280, winW - 32));
+            const left = Math.max(12, Math.min(winW - cardW - 12, sourcePeek.clientX - 24));
+            const spaceBelow = winH - sourcePeek.clientY;
+            if (spaceBelow < 220 && sourcePeek.clientY > 220) {
+              return {
+                left,
+                width: cardW,
+                bottom: Math.max(12, winH - sourcePeek.clientY + 8),
+              };
+            }
+            return {
+              left,
+              width: cardW,
+              top: Math.min(winH - 120, sourcePeek.clientY + 8),
+            };
+          })()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="overlay-source-peek-header">
+            <span>原文对照 · p.{sourcePeek.block.page}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              onClick={() => setSourcePeek(null)}
+              title="关闭 (Esc)"
+            >
+              <X size={12} />
+            </button>
+          </div>
+          <div className="overlay-source-peek-body">
+            {sourcePeek.block.fullLogicalSource || sourcePeek.block.sourceText}
+          </div>
+          <div className="overlay-source-peek-actions">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={async () => {
+                const txt =
+                  sourcePeek.block.fullLogicalSource || sourcePeek.block.sourceText;
+                try {
+                  await navigator.clipboard.writeText(txt);
+                  setSourcePeekCopied(true);
+                  setTimeout(() => setSourcePeekCopied(false), 1400);
+                } catch {
+                  onToast('复制失败');
+                }
+              }}
+            >
+              {sourcePeekCopied ? <Check size={11} /> : <Copy size={11} />}
+              {sourcePeekCopied ? '已复制' : '复制英文'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={sourcePeekRetranslating}
+              onClick={async () => {
+                setSourcePeekRetranslating(true);
+                try {
+                  await handleRetranslateSingleBlock(sourcePeek.block);
+                } finally {
+                  setSourcePeekRetranslating(false);
+                }
+              }}
+            >
+              <RotateCw size={11} className={sourcePeekRetranslating ? 'spin' : ''} />
+              {sourcePeekRetranslating ? '重译中…' : '重译此段'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                sendQuoteToSideChat({
+                  page: sourcePeek.block.page,
+                  text:
+                    sourcePeek.block.fullLogicalSource || sourcePeek.block.sourceText,
+                  regionId: sourcePeek.block.regionId,
+                });
+                setSourcePeek(null);
+              }}
+            >
+              <Sparkles size={11} /> 问 AI
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Floating Full-Translation Card for Extreme Overflow Overlay Blocks (Rendered outside page overflow:hidden) */}
       {overlayEnabled && !peekingOriginal && overflowHover && (

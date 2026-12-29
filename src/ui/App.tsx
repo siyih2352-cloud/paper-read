@@ -101,6 +101,7 @@ export const App: React.FC = () => {
   const [narrowTab, setNarrowTab] = useState<'pdf' | 'notes' | 'regions' | 'chat' | 'marks'>('pdf');
   const [splitRightTab, setSplitRightTab] = useState<'notes' | 'regions' | 'chat' | 'marks'>('notes');
   const [splitEnabled, setSplitEnabled] = useState<boolean>(false);
+  const splitBeforeCompareRef = useRef<boolean | null>(null);
   const [activeReaderPage, setActiveReaderPage] = useState<number>(1);
   const [activeReaderQuote, setActiveReaderQuote] = useState<PaperChatQuote | null>(null);
   const [chatFocusNonce, setChatFocusNonce] = useState(0);
@@ -249,6 +250,33 @@ export const App: React.FC = () => {
     },
     [bridge]
   );
+
+  const handleOverlayPreserveCitationsChange = useCallback(
+    (nextVal: boolean) => {
+      setSettings((prev) =>
+        prev ? { ...prev, overlayPreserveCitations: nextVal } : prev
+      );
+      bridge
+        .callTool('app_update_settings', { overlayPreserveCitations: nextVal })
+        .catch(() => {});
+    },
+    [bridge]
+  );
+
+  const handleCompareModeChange = useCallback((isCompare: boolean) => {
+    if (isCompare) {
+      setSplitEnabled((prev) => {
+        if (splitBeforeCompareRef.current === null) {
+          splitBeforeCompareRef.current = prev;
+        }
+        return false;
+      });
+    } else if (splitBeforeCompareRef.current !== null) {
+      const restore = splitBeforeCompareRef.current;
+      splitBeforeCompareRef.current = null;
+      setSplitEnabled(restore);
+    }
+  }, []);
 
   const handleTranslationFontSizeChange = useCallback(
     (nextSize: number) => {
@@ -1287,10 +1315,13 @@ export const App: React.FC = () => {
               }`}
               pdfPaperTheme={settings?.pdfPaperTheme || 'auto'}
               onPdfPaperThemeChange={handlePdfPaperThemeChange}
-              overlayFontFamily={settings?.overlayFontFamily || 'sans'}
-              overlayFontScale={settings?.overlayFontScale ?? 0.95}
+              overlayFontFamily={settings?.overlayFontFamily || 'serif'}
+              overlayFontScale={settings?.overlayFontScale ?? 1.0}
+              overlayPreserveCitations={Boolean(settings?.overlayPreserveCitations)}
               onOverlayFontFamilyChange={handleOverlayFontFamilyChange}
               onOverlayFontScaleChange={handleOverlayFontScaleChange}
+              onOverlayPreserveCitationsChange={handleOverlayPreserveCitationsChange}
+              onCompareModeChange={handleCompareModeChange}
               translationFontSize={settings?.translationFontSize ?? 14}
               hidden={!showSplit && narrowTab !== 'pdf'}
               bridge={bridge}
@@ -1549,6 +1580,7 @@ export const App: React.FC = () => {
           onPdfPaperThemeChange={handlePdfPaperThemeChange}
           onOverlayFontFamilyChange={handleOverlayFontFamilyChange}
           onOverlayFontScaleChange={handleOverlayFontScaleChange}
+          onOverlayPreserveCitationsChange={handleOverlayPreserveCitationsChange}
           onTitleDisplayModeChange={handleTitleDisplayModeChange}
           onUiFontSizeChange={handleUiFontSizeChange}
           onTranslationFontSizeChange={handleTranslationFontSizeChange}

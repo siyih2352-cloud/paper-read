@@ -71,11 +71,11 @@ function normalizeOverlayFontFamily(val: unknown): OverlayFontFamily {
   return typeof val === 'string' &&
     VALID_OVERLAY_FONT_FAMILIES.has(val as OverlayFontFamily)
     ? (val as OverlayFontFamily)
-    : 'sans';
+    : 'serif';
 }
 
 function normalizeOverlayFontScale(val: unknown): number {
-  if (typeof val !== 'number' || !Number.isFinite(val)) return 0.95;
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 1.0;
   return Number(Math.max(0.75, Math.min(1.3, val)).toFixed(2));
 }
 
@@ -144,8 +144,9 @@ export function getDefaultSettings(): PluginSettings {
     titleDisplayMode: 'original',
     themePreset: 'default',
     pdfPaperTheme: 'auto',
-    overlayFontFamily: 'sans',
-    overlayFontScale: 0.95,
+    overlayFontFamily: 'serif',
+    overlayFontScale: 1.0,
+    overlayPreserveCitations: false,
     autoTagOnImport: true,
   };
 }
@@ -294,6 +295,7 @@ export class ConfigStore {
       pdfPaperTheme: normalizePdfPaperTheme(s.pdfPaperTheme),
       overlayFontFamily: normalizeOverlayFontFamily(s.overlayFontFamily),
       overlayFontScale: normalizeOverlayFontScale(s.overlayFontScale),
+      overlayPreserveCitations: Boolean(s.overlayPreserveCitations),
       autoTagOnImport: s.autoTagOnImport !== false,
       lastOpenedPaperId: s.lastOpenedPaperId,
       lastOpenedPage: s.lastOpenedPage,
@@ -360,6 +362,7 @@ export class ConfigStore {
     pdfPaperTheme?: PdfPaperTheme;
     overlayFontFamily?: OverlayFontFamily;
     overlayFontScale?: number;
+    overlayPreserveCitations?: boolean;
     autoTagOnImport?: boolean;
     lastOpenedPaperId?: string;
     lastOpenedPage?: number;
@@ -455,6 +458,10 @@ export class ConfigStore {
         patch.overlayFontScale !== undefined
           ? normalizeOverlayFontScale(patch.overlayFontScale)
           : normalizeOverlayFontScale(cur.overlayFontScale),
+      overlayPreserveCitations:
+        patch.overlayPreserveCitations !== undefined
+          ? Boolean(patch.overlayPreserveCitations)
+          : Boolean(cur.overlayPreserveCitations),
       autoTagOnImport:
         patch.autoTagOnImport !== undefined
           ? Boolean(patch.autoTagOnImport)

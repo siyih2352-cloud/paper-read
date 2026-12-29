@@ -5,6 +5,23 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.21.0] - 2026-12-29
+
+### 新增 / Added
+- **Agentero 风格四视图全文阅读模式（原文 / 译文 / 对照 / 双语） / Agentero-Inspired 4-View Full-Text Translation (`Original / Translated / Compare / Bilingual`)**：阅读器工具栏升级为 `原文 | 译文 | 对照 | 双语` 四视图切换。新增**对照**视图（左原版英文 PDF + 右原版面译文 PDF，支持防抖同步滚动、双向跨栏悬停高亮、自动 50/50 适宽，并在进入时自动收起右侧抽屉、退出时恢复）与**双语**流式阅读视图（单栏逐段上下呈现英文与译文、自动合并跨栏/跨页续接段、浏览器内直接裁切内嵌图/表/公式与双语题注，并支持单段复制、重译、问 AI、记笔记与跳回原页）。
+- **无干扰段尾进度/重译与右键原文对照卡片 / Non-Intrusive Tail Spinners, Inline Retry & Right-Click Source Peek Card**：翻译进行中的段落保留原文显示并在段尾呈现轻量加载指示；失败段落保留原文并在段尾提供单点「重译」按钮；右键任意译文块可弹出悬浮「原文对照卡片」，支持复制原英文、单段重新翻译与直接问 AI，按住 `Option` 仍可透视整页英文。
+- **译文保留数字引用开关与占位 Token 保护 / Toggleable Citation Preservation (`overlayPreserveCitations`) & Protected Inline Tokens**：在 `Aa` 排版面板与「设置 → 外观」新增「译文保留引用编号 `[1]`」开关（默认隐藏数字引用保持纯净；开启后在翻译阶段以 `⟪C0⟫` / `⟪M0⟫` 占位符保护文献引用编号与行内公式，译后精确还原）。
+
+### 优化 / Changed
+- **Agentero 级 DOM 二分拟合、避障扩白边与双层分离覆层 / Binary-Search DOM Fit, Obstacle-Aware Expansion & Two-Layer Overlay**：新增 `overlayDomFit.ts` 拟合引擎，从 PDF 真实字号（`sourceFontSize`）、首行缩进（`firstLineIndent`）、粗/斜体、居中标题与 `1.25` 紧凑自然行距起步，采用左对齐（`text-align: start`）默认学术衬线排版（取消中文拉伸两端对齐与强行吸附列线），按「先紧行距 `1.25 → 1.10` → 避开图表与邻段借用安全留白 → 10 次二分拟合（`FIT_SAFETY = 0.97` + 2048 项 LRU 缓存）+ 页级 `commonScale` 统一协调」实现零截断协调排版；覆层拆分为底色遮罩层（`z:3`）→ 荧光笔/悬停高亮层（`z:5`，浅色 `multiply` 混合）→ 透明底色译文字形层（`z:6`），消除高亮发灰。
+
+### 修复 / Fixed
+- **彻底修复窄中缝双栏期刊跨栏串行与越界覆盖 / Fix Narrow-Gutter Cross-Column Fusion & Box Overflow (`OVERLAY_EXTRACTOR_VERSION = 5`)**：将抽取引擎重构为 Region-First 模式——先把每个 PDF 文本 span 严格归属到唯一包含它的 PaddleOCR 区块，再在区块内部独立聚行并钳制 `bbox` 不越界，同时补充基于 PaddleOCR 区块的双栏中缝检测，彻底杜绝如 *JAMA Pediatrics*（仅 `0.8%` 中缝）与 *Clinics* 首页的左右栏融合错位。
+- **彻底修复半页写入被误判为整页完成导致的永久漏译 / Fix Partial-Page Cache Permanently Skipping Remaining Paragraphs**：调度器不再依赖粗粒度 `translatedPages` 跳过页面，改为每页按块级 ID 精确核对（已译完页面 `<3ms` 零请求跳过，中断或跨页续接产生的半页自动补齐缺失段落）。
+- **修复多中心临床试验超长作者栏、DOI 页脚漏过滤与图例误伤 / Fix Long Multi-Author List, DOI Footer & Figure Legend Classification**：支持过滤长达 2,600 字的临床试验作者名单、`+ Supplemental content`、内联 `doi:10.xxxx` 引用页脚与通讯作者信息，同时将图注/表注类 `vision_footnote` 保留为 `caption` 正常翻译。
+
+---
+
 ## [1.20.1] - 2026-12-29
 
 ### 新增 / Added

@@ -509,7 +509,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.20.1',
+    version: '1.21.0',
   });
 
   // ---- UI Resource ----
@@ -1896,6 +1896,7 @@ export function createPaperReadServer(options?: {
           .enum(['Index-Translate-2B', 'Index-Translate-9B', 'Index-Translate-35B-A3B'])
           .optional(),
         force_refresh: z.boolean().optional(),
+        preserve_citations: z.boolean().optional(),
         replace_pages: z.array(z.number().int().min(1)).optional(),
         items: z
           .array(
@@ -1905,6 +1906,7 @@ export function createPaperReadServer(options?: {
               kind: z.enum(['heading', 'paragraph', 'caption']),
               heading_level: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
               is_bold: z.boolean().optional(),
+              is_italic: z.boolean().optional(),
               slices: z
                 .array(
                   z.object({
@@ -1915,6 +1917,7 @@ export function createPaperReadServer(options?: {
                       .union([z.literal(1), z.literal(2), z.literal(3)])
                       .optional(),
                     is_bold: z.boolean().optional(),
+                    is_italic: z.boolean().optional(),
                     bbox: z.object({
                       x: z.number(),
                       y: z.number(),
@@ -1922,6 +1925,11 @@ export function createPaperReadServer(options?: {
                       h: z.number(),
                     }),
                     avg_line_height: z.number().optional(),
+                    source_font_size: z.number().optional(),
+                    first_line_indent: z.number().optional(),
+                    text_align: z.enum(['start', 'center', 'end']).optional(),
+                    column_x1: z.number().optional(),
+                    column_x2: z.number().optional(),
                     source_text: z.string().min(1),
                     region_id: z.string().optional(),
                   })
@@ -1941,7 +1949,12 @@ export function createPaperReadServer(options?: {
         const targetLang = args.target_lang || baseCfg.targetLang || 'zh-CN';
         const cfg = { ...baseCfg, targetLang };
         const forceRefresh = Boolean(args.force_refresh);
-        const modelKey = `overlay:${resolveEffectiveModelKey(cfg, args.bilibili_model)}`;
+        const preserveCitations =
+          args.preserve_citations ?? Boolean(configStore.get().overlayPreserveCitations);
+        const modelKey = `overlay:${preserveCitations ? 'cites:' : ''}${resolveEffectiveModelKey(
+          cfg,
+          args.bilibili_model
+        )}`;
 
         const existingDoc = vault.getPaperOverlay(args.paper_id, targetLang);
         const persistedMap = existingDoc?.translationMap || {};
@@ -1978,7 +1991,10 @@ export function createPaperReadServer(options?: {
               cacheKey,
               modelKey,
               forceRefresh,
-              compute: () => translateOverlayText(normFull, cfg, args.bilibili_model),
+              compute: () =>
+                translateOverlayText(normFull, cfg, args.bilibili_model, {
+                  preserveCitations,
+                }),
             });
             translationText = res.translation.trim();
             providerUsed = res.providerUsed;
@@ -2004,8 +2020,14 @@ export function createPaperReadServer(options?: {
               kind: item.kind,
               headingLevel: sl.heading_level ?? item.heading_level,
               isBold: sl.is_bold ?? item.is_bold,
+              isItalic: sl.is_italic ?? item.is_italic,
               bbox: sl.bbox,
               avgLineHeight: sl.avg_line_height,
+              sourceFontSize: sl.source_font_size,
+              firstLineIndent: sl.first_line_indent,
+              textAlign: sl.text_align,
+              columnX1: sl.column_x1,
+              columnX2: sl.column_x2,
               sourceText: normSlice,
               sourceHash: hashOverlaySourceText(normSlice),
               translation: translationText,
@@ -2034,8 +2056,14 @@ export function createPaperReadServer(options?: {
                 kind: item.kind,
                 headingLevel: sl.heading_level ?? item.heading_level,
                 isBold: sl.is_bold ?? item.is_bold,
+                isItalic: sl.is_italic ?? item.is_italic,
                 bbox: sl.bbox,
                 avgLineHeight: sl.avg_line_height,
+                sourceFontSize: sl.source_font_size,
+                firstLineIndent: sl.first_line_indent,
+                textAlign: sl.text_align,
+                columnX1: sl.column_x1,
+                columnX2: sl.column_x2,
                 sourceText: normSlice,
                 sourceHash: hashOverlaySourceText(normSlice),
                 translation: parts[sIdx] ?? '',
@@ -2537,6 +2565,7 @@ export function createPaperReadServer(options?: {
           .enum(['sans', 'serif', 'kaiti', 'fangsong', 'lxgw', 'source-serif', 'source-sans'])
           .optional(),
         overlayFontScale: z.number().min(0.75).max(1.3).optional(),
+        overlayPreserveCitations: z.boolean().optional(),
         lastOpenedPaperId: z.string().optional(),
         lastOpenedPage: z.number().int().min(1).optional(),
         translation: z

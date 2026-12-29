@@ -16,7 +16,11 @@ import {
   TranslationCache,
   buildTranslationCacheKey,
 } from '../server/translation-cache.js';
-import { translateOverlayText } from '../server/translator.js';
+import {
+  maskOverlayProtectedTokens,
+  restoreOverlayProtectedTokens,
+  translateOverlayText,
+} from '../server/translator.js';
 import {
   clearUnifiedCache,
   getUnifiedCacheOverview,
@@ -2486,7 +2490,7 @@ test('Full-text PDF overlay layout engine (OCR-only): frontmatter/backmatter fil
     pageWidthPx: 680,
     pageHeightPx: 960,
   });
-  assert.ok(fitShort.lineHeight >= 1.38);
+  assert.equal(fitShort.lineHeight, 1.25);
   assert.ok(fitDense.fontSizePx >= fitDense.minFontSizePx);
   assert.equal(fitDense.fontSizePx, fitShort.fontSizePx);
 
@@ -3128,8 +3132,222 @@ test('Overlay typesetting: inline citation stripping, paragraph boundary repair,
     pageHeightPx: 1200,
   });
   assert.equal(fitShort.fontSizePx, fitLong.fontSizePx);
-  assert.equal(fitShort.minFontSizePx, Number((fitShort.fontSizePx * 0.9).toFixed(2)));
-  assert.ok(fitShort.lineHeight >= 1.32 && fitShort.lineHeight <= 1.45);
+  assert.equal(fitShort.minFontSizePx, Number(Math.max(7.2, fitShort.fontSizePx * 0.68).toFixed(2)));
+  assert.equal(fitShort.lineHeight, 1.25);
+});
+
+test('Agentero-aligned overlay fidelity: exact source bbox, first-line indent, italic, centered heading, citation toggle & token masking', () => {
+  // 1. First-line indent, italic, centered heading & preserved exact bbox (no synthetic rail snapping)
+  const spans: RawPageTextSpan[] = [
+    {
+      id: 1,
+      text: 'RESULTS',
+      x: 0.21,
+      y: 0.08,
+      w: 0.12,
+      h: 0.016,
+      fontSize: 0.015,
+      fontName: 'Times-Bold',
+    },
+    {
+      id: 2,
+      text: 'Patients with severe asthma [1, 2]',
+      x: 0.11,
+      y: 0.12,
+      w: 0.34,
+      h: 0.013,
+      fontSize: 0.012,
+      fontName: 'Times-Italic',
+    },
+    {
+      id: 3,
+      text: 'exhibited elevated mucus plugging.',
+      x: 0.08,
+      y: 0.14,
+      w: 0.37,
+      h: 0.013,
+      fontSize: 0.012,
+      fontName: 'Times-Italic',
+    },
+    {
+      id: 4,
+      text: 'Indented callout note stays at its own x.',
+      x: 0.12,
+      y: 0.18,
+      w: 0.30,
+      h: 0.012,
+      fontSize: 0.011,
+      fontName: 'Times-Roman',
+    },
+  ];
+  const regions = [
+    {
+      id: 'h1',
+      page: 2,
+      order: 0,
+      kind: 'heading' as const,
+      rawLabel: 'paragraph_title',
+      bbox: { x: 0.20, y: 0.075, w: 0.14, h: 0.022 },
+      content: 'RESULTS',
+    },
+    {
+      id: 'p1',
+      page: 2,
+      order: 1,
+      kind: 'paragraph' as const,
+      rawLabel: 'text',
+      bbox: { x: 0.078, y: 0.115, w: 0.375, h: 0.042 },
+      content: 'Patients with severe asthma [1, 2] exhibited elevated mucus plugging.',
+    },
+    {
+      id: 'p2',
+      page: 2,
+      order: 2,
+      kind: 'paragraph' as const,
+      rawLabel: 'text',
+      bbox: { x: 0.118, y: 0.175, w: 0.305, h: 0.022 },
+      content: 'Indented callout note stays at its own x.',
+    },
+  ];
+
+  // Default preserveCitations=false strips [1, 2]
+  const resHidden = extractPageOverlaySlices({
+    pageNum: 2,
+    spans,
+    paddleRegions: regions,
+    preserveCitations: false,
+  });
+  assert.equal(resHidden.slices.length, 3);
+  assert.equal(resHidden.slices[1].sourceText.includes('[1, 2]'), false);
+  assert.equal(resHidden.slices[1].isItalic, true);
+  assert.ok(
+    typeof resHidden.slices[1].firstLineIndent === 'number' &&
+      resHidden.slices[1].firstLineIndent > 0.02
+  );
+  // Exact bbox preserved: p2 x=0.12 is NOT snapped back onto p1 x=0.08
+  assert.ok(Math.abs(resHidden.slices[2].bbox.x - 0.12) < 0.002);
+
+  // preserveCitations=true keeps [1, 2] verbatim
+  const resKept = extractPageOverlaySlices({
+    pageNum: 2,
+    spans,
+    paddleRegions: regions,
+    preserveCitations: true,
+  });
+  assert.ok(resKept.slices[1].sourceText.includes('[1, 2]'));
+
+  // 2. Inline citation & LaTeX formula masking / restoration (preserving 95% CI [1.2-3.4])
+  const raw =
+    'Prior work [1, 4-6] showed $P < 0.001$ with 95% CI [1.2-3.4] in cohort [9].';
+  const { masked, tokens } = maskOverlayProtectedTokens(raw);
+  assert.equal(tokens.length, 3);
+  assert.ok(masked.includes('95% CI [1.2-3.4]'));
+  assert.equal(masked.includes('[1, 4-6]'), false);
+  assert.equal(masked.includes('$P < 0.001$'), false);
+  const translated = masked
+    .replace('Prior work', '既往研究')
+    .replace('showed', '显示')
+    .replace('with', '且')
+    .replace('in cohort', '在队列中');
+  const restored = restoreOverlayProtectedTokens(translated, tokens);
+  assert.ok(restored.includes('[1, 4-6]'));
+  assert.ok(restored.includes('$P < 0.001$'));
+  assert.ok(restored.includes('95% CI [1.2-3.4]'));
+  assert.ok(restored.includes('[9]'));
+
+  // 3. Narrow-gutter (0.008) JAMA-style two-column isolation: left & right columns NEVER fuse!
+  const narrowGutterSpans: RawPageTextSpan[] = [
+    // Left column (x=0.112..0.494) at y=0.12, 0.14
+    { id: 10, text: 'Asthma exacerbations remain common', x: 0.112, y: 0.12, w: 0.382, h: 0.013, fontSize: 0.012 },
+    { id: 11, text: 'even during biologic treatment.', x: 0.112, y: 0.14, w: 0.360, h: 0.013, fontSize: 0.012 },
+    // Right column (x=0.502..0.885 — gutter is ONLY 0.008!) at EXACT same y=0.12, 0.14
+    { id: 12, text: 'Key Points Findings in this trial', x: 0.502, y: 0.12, w: 0.383, h: 0.013, fontSize: 0.012 },
+    { id: 13, text: 'reveal non-T2 airway inflammation.', x: 0.502, y: 0.14, w: 0.370, h: 0.013, fontSize: 0.012 },
+  ];
+  const narrowGutterRegions = [
+    {
+      id: 'left-p',
+      page: 2,
+      order: 0,
+      kind: 'paragraph' as const,
+      rawLabel: 'text',
+      bbox: { x: 0.112, y: 0.115, w: 0.382, h: 0.045 },
+      content: 'Asthma exacerbations remain common even during biologic treatment.',
+    },
+    {
+      id: 'right-p',
+      page: 2,
+      order: 1,
+      kind: 'paragraph' as const,
+      rawLabel: 'text',
+      bbox: { x: 0.502, y: 0.115, w: 0.383, h: 0.045 },
+      content: 'Key Points Findings in this trial reveal non-T2 airway inflammation.',
+    },
+  ];
+  const narrowRes = extractPageOverlaySlices({
+    pageNum: 2,
+    spans: narrowGutterSpans,
+    paddleRegions: narrowGutterRegions,
+  });
+  assert.equal(narrowRes.slices.length, 2);
+  assert.ok(narrowRes.slices[0].bbox.w <= 0.39);
+  assert.ok(narrowRes.slices[0].bbox.x + narrowRes.slices[0].bbox.w <= 0.50);
+  assert.ok(narrowRes.slices[1].bbox.x >= 0.498);
+  assert.equal(narrowRes.slices[0].sourceText.includes('Key Points'), false);
+  assert.equal(narrowRes.slices[1].sourceText.includes('Asthma exacerbations'), false);
+
+  // 4. Long clinical-trial author list (650+ chars), DOI footer skipped; vision_footnote figure legend preserved as caption
+  const longAuthorList =
+    'Matthew C. Altman, MD; Tomasz Janczyk, MSc; Courtney Gaberino, MD; Agustin Calatroni, MS; ' +
+    'Daniel J. Jackson, MD; Leonard B. Bacharier, MD; Meyer Kattan, MD; George T. OConnor, MD; ' +
+    'Andrew H. Liu, MD; Katherine Rivera-Spoljaric, MD; Melanie Makhija, MD; Gurjit K. Khurana Hershey, MD, PhD; ' +
+    'Stephen J. Teach, MD, MPH; Alkis Togias, MD; Peter J. Gergen, MD, MPH; William W. Busse, MD';
+  const metaRegions = [
+    {
+      id: 'authors',
+      page: 1,
+      order: 0,
+      kind: 'paragraph' as const,
+      rawLabel: 'text',
+      bbox: { x: 0.11, y: 0.18, w: 0.72, h: 0.06 },
+      content: longAuthorList,
+    },
+    {
+      id: 'doi-footer',
+      page: 1,
+      order: 1,
+      kind: 'paragraph' as const,
+      rawLabel: 'text',
+      bbox: { x: 0.13, y: 0.89, w: 0.36, h: 0.02 },
+      content: 'JAMA Pediatr. 2025;179(9):957-970. doi:10.1001/jamapediatrics.2025.2044',
+    },
+    {
+      id: 'corresp',
+      page: 1,
+      order: 2,
+      kind: 'paragraph' as const,
+      rawLabel: 'vision_footnote',
+      bbox: { x: 0.70, y: 0.86, w: 0.18, h: 0.06 },
+      content: 'Corresponding Author: Matthew C. Altman, MD, Systems Immunology Division, Benaroya Research Institute.',
+    },
+    {
+      id: 'fig-legend',
+      page: 1,
+      order: 3,
+      kind: 'paragraph' as const,
+      rawLabel: 'vision_footnote',
+      bbox: { x: 0.11, y: 0.84, w: 0.38, h: 0.07 },
+      content: 'Gene-expression modules measured from nasal lavage during exacerbation events showed significant differences between groups.',
+    },
+  ];
+  const metaRes = extractPageOverlaySlices({
+    pageNum: 1,
+    spans: [],
+    paddleRegions: metaRegions,
+  });
+  assert.equal(metaRes.slices.length, 1);
+  assert.equal(metaRes.slices[0].regionId, 'fig-legend');
+  assert.equal(metaRes.slices[0].kind, 'caption');
 });
 
 test('Academic font installer & overlay typography config persistence', async () => {
@@ -3137,12 +3355,18 @@ test('Academic font installer & overlay typography config persistence', async ()
   try {
     // 1. Config persistence & clamping
     const cfg = new ConfigStore(dataDir);
-    assert.equal(cfg.getPublic().overlayFontFamily, 'sans');
-    assert.equal(cfg.getPublic().overlayFontScale, 0.95);
-    cfg.update({ overlayFontFamily: 'lxgw', overlayFontScale: 1.1 });
+    assert.equal(cfg.getPublic().overlayFontFamily, 'serif');
+    assert.equal(cfg.getPublic().overlayFontScale, 1.0);
+    assert.equal(cfg.getPublic().overlayPreserveCitations, false);
+    cfg.update({
+      overlayFontFamily: 'lxgw',
+      overlayFontScale: 1.1,
+      overlayPreserveCitations: true,
+    });
     const reloaded = new ConfigStore(dataDir);
     assert.equal(reloaded.getPublic().overlayFontFamily, 'lxgw');
     assert.equal(reloaded.getPublic().overlayFontScale, 1.1);
+    assert.equal(reloaded.getPublic().overlayPreserveCitations, true);
     reloaded.update({ overlayFontScale: 3.0 });
     assert.equal(reloaded.getPublic().overlayFontScale, 1.3);
 

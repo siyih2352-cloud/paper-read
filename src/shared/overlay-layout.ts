@@ -17,9 +17,13 @@ export interface RawPageTextSpan {
   y: number;
   w: number;
   h: number;
+  /** True PDF glyph font size normalized to page height (fontPt / pageHeightPt) */
+  fontSize?: number;
   /** True when glyph baseline is rotated ~90/270 deg (margin watermarks) */
   isRotated?: boolean;
   fontName?: string;
+  /** Resolved CSS/PDF font family from PDF.js styles table (helps detect bold/italic) */
+  fontFamily?: string;
 }
 
 export interface OverlayVisualLine {
@@ -30,9 +34,13 @@ export interface OverlayVisualLine {
   y2: number;
   centerY: number;
   avgH: number;
+  /** Dominant glyph font size normalized to page height */
+  sourceFontSize: number;
   text: string;
   /** True when the majority of characters in this line use a bold PDF font */
   isBold: boolean;
+  /** True when the majority of characters in this line use an italic PDF font */
+  isItalic: boolean;
 }
 
 export interface OverlayColumnInterval {
@@ -47,8 +55,18 @@ export interface ExtractedOverlaySlice {
   kind: OverlayBlockKind;
   headingLevel?: 1 | 2 | 3;
   isBold?: boolean;
+  isItalic?: boolean;
   bbox: MarkRect;
   avgLineHeight: number;
+  /** True PDF glyph font size normalized to page height */
+  sourceFontSize: number;
+  /** True first-line indent normalized to page width */
+  firstLineIndent?: number;
+  /** Original horizontal alignment (centered headings stay centered) */
+  textAlign?: 'start' | 'center' | 'end';
+  /** Column horizontal bounds [0..1] */
+  columnX1?: number;
+  columnX2?: number;
   sourceText: string;
   sourceHash: string;
   regionId?: string;
@@ -61,6 +79,7 @@ export interface LogicalOverlayTranslationUnit {
   kind: OverlayBlockKind;
   headingLevel?: 1 | 2 | 3;
   isBold?: boolean;
+  isItalic?: boolean;
   text: string;
   sourceHash: string;
   slices: ExtractedOverlaySlice[];
@@ -97,17 +116,27 @@ const AFFILIATION_SIGNAL_RE =
   /\b(?:Department\s+of|Division\s+of|School\s+of|College\s+of|Faculty\s+of|Institute\s+of|Institut\s+f[üu]r|Center\s+for|Centre\s+for|Hospital|University|Universit[äa]t|Medical\s+Center|Medical\s+School|Medical\s+College|Health\s+Science|Key\s+Laboratory|National\s+Clinical\s+Research|Academy\s+of\s+Medical|Ministry\s+of\s+Education|Children'?s\s+Hospital|Heart\s+Center|Cardiovascular\s+Center|Research\s+Institute|Laboratory\s+of|Clinic\b|Street\b|Avenue\b|Road\b|Blvd\b|Postal\s+Code|P\.?R\.?\s*China|People'?s\s+Republic\s+of\s+China|United\s+States|United\s+Kingdom)\b/i;
 
 const METADATA_PREFIX_RE =
-  /^(?:Keywords?|Key\s+Words?|Index\s+Terms?|Subject\s+Terms?|MeSH\s+Terms?|Abbreviations?|Correspondence(?:\s+to)?|Corresponding\s+Authors?|Address\s+correspondence|E-?mail|Received|Revised|Accepted|Published(?:\s+online)?|Available\s+online|Article\s+history|Article\s+info|DOI|ISSN|PMID|PMCID|Copyright|©|Cite\s+this\s+article|How\s+to\s+cite|Running\s+(?:title|head)|Short\s+title|Word\s+count|Clinical\s+Trial\s+Registration|Trial\s+Registration|URL\s*:|https?:\/\/)/i;
+  /^(?:Keywords?|Key\s+Words?|Index\s+Terms?|Subject\s+Terms?|MeSH\s+Terms?|Abbreviations?|Correspondence(?:\s+to)?|Corresponding\s+Authors?|Address\s+correspondence|Author\s+Affiliations?|Author\s+Contributions?|Group\s+Information|Role\s+of\s+the\s+Funder(?:\/Sponsor)?|Funding\/Support|Disclaimer|Data\s+Sharing\s+Statement|E-?mail|Received|Revised|Accepted(?:\s+for\s+Publication)?|Published(?:\s+online)?|Available\s+online|Article\s+history|Article\s+info(?:rmation)?|DOI|ISSN|PMID|PMCID|Copyright|©|Cite\s+this\s+article|How\s+to\s+cite|Running\s+(?:title|head)|Short\s+title|Word\s+count|(?:Clinical\s+)?Trial\s+Registration|Supplemental\s+content|Supplementary\s+content|Editorial\s+page\s+\d+|URL\s*:|https?:\/\/)/i;
 
 const BOLD_FONT_NAME_RE =
   /(?:bold|black|heavy|demi|semibold|semi-bold|extrabold|ultrabold|medium|medi|cmbx|[-_](?:bd|bx|b)\d*$|\b(?:bd|bx)\d*\b)/i;
 
+const ITALIC_FONT_NAME_RE =
+  /(?:italic|oblique|slant|cmti|cmsl|[-_](?:it|ti|sl|ob)\d*$|\b(?:it|ti)\d*\b)/i;
+
 const COMMON_PROSE_WORDS_RE =
   /\b(?:the|and|of|in|to|with|for|were|was|is|are|that|from|by|as|at|on|this|these|patients|study|group|results|showed|associated|compared|between|using|after|during|levels|increased|decreased|significant|significantly|analysis|data|model|method|observed|indicate|suggest|however|moreover|therefore|although|while|which|have|has|had|been|can|may)\b/gi;
 
-export function isBoldFontName(fontName?: string): boolean {
-  if (!fontName) return false;
-  return BOLD_FONT_NAME_RE.test(fontName);
+export function isBoldFontName(fontName?: string, fontFamily?: string): boolean {
+  if (fontName && BOLD_FONT_NAME_RE.test(fontName)) return true;
+  if (fontFamily && BOLD_FONT_NAME_RE.test(fontFamily)) return true;
+  return false;
+}
+
+export function isItalicFontName(fontName?: string, fontFamily?: string): boolean {
+  if (fontName && ITALIC_FONT_NAME_RE.test(fontName)) return true;
+  if (fontFamily && ITALIC_FONT_NAME_RE.test(fontFamily)) return true;
+  return false;
 }
 
 export function isReferencesSectionHeading(text: string): boolean {
@@ -203,7 +232,7 @@ export function stripInlineNumericCitations(text: string): string {
   // 3. Flattened PDF superscript digits glued right after sentence/clause punctuation
   // Negative lookbehind `(?<!\d)` strictly protects decimal numbers like `0.001` or `1.2`!
   out = out.replace(
-    /(?<!\d)([.!?;:)"'”’])(\d{1,3}(?:\s*[-–—,]\s*\d{1,3})*)(?=\s+(?:[A-Z\u4e00-\u9fff"“‘'(\[]|and\b|or\b|but\b|which\b|that\b|where\b|while\b|however\b|although\b)|$)/g,
+    /(?<!\d)([.!?;:)"'”’])(\d{1,3}(?:\s*[-–—,]\s*\d{1,3})*)(?=\s+(?:[A-Za-z\u4e00-\u9fff"“‘'(\[]|\d)|$)/g,
     '$1'
   );
   out = out.replace(
@@ -321,8 +350,10 @@ function finalizeLine(items: RawPageTextSpan[], medH: number): OverlayVisualLine
   let y2 = -Infinity;
   let cySum = 0;
   let hSum = 0;
+  let fsSum = 0;
   let weightSum = 0;
   let boldWeight = 0;
+  let italicWeight = 0;
   let totalCharWeight = 0;
 
   let text = '';
@@ -337,8 +368,11 @@ function finalizeLine(items: RawPageTextSpan[], medH: number): OverlayVisualLine
     const s = it.text;
     const trimmedLen = Math.max(1, s.trim().length);
     totalCharWeight += trimmedLen;
-    if (isBoldFontName(it.fontName)) {
+    if (isBoldFontName(it.fontName, it.fontFamily)) {
       boldWeight += trimmedLen;
+    }
+    if (isItalicFontName(it.fontName, it.fontFamily)) {
+      italicWeight += trimmedLen;
     }
 
     if (s) {
@@ -354,9 +388,15 @@ function finalizeLine(items: RawPageTextSpan[], medH: number): OverlayVisualLine
       prev = it;
     }
 
+    const spanFs =
+      typeof it.fontSize === 'number' && Number.isFinite(it.fontSize) && it.fontSize > 0
+        ? it.fontSize
+        : it.h / 1.06;
+
     if (it.h >= medH * 0.68) {
       cySum += (it.y + it.h / 2) * trimmedLen;
       hSum += it.h * trimmedLen;
+      fsSum += spanFs * trimmedLen;
       weightSum += trimmedLen;
     }
   }
@@ -364,11 +404,19 @@ function finalizeLine(items: RawPageTextSpan[], medH: number): OverlayVisualLine
   if (weightSum === 0) {
     for (const it of items) {
       const w = Math.max(1, it.text.trim().length);
+      const spanFs =
+        typeof it.fontSize === 'number' && Number.isFinite(it.fontSize) && it.fontSize > 0
+          ? it.fontSize
+          : it.h / 1.06;
       cySum += (it.y + it.h / 2) * w;
       hSum += it.h * w;
+      fsSum += spanFs * w;
       weightSum += w;
     }
   }
+
+  const avgH = weightSum > 0 ? hSum / weightSum : medH;
+  const sourceFontSize = weightSum > 0 ? fsSum / weightSum : medH / 1.06;
 
   return {
     items,
@@ -377,9 +425,11 @@ function finalizeLine(items: RawPageTextSpan[], medH: number): OverlayVisualLine
     x2: Number.isFinite(x2) ? x2 : 0,
     y2: Number.isFinite(y2) ? y2 : 0,
     centerY: weightSum > 0 ? cySum / weightSum : (y1 + y2) / 2,
-    avgH: weightSum > 0 ? hSum / weightSum : medH,
+    avgH,
+    sourceFontSize,
     text: text.replace(/\s+/g, ' ').trim(),
     isBold: totalCharWeight > 0 && boldWeight / totalCharWeight >= 0.62,
+    isItalic: totalCharWeight > 0 && italicWeight / totalCharWeight >= 0.65,
   };
 }
 
@@ -389,7 +439,8 @@ function finalizeLine(items: RawPageTextSpan[], medH: number): OverlayVisualLine
  */
 export function clusterOverlayLines(
   spans: RawPageTextSpan[],
-  providedMedH?: number
+  providedMedH?: number,
+  preserveCitations = false
 ): OverlayVisualLine[] {
   if (spans.length === 0) return [];
   const medH = providedMedH ?? estimateMedianHeight(spans);
@@ -513,8 +564,9 @@ export function clusterOverlayLines(
     }
 
     if (bestLine && bestScore < 2.2) {
-      // Drop pure bibliographic superscript citation spans (e.g. `1,2`, `12-15`) cleanly before joining
-      if (!isSuperscriptCitationSpan(sp, bestLine)) {
+      // When preserveCitations is false (default), drop pure bibliographic superscript
+      // citation spans (e.g. `1,2`, `12-15`) cleanly before joining.
+      if (preserveCitations || !isSuperscriptCitationSpan(sp, bestLine)) {
         bestLine.items.push(sp);
       }
     } else {
@@ -756,32 +808,60 @@ function isMetadataOrAffiliationText(text: string): boolean {
   }
   const proseWords = t.match(COMMON_PROSE_WORDS_RE)?.length || 0;
 
-  if (METADATA_PREFIX_RE.test(t) && t.length < 480) return true;
-  if (/@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(t) && t.length < 420) return true;
+  // Spaced-out journal box headers like "A R T I C L E   I N F O"
+  const deSpaced = t.replace(/\s+/g, '');
+  if (/^(?:ARTICLEINFO|ARTICLEINFORMATION|AUTHORAFFILIATIONS)$/i.test(deSpaced)) {
+    return true;
+  }
+
+  const cleanPrefixTarget = t.replace(/^[+•·▪■●\-\s]+/, '');
+  if (METADATA_PREFIX_RE.test(cleanPrefixTarget) && t.length < 900) return true;
+  if (/@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(t) && t.length < 480) return true;
+  // Journal citation lines with inline DOI (e.g. "JAMA Pediatr. 2025;179(9):957-970. doi:10.1001/...")
+  if (/\bdoi\s*:\s*10\.\d{4,}\//i.test(t) && t.length < 320 && proseWords <= 6) {
+    return true;
+  }
   if (
-    /\b(?:ORCID|https?:\/\/orcid\.org|NCT\d{6,}|ChiCTR[\w-]+|PROSPERO)\b/i.test(t) &&
-    t.length < 320
+    /^(?:[A-Za-z0-9-]+\.(?:com|org|edu|gov|net)|jamapediatrics\.com)$/i.test(t)
   ) {
     return true;
   }
   if (
-    /\b(?:All\s+rights\s+reserved|Creative\s+Commons|CC\s+BY|Elsevier|Springer\s+Nature|Wiley|Oxford\s+University\s+Press|Wolters\s+Kluwer|American\s+Heart\s+Association)\b/i.test(
+    /\b(?:ORCID|https?:\/\/orcid\.org|NCT\d{6,}|ChiCTR[\w-]+|PROSPERO)\b/i.test(t) &&
+    t.length < 360
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:All\s+rights\s+reserved|Creative\s+Commons|CC\s+BY|Elsevier|Springer\s+Nature|Wiley|Oxford\s+University\s+Press|Wolters\s+Kluwer|American\s+Heart\s+Association|American\s+Medical\s+Association)\b/i.test(
       t
     ) &&
-    t.length < 420 &&
+    t.length < 480 &&
     proseWords <= 8
   ) {
     return true;
   }
-  if (AFFILIATION_SIGNAL_RE.test(t) && t.length < 520 && proseWords <= 4) {
+  if (AFFILIATION_SIGNAL_RE.test(t) && t.length < 700 && proseWords <= 4) {
+    return true;
+  }
+  // Multi-author clinical trial author lists (can exceed 1500+ chars in JAMA/NEJM/Lancet
+  // and end with "for the ... Consortium and ... Network")
+  const degreeMatches =
+    t.match(/\b(?:MD|M\.D\.|PhD|Ph\.D\.|MBBS|MPH|MSc|MS|DrPH|ScD|RN|BS|FACC|FAHA|FRCP|FESC)\b/g)
+      ?.length || 0;
+  const semicolonCount = t.match(/;/g)?.length || 0;
+  if (
+    t.length < 2600 &&
+    ((degreeMatches >= 4 && semicolonCount >= 3) ||
+      (proseWords <= 3 && (degreeMatches >= 2 || (semicolonCount >= 3 && degreeMatches >= 1))))
+  ) {
     return true;
   }
   if (
-    t.length < 420 &&
+    t.length < 700 &&
     proseWords <= 1 &&
-    ((t.match(/,/g)?.length || 0) >= 2 ||
-      /\b(?:MD|M\.D\.|PhD|Ph\.D\.|MBBS|MPH|MSc|FACC|FAHA|FRCP|FESC)\b/.test(t)) &&
-    (/[1-9*†‡§¶]/.test(t) || /\b(?:MD|M\.D\.|PhD|Ph\.D\.|MBBS|FACC|FAHA)\b/.test(t))
+    ((t.match(/,/g)?.length || 0) >= 2 || degreeMatches >= 1) &&
+    (/[1-9*†‡§¶;]/.test(t) || degreeMatches >= 1)
   ) {
     return true;
   }
@@ -813,6 +893,10 @@ function isPage1FrontmatterBlock(params: {
     normLabel === 'reference' ||
     normLabel === 'reference_content'
   ) {
+    return true;
+  }
+  // Short boilerplate snippets like "(continued)" inside vision_footnote
+  if (normLabel === 'vision_footnote' && /^\(?continued\)?\.?$/i.test(t)) {
     return true;
   }
   if (isMetadataOrAffiliationText(t)) return true;
@@ -912,29 +996,111 @@ function cleanPaddleRegionMarkdown(raw: string): string {
   );
 }
 
+function clampBboxToRegion(inner: MarkRect, regionBox: MarkRect): MarkRect {
+  const padX = 0.004;
+  const padY = 0.004;
+  const minX = Math.max(0, regionBox.x - padX);
+  const minY = Math.max(0, regionBox.y - padY);
+  const maxX = Math.min(1, regionBox.x + regionBox.w + padX);
+  const maxY = Math.min(1, regionBox.y + regionBox.h + padY);
+  const x1 = Math.max(minX, Math.min(maxX - 0.004, inner.x));
+  const y1 = Math.max(minY, Math.min(maxY - 0.004, inner.y));
+  const x2 = Math.max(x1 + 0.004, Math.min(maxX, inner.x + inner.w));
+  const y2 = Math.max(y1 + 0.004, Math.min(maxY, inner.y + inner.h));
+  return {
+    x: x1,
+    y: y1,
+    w: x2 - x1,
+    h: y2 - y1,
+  };
+}
+
+/**
+ * Fallback column detection directly from PaddleOCR text regions when PDF text spans
+ * have ultra-narrow journal gutters (e.g. JAMA Pediatrics 0.8% gutter where histogram
+ * valley detection on spans alone can miss the split).
+ */
+function detectColumnsFromPaddleRegions(
+  regions: PaperRegion[]
+): OverlayColumnInterval[] {
+  const narrowBodies = regions.filter(
+    (r) =>
+      (r.kind === 'paragraph' || r.kind === 'heading') &&
+      r.bbox.w >= 0.16 &&
+      r.bbox.w <= 0.46 &&
+      r.bbox.y >= 0.05 &&
+      r.bbox.y + r.bbox.h <= 0.95
+  );
+  if (narrowBodies.length < 3) return [{ x1: 0, x2: 1 }];
+
+  // Test candidate cut around page center [0.42..0.58]
+  let bestCut = -1;
+  let bestScore = -1;
+  for (let cut = 0.42; cut <= 0.58; cut += 0.005) {
+    let leftCount = 0;
+    let rightCount = 0;
+    let crossCount = 0;
+    let maxLeftRight = 0;
+    let minRightLeft = 1;
+    for (const r of narrowBodies) {
+      if (r.bbox.x + r.bbox.w <= cut + 0.006) {
+        leftCount++;
+        maxLeftRight = Math.max(maxLeftRight, r.bbox.x + r.bbox.w);
+      } else if (r.bbox.x >= cut - 0.006) {
+        rightCount++;
+        minRightLeft = Math.min(minRightLeft, r.bbox.x);
+      } else {
+        crossCount++;
+      }
+    }
+    if (leftCount >= 1 && rightCount >= 1 && crossCount === 0 && minRightLeft >= maxLeftRight - 0.006) {
+      const midCut = (maxLeftRight + minRightLeft) / 2;
+      const balance = Math.min(leftCount, rightCount);
+      const score = balance * 10 - Math.abs(midCut - 0.5);
+      if (score > bestScore) {
+        bestScore = score;
+        bestCut = midCut;
+      }
+    }
+  }
+  if (bestCut > 0) {
+    return [
+      { x1: 0, x2: Number(bestCut.toFixed(4)) },
+      { x1: Number(bestCut.toFixed(4)), x2: 1 },
+    ];
+  }
+  return [{ x1: 0, x2: 1 }];
+}
+
 /**
  * Extract translatable overlay slices for a single PDF page strictly from
- * PaddleOCR `layout.json` regions fused with PDF.js text spans (for crisp bbox & bold hints).
- * Non-OCR fallback is intentionally omitted; papers must be parsed with PaddleOCR first.
+ * PaddleOCR `layout.json` regions fused with PDF.js text spans (for crisp bbox, true fontSize & style).
+ *
+ * CRITICAL REGION-FIRST INVARIANT:
+ * Each PDF text span is assigned to at most ONE PaddleOCR region whose bbox encloses it,
+ * and visual lines are clustered INDEPENDENTLY inside each region. This makes cross-column
+ * line fusion mathematically impossible even in ultra-narrow-gutter journals (e.g. 0.8% gutter).
  */
 export function extractPageOverlaySlices(params: {
   pageNum: number;
   spans: RawPageTextSpan[];
   paddleRegions?: PaperRegion[];
   inReferencesSection?: boolean;
+  preserveCitations?: boolean;
 }): PageOverlayExtractionResult {
   const {
     pageNum,
     spans: rawSpans,
     paddleRegions = [],
     inReferencesSection = false,
+    preserveCitations = false,
   } = params;
 
   const spans = rawSpans.filter(
     (s) => !s.isRotated && s.text && s.text.trim().length > 0 && s.w > 0 && s.h > 0
   );
   const medH = estimateMedianHeight(spans);
-  const columns = detectOverlayColumnsFromSpans(spans);
+  let columns = detectOverlayColumnsFromSpans(spans);
   let inRefs = inReferencesSection;
 
   const paddleTextRegions = paddleRegions
@@ -952,89 +1118,71 @@ export function extractPageOverlaySlices(params: {
     };
   }
 
+  // If span histogram missed narrow two-column gutters, recover exact columns from PaddleOCR boxes
+  if (columns.length <= 1) {
+    const paddleCols = detectColumnsFromPaddleRegions(paddleTextRegions);
+    if (paddleCols.length > 1) {
+      columns = paddleCols;
+    }
+  }
+
   const paddleVisualRegions = paddleRegions.filter(
     (r) => r.kind === 'figure' || r.kind === 'table' || r.kind === 'formula'
   );
 
-  // Exclusive visual-line assignment: cluster all non-visual page lines ONCE and assign
-  // each line to at most ONE best-matching PaddleOCR text region so border lines are
-  // never duplicated or stolen between consecutive paragraphs.
-  const nonVisualSpans = spans.filter((sp) => {
+  // Region-first exclusive span assignment: assign each PDF span directly to the single best
+  // enclosing PaddleOCR text region BEFORE clustering lines, so adjacent columns NEVER fuse.
+  const spansByRegionId = new Map<string, RawPageTextSpan[]>();
+
+  for (const sp of spans) {
     const cx = sp.x + sp.w / 2;
     const cy = sp.y + sp.h / 2;
-    for (const vr of paddleVisualRegions) {
-      if (
+
+    // Skip spans inside visual figure/table/formula boxes unless they belong to a caption region
+    const insideVisual = paddleVisualRegions.some(
+      (vr) =>
         cx >= vr.bbox.x &&
         cx <= vr.bbox.x + vr.bbox.w &&
         cy >= vr.bbox.y &&
         cy <= vr.bbox.y + vr.bbox.h
-      ) {
-        return false;
-      }
-    }
-    return true;
-  });
-
-  // Cluster lines PER COLUMN (and a separate bucket for cross-column wide spans)
-  // so left-column & right-column lines at identical Y NEVER fuse across column gutters!
-  const spansByBucket = new Map<number, RawPageTextSpan[]>();
-  const spansAcrossCut = (sp: RawPageTextSpan): boolean => {
-    for (let i = 0; i < columns.length - 1; i++) {
-      if (spanCrossesCut(sp, columns[i].x2)) return true;
-    }
-    return false;
-  };
-  for (const sp of nonVisualSpans) {
-    const bucket =
-      columns.length > 1 && spansAcrossCut(sp)
-        ? -1
-        : findColumnIdx(sp.x + sp.w / 2, columns);
-    const list = spansByBucket.get(bucket) || [];
-    list.push(sp);
-    spansByBucket.set(bucket, list);
-  }
-
-  const allPageLines: OverlayVisualLine[] = [];
-  for (const bucketSpans of spansByBucket.values()) {
-    const lines = clusterOverlayLines(bucketSpans, medH).filter(
-      (l) => !isRunningHeaderOrFooterLine(l, medH)
     );
-    allPageLines.push(...lines);
-  }
-  const linesByRegionId = new Map<string, OverlayVisualLine[]>();
-
-  for (const line of allPageLines) {
-    const lcx = (line.x1 + line.x2) / 2;
-    const lcy = line.centerY;
-    const lCol = findColumnIdx(lcx, columns);
-    const lineW = Math.max(0.004, line.x2 - line.x1);
-    const lineH = Math.max(0.004, line.y2 - line.y1);
 
     let bestRegion: PaperRegion | null = null;
-    let bestScore = 0;
+    let bestScore = -Infinity;
 
     for (const r of paddleTextRegions) {
-      const spansCols = regionSpansCols(r, columns);
-      const rCol = findColumnIdx(r.bbox.x + r.bbox.w / 2, columns);
-      if (columns.length > 1 && !spansCols && lCol !== rCol) continue;
+      if (insideVisual && r.kind !== 'caption') continue;
 
-      const padX = 0.006;
-      const padY = 0.005;
-      const ix =
-        Math.min(line.x2, r.bbox.x + r.bbox.w + padX) -
-        Math.max(line.x1, r.bbox.x - padX);
-      const iy =
-        Math.min(line.y2, r.bbox.y + r.bbox.h + padY) -
-        Math.max(line.y1, r.bbox.y - padY);
+      // Reject spans that are dramatically wider than this region (cannot belong to this narrow box)
+      if (sp.w > r.bbox.w + 0.05) continue;
+
+      const padX = 0.004;
+      const padY = 0.004;
+      const rx1 = r.bbox.x - padX;
+      const ry1 = r.bbox.y - padY;
+      const rx2 = r.bbox.x + r.bbox.w + padX;
+      const ry2 = r.bbox.y + r.bbox.h + padY;
+
+      if (cx < rx1 || cx > rx2 || cy < ry1 || cy > ry2) continue;
+
+      const ix = Math.min(sp.x + sp.w, rx2) - Math.max(sp.x, rx1);
+      const iy = Math.min(sp.y + sp.h, ry2) - Math.max(sp.y, ry1);
       if (ix <= 0 || iy <= 0) continue;
 
-      const hRatio = ix / lineW;
-      const vRatio = iy / lineH;
-      if (hRatio < 0.35 || vRatio < 0.35) continue;
+      const hRatio = ix / Math.max(0.002, sp.w);
+      const vRatio = iy / Math.max(0.002, sp.h);
+      if (hRatio < 0.45 || vRatio < 0.4) continue;
 
-      // Prefer region whose vertical band directly contains line centerY
-      const centerBonus = lcy >= r.bbox.y && lcy <= r.bbox.y + r.bbox.h ? 0.5 : 0;
-      const score = hRatio * vRatio + centerBonus;
+      // Prefer exact interior containment + tighter (smaller-area) enclosing region
+      const strictInside =
+        cx >= r.bbox.x &&
+        cx <= r.bbox.x + r.bbox.w &&
+        cy >= r.bbox.y &&
+        cy <= r.bbox.y + r.bbox.h
+          ? 2.0
+          : 0;
+      const areaPenalty = r.bbox.w * r.bbox.h * 0.5;
+      const score = strictInside + hRatio * vRatio - areaPenalty;
       if (score > bestScore) {
         bestScore = score;
         bestRegion = r;
@@ -1042,9 +1190,9 @@ export function extractPageOverlaySlices(params: {
     }
 
     if (bestRegion) {
-      const arr = linesByRegionId.get(bestRegion.id) || [];
-      arr.push(line);
-      linesByRegionId.set(bestRegion.id, arr);
+      const arr = spansByRegionId.get(bestRegion.id) || [];
+      arr.push(sp);
+      spansByRegionId.set(bestRegion.id, arr);
     }
   }
 
@@ -1063,41 +1211,72 @@ export function extractPageOverlaySlices(params: {
     const spansCols = regionSpansCols(r, columns);
     const rCol = findColumnIdx(r.bbox.x + r.bbox.w / 2, columns);
 
-    let rLines = (linesByRegionId.get(r.id) || []).sort((a, b) => a.centerY - b.centerY);
-
-    // Captions sometimes overlap visual figure/table bboxes slightly; allow caption fallback spans
-    if (rLines.length === 0 && r.kind === 'caption') {
-      const capSpans = spans.filter((sp) => {
-        const cx = sp.x + sp.w / 2;
-        const cy = sp.y + sp.h / 2;
-        if (columns.length > 1 && !spansCols && findColumnIdx(cx, columns) !== rCol) {
-          return false;
-        }
-        return (
-          cx >= r.bbox.x - 0.005 &&
-          cx <= r.bbox.x + r.bbox.w + 0.005 &&
-          cy >= r.bbox.y - 0.006 &&
-          cy <= r.bbox.y + r.bbox.h + 0.006
-        );
-      });
-      if (capSpans.length > 0) {
-        rLines = clusterOverlayLines(capSpans, medH).filter(
-          (l) => !isRunningHeaderOrFooterLine(l, medH)
-        );
-      }
-    }
+    const rSpans = spansByRegionId.get(r.id) || [];
+    const rLines =
+      rSpans.length > 0
+        ? clusterOverlayLines(rSpans, medH, preserveCitations)
+            .filter((l) => !isRunningHeaderOrFooterLine(l, medH))
+            .sort((a, b) => a.centerY - b.centerY)
+        : [];
 
     let sourceText = '';
     let bbox: MarkRect = { ...r.bbox };
     let avgLineHeight = medH;
+    let sourceFontSize = medH / 1.06;
     let isBold = r.kind === 'heading';
+    let isItalic = false;
+    let firstLineIndent: number | undefined;
+    let textAlign: 'start' | 'center' | 'end' = 'start';
 
     if (rLines.length > 0) {
       sourceText = joinBlockLinesText(rLines);
-      bbox = unionLinesBbox(rLines);
+      // Clamp line-union bbox tightly to PaddleOCR's region bbox so boxes NEVER bleed across gutters
+      bbox = clampBboxToRegion(unionLinesBbox(rLines), r.bbox);
       avgLineHeight = rLines.reduce((acc, l) => acc + l.avgH, 0) / rLines.length;
+      // Character-weighted mean of true PDF glyph font size (Agentero sourceStyle)
+      let fsW = 0;
+      let fsAcc = 0;
+      for (const l of rLines) {
+        const w = Math.max(1, l.text.length);
+        fsAcc += l.sourceFontSize * w;
+        fsW += w;
+      }
+      sourceFontSize = fsW > 0 ? fsAcc / fsW : avgLineHeight / 1.06;
+
       const boldCount = rLines.filter((l) => l.isBold).length;
+      const italicCount = rLines.filter((l) => l.isItalic).length;
       isBold = r.kind === 'heading' || boldCount / rLines.length >= 0.7;
+      isItalic = r.kind !== 'heading' && italicCount / rLines.length >= 0.75;
+
+      // Agentero faithful first-line indent detection: compare line 1 x1 against body lines 2+
+      if (r.kind === 'paragraph' && rLines.length >= 2) {
+        const restLefts = rLines
+          .slice(1)
+          .map((l) => l.x1)
+          .sort((a, b) => a - b);
+        const bodyLeft = restLefts[Math.floor(restLefts.length * 0.25)];
+        const indentDiff = rLines[0].x1 - bodyLeft;
+        // Genuine academic paragraph first-line indent (approx 0.5em - 3.8em)
+        if (
+          indentDiff >= sourceFontSize * 0.5 &&
+          indentDiff <= Math.min(0.06, sourceFontSize * 3.8)
+        ) {
+          firstLineIndent = Number(indentDiff.toFixed(4));
+        }
+      }
+
+      // Preserve centered headings (e.g. centered "ABSTRACT", "INTRODUCTION", "DISCUSSION")
+      if (r.kind === 'heading' && rLines.length <= 2) {
+        const colBounds = spansCols
+          ? { x1: 0.05, x2: 0.95 }
+          : columns[rCol] || { x1: 0, x2: 1 };
+        const colMid = (colBounds.x1 + colBounds.x2) / 2;
+        const boxMid = bbox.x + bbox.w / 2;
+        const colW = colBounds.x2 - colBounds.x1;
+        if (bbox.w < colW * 0.72 && Math.abs(boxMid - colMid) <= 0.025) {
+          textAlign = 'center';
+        }
+      }
     }
     if (!sourceText) {
       sourceText = cleanPaddleRegionMarkdown(r.content);
@@ -1140,14 +1319,15 @@ export function extractPageOverlaySlices(params: {
       passedFrontmatter = true;
     }
 
+    const normRawLabel = (r.rawLabel || '').toLowerCase().trim();
     const kind: OverlayBlockKind =
       r.kind === 'heading'
         ? 'heading'
-        : r.kind === 'caption'
+        : r.kind === 'caption' || normRawLabel === 'vision_footnote'
           ? 'caption'
           : 'paragraph';
 
-    if (kind === 'paragraph' || kind === 'caption') {
+    if (!preserveCitations && (kind === 'paragraph' || kind === 'caption')) {
       sourceText = stripInlineNumericCitations(sourceText);
     }
     if (!sourceText || sourceText.length < 2) continue;
@@ -1160,6 +1340,10 @@ export function extractPageOverlaySlices(params: {
       kind,
     });
 
+    const colBounds = spansCols
+      ? { x1: 0.03, x2: 0.97 }
+      : columns[rCol] || { x1: 0.03, x2: 0.97 };
+
     const slice: ExtractedOverlaySlice = {
       id: `p${pageNum}-ov-${draftEntries.length + 1}`,
       page: pageNum,
@@ -1167,8 +1351,14 @@ export function extractPageOverlaySlices(params: {
       kind,
       headingLevel,
       isBold: isBold || undefined,
+      isItalic: isItalic || undefined,
       bbox,
       avgLineHeight,
+      sourceFontSize,
+      firstLineIndent,
+      textAlign: textAlign !== 'start' ? textAlign : undefined,
+      columnX1: Number(colBounds.x1.toFixed(4)),
+      columnX2: Number(colBounds.x2.toFixed(4)),
       sourceText,
       sourceHash: hashOverlaySourceText(sourceText),
       regionId: r.id,
@@ -1225,64 +1415,24 @@ export function extractPageOverlaySlices(params: {
       const movedLines = cur.lines.splice(0, splitLineIdx + 1);
       prev.lines.push(...movedLines);
 
-      prev.slice.sourceText = stripInlineNumericCitations(joinBlockLinesText(prev.lines));
+      const prevJoined = joinBlockLinesText(prev.lines);
+      prev.slice.sourceText = preserveCitations
+        ? prevJoined
+        : stripInlineNumericCitations(prevJoined);
       prev.slice.bbox = unionLinesBbox(prev.lines);
       prev.slice.sourceHash = hashOverlaySourceText(prev.slice.sourceText);
 
-      cur.slice.sourceText = stripInlineNumericCitations(joinBlockLinesText(cur.lines));
+      const curJoined = joinBlockLinesText(cur.lines);
+      cur.slice.sourceText = preserveCitations
+        ? curJoined
+        : stripInlineNumericCitations(curJoined);
       cur.slice.bbox = unionLinesBbox(cur.lines);
       cur.slice.sourceHash = hashOverlaySourceText(cur.slice.sourceText);
     }
   }
 
-  // Unified flush-left column alignment: snap all single-column body paragraphs in the same
-  // column to a single clean left/right rail (eliminating ragged OCR x-jitter and uneven indents).
-  const bodyByCol = new Map<number, DraftSliceEntry[]>();
-  for (const e of draftEntries) {
-    const isMultiColSpan = columns.length > 1 && e.spansCols;
-    if (e.slice.kind === 'paragraph' && !isMultiColSpan) {
-      const list = bodyByCol.get(e.colIdx) || [];
-      list.push(e);
-      bodyByCol.set(e.colIdx, list);
-    }
-  }
-
-  const overlapsVisual = (box: MarkRect): boolean =>
-    paddleVisualRegions.some((vr) => {
-      const ix = Math.min(box.x + box.w, vr.bbox.x + vr.bbox.w) - Math.max(box.x, vr.bbox.x);
-      const iy = Math.min(box.y + box.h, vr.bbox.y + vr.bbox.h) - Math.max(box.y, vr.bbox.y);
-      return ix > 0.004 && iy > 0.004;
-    });
-
-  for (const [, colEntries] of bodyByCol.entries()) {
-    if (colEntries.length < 2) continue;
-    const lefts = colEntries.map((e) => e.slice.bbox.x).sort((a, b) => a - b);
-    const rights = colEntries
-      .map((e) => e.slice.bbox.x + e.slice.bbox.w)
-      .sort((a, b) => a - b);
-    const canonicalLeft = lefts[Math.floor(lefts.length * 0.15)];
-    const canonicalRight = rights[Math.min(rights.length - 1, Math.floor(rights.length * 0.85))];
-    const canonicalWidth = canonicalRight - canonicalLeft;
-    if (canonicalWidth < 0.18) continue;
-
-    for (const e of colEntries) {
-      const curBox = e.slice.bbox;
-      // Only snap paragraphs that sit within typical indent/OCR jitter range of the column rail
-      const leftDiff = curBox.x - canonicalLeft;
-      if (leftDiff >= -0.012 && leftDiff <= 0.045) {
-        const nextRight = Math.max(curBox.x + curBox.w, canonicalRight);
-        const snapped: MarkRect = {
-          x: canonicalLeft,
-          y: curBox.y,
-          w: Math.min(1 - canonicalLeft, Math.max(curBox.w, nextRight - canonicalLeft)),
-          h: curBox.h,
-        };
-        if (!overlapsVisual(snapped)) {
-          e.slice.bbox = snapped;
-        }
-      }
-    }
-  }
+  // Agentero Layout Fidelity: NEVER snap or mutate paragraph bboxes onto synthetic column rails!
+  // Each block preserves its authentic source PDF bbox, margins, and first-line indent verbatim.
 
   const slices: ExtractedOverlaySlice[] = [];
   const slicesByRegionId = new Map<string, ExtractedOverlaySlice>();
@@ -1413,6 +1563,7 @@ export function buildLogicalOverlayUnits(
       kind: chain[0].kind,
       headingLevel: chain[0].headingLevel,
       isBold: chain[0].isBold,
+      isItalic: chain[0].isItalic,
       text: fullText,
       sourceHash: hashOverlaySourceText(fullText),
       slices: chain,
@@ -1429,29 +1580,31 @@ export interface OverlayTypographyFit {
 }
 
 export const OVERLAY_FONT_STACKS: Record<OverlayFontFamily, string> = {
+  serif:
+    "ui-serif, 'Times New Roman', Times, 'Source Han Serif SC', 'Noto Serif CJK SC', 'Songti SC', 'STSong', 'SimSun', Georgia, serif",
   sans: "'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif",
-  serif: "'Songti SC', 'STSong', 'Noto Serif CJK SC', 'SimSun', Georgia, serif",
   kaiti: "'Kaiti SC', 'STKaiti', 'KaiTi', 'LXGW WenKai Lite', 'LXGW WenKai', serif",
   fangsong: "'STFangsong', 'FangSong', 'Songti SC', 'SimSun', serif",
   lxgw: "'LXGW WenKai Lite', 'LXGW WenKai', 'Kaiti SC', 'STKaiti', 'KaiTi', serif",
   'source-serif':
-    "'Source Han Serif SC', 'Noto Serif CJK SC', 'Songti SC', 'STSong', 'SimSun', serif",
+    "'Source Han Serif SC', 'Noto Serif CJK SC', 'Songti SC', 'STSong', 'SimSun', Georgia, serif",
   'source-sans':
     "'Source Han Sans SC', 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', sans-serif",
 };
 
 export function resolveOverlayFontStack(family?: OverlayFontFamily): string {
-  return (family && OVERLAY_FONT_STACKS[family]) || OVERLAY_FONT_STACKS.sans;
+  return (family && OVERLAY_FONT_STACKS[family]) || OVERLAY_FONT_STACKS.serif;
 }
 
 /**
- * Compute ONE unified document/page median body line height across all paragraph blocks
- * so every body paragraph renders at the exact same font size with zero per-block drift.
+ * Compute ONE unified document/page median true PDF glyph font size across body paragraphs
+ * (Agentero-aligned: grounded in actual PDF fontSize rather than padded line-box height).
  */
 export function computeUniformBodyLineHeight(
   blocks: Array<{
     kind: OverlayBlockKind;
     avgLineHeight?: number;
+    sourceFontSize?: number;
     sourceText?: string;
     translation?: string;
   }>
@@ -1460,26 +1613,44 @@ export function computeUniformBodyLineHeight(
   let totalW = 0;
   for (const b of blocks) {
     if (b.kind !== 'paragraph') continue;
-    const h = b.avgLineHeight;
-    if (typeof h !== 'number' || !Number.isFinite(h) || h <= 0.004 || h >= 0.04) continue;
+    const rawFs =
+      typeof b.sourceFontSize === 'number' &&
+      Number.isFinite(b.sourceFontSize) &&
+      b.sourceFontSize > 0.004 &&
+      b.sourceFontSize < 0.036
+        ? b.sourceFontSize
+        : typeof b.avgLineHeight === 'number' &&
+            Number.isFinite(b.avgLineHeight) &&
+            b.avgLineHeight > 0.004 &&
+            b.avgLineHeight < 0.04
+          ? b.avgLineHeight / 1.08
+          : 0;
+    if (rawFs <= 0) continue;
     const w = Math.max(10, (b.sourceText || b.translation || '').length);
-    entries.push({ h, w });
+    entries.push({ h: rawFs, w });
     totalW += w;
   }
-  if (entries.length === 0) return 0.013;
+  if (entries.length === 0) return 0.0118;
   entries.sort((a, b) => a.h - b.h);
   const half = totalW / 2;
   let acc = 0;
   for (const e of entries) {
     acc += e.w;
-    if (acc >= half) return Math.max(0.0085, Math.min(0.022, e.h));
+    if (acc >= half) return Math.max(0.008, Math.min(0.02, e.h));
   }
-  return Math.max(0.0085, Math.min(0.022, entries[Math.floor(entries.length / 2)].h));
+  return Math.max(0.008, Math.min(0.02, entries[Math.floor(entries.length / 2)].h));
 }
 
+/**
+ * Agentero-aligned initial typography estimation:
+ * - Starts directly from the paper's true PDF glyph fontSize (or unified document body fontSize)
+ * - Uses crisp academic leading 1.25 (stepping down 1.25 -> 1.20 -> 1.15 -> 1.10 on overflow)
+ * - Leaves exact box-fitting & page-level commonScale harmonization to the DOM binary-search fitter.
+ */
 export function estimateInitialOverlayTypography(params: {
   bbox: MarkRect;
   avgLineHeight?: number;
+  sourceFontSize?: number;
   unifiedBodyLineHeight?: number;
   fontScale?: number;
   kind: OverlayBlockKind;
@@ -1490,42 +1661,50 @@ export function estimateInitialOverlayTypography(params: {
 }): OverlayTypographyFit {
   const {
     avgLineHeight,
+    sourceFontSize,
     unifiedBodyLineHeight,
-    fontScale = 0.95,
+    fontScale = 1.0,
     kind,
     headingLevel,
     pageHeightPx,
   } = params;
 
   const clampedScale = Math.max(0.75, Math.min(1.3, fontScale));
-  const refBodyNormH =
+  const blockOwnFs =
+    typeof sourceFontSize === 'number' && sourceFontSize > 0
+      ? sourceFontSize
+      : avgLineHeight && avgLineHeight > 0
+        ? avgLineHeight / 1.08
+        : 0.0118;
+
+  const refBodyNormFs =
     unifiedBodyLineHeight && unifiedBodyLineHeight > 0
       ? unifiedBodyLineHeight
-      : avgLineHeight && avgLineHeight > 0
-        ? avgLineHeight
-        : 0.013;
+      : blockOwnFs;
 
-  // Strictly lock ONE identical body font size across all paragraphs on the page/document
+  // Body paragraphs stay harmonized around the document's true PDF body fontSize
   const bodyFontPx = Math.max(
-    10.5,
-    Math.min(22, refBodyNormH * pageHeightPx * clampedScale)
+    8.5,
+    Math.min(22, refBodyNormFs * pageHeightPx * clampedScale)
   );
 
   let targetFontPx = bodyFontPx;
-  let initialLineHeight = 1.38;
+  let initialLineHeight = 1.25;
 
   if (kind === 'heading') {
-    const mult = headingLevel === 1 ? 1.22 : headingLevel === 2 ? 1.12 : 1.04;
-    targetFontPx = Math.min(28, bodyFontPx * mult);
-    initialLineHeight = 1.26;
+    const ownHeadingPx = blockOwnFs * pageHeightPx * clampedScale;
+    const mult = headingLevel === 1 ? 1.18 : headingLevel === 2 ? 1.08 : 1.02;
+    targetFontPx = Math.max(bodyFontPx * mult, Math.min(28, ownHeadingPx));
+    initialLineHeight = 1.2;
   } else if (kind === 'caption') {
-    targetFontPx = Math.max(9.5, bodyFontPx * 0.9);
-    initialLineHeight = 1.32;
+    const ownCaptionPx = blockOwnFs * pageHeightPx * clampedScale;
+    targetFontPx = Math.max(8, Math.min(bodyFontPx * 0.94, ownCaptionPx * 1.02));
+    initialLineHeight = 1.22;
   }
 
-  // Strictly cap extreme-overflow shrink to at most 10% so visual uniformity never breaks
   const fontSizePx = Number(targetFontPx.toFixed(2));
-  const minFontSizePx = Number(Math.max(9.0, fontSizePx * 0.9).toFixed(2));
+  // Binary-search DOM fit can shrink dense CJK blocks cleanly down to 68% of source size so zero text ever clips
+  const minFontSizePx = Number(Math.max(7.2, fontSizePx * 0.68).toFixed(2));
 
   return {
     fontSizePx,

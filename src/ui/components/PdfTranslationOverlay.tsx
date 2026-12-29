@@ -1,11 +1,19 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Loader2 } from 'lucide-react';
-import type { MarkRect, OverlayFontFamily, PaperOverlayBlock } from '../../shared/types';
+import React, { useEffect, useMemo, useRef } from 'react';
+import { Loader2, RotateCw } from 'lucide-react';
+import type {
+  MarkRect,
+  OverlayFontFamily,
+  PaperOverlayBlock,
+  PaperRegion,
+} from '../../shared/types';
 import {
   computeUniformBodyLineHeight,
-  estimateInitialOverlayTypography,
   resolveOverlayFontStack,
 } from '../../shared/overlay-layout';
+import {
+  computePageOverlayFits,
+  type FittedOverlayLayout,
+} from '../lib/overlayDomFit';
 import { findWordSpanAtOffset, normalizeLineRects } from '../lib/sentence';
 
 export type ResolvedPaperTheme = 'white' | 'beige' | 'green' | 'dark';
@@ -18,7 +26,7 @@ interface SampledBoxPalette {
 }
 
 const DEFAULT_PALETTE_BY_THEME: Record<ResolvedPaperTheme, SampledBoxPalette> = {
-  white: { bg: '#ffffff', fg: '#1f2937', isDarkBg: false },
+  white: { bg: '#ffffff', fg: '#1a1a1a', isDarkBg: false },
   beige: { bg: '#f5efe0', fg: '#2b251c', isDarkBg: false },
   green: { bg: '#e6f2e8', fg: '#1d2d22', isDarkBg: false },
   dark: { bg: '#1c1f26', fg: '#e5e7eb', isDarkBg: true },
@@ -73,7 +81,7 @@ function resolveBlockInkColor(
   }
   if (block.kind === 'heading') return '#0f172a';
   if (block.kind === 'caption') return '#334155';
-  return palette.fg || '#1f2937';
+  return palette.fg || '#1a1a1a';
 }
 
 function adaptRgbForPaperTheme(
@@ -106,15 +114,22 @@ function adaptRgbForPaperTheme(
     };
   }
   if (paperTheme === 'dark') {
-    // Near-white paper maps cleanly to calibrated warm charcoal #1c1f26
     if (lum >= 232) {
       return DEFAULT_PALETTE_BY_THEME.dark;
     }
     if (lum >= 128) {
-      // Shaded callout box on light paper -> subtle elevated dark card with preserved hue tint
-      const dr = Math.max(22, Math.min(58, Math.round(28 + (r - lum) * 0.25 + (255 - lum) * 0.14)));
-      const dg = Math.max(25, Math.min(62, Math.round(31 + (g - lum) * 0.25 + (255 - lum) * 0.14)));
-      const db = Math.max(30, Math.min(72, Math.round(38 + (b - lum) * 0.28 + (255 - lum) * 0.16)));
+      const dr = Math.max(
+        22,
+        Math.min(58, Math.round(28 + (r - lum) * 0.25 + (255 - lum) * 0.14))
+      );
+      const dg = Math.max(
+        25,
+        Math.min(62, Math.round(31 + (g - lum) * 0.25 + (255 - lum) * 0.14))
+      );
+      const db = Math.max(
+        30,
+        Math.min(72, Math.round(38 + (b - lum) * 0.28 + (255 - lum) * 0.16))
+      );
       return {
         bg: `rgb(${dr}, ${dg}, ${db})`,
         fg: '#e5e7eb',
@@ -130,16 +145,15 @@ function adaptRgbForPaperTheme(
   const isDarkBg = lum < 128;
   return {
     bg: `rgb(${r}, ${g}, ${b})`,
-    fg: isDarkBg ? '#f8fafc' : '#1f2937',
+    fg: isDarkBg ? '#f8fafc' : '#1a1a1a',
     isDarkBg,
   };
 }
 
 /**
- * Sample 16 perimeter pixels around `bbox` on the rendered PDF `<canvas>` so
- * shaded medical journal callout boxes (e.g. Lancet / Circulation blue Summary boxes)
- * receive their exact background tint instead of a jarring white patch, and harmonize
- * seamlessly with the active PDF paper reading background theme.
+ * Sample perimeter pixels around `bbox` on the rendered PDF `<canvas>` so
+ * shaded medical journal callout boxes receive their exact background tint
+ * and harmonize with the active PDF paper reading background theme.
  */
 function sampleCanvasPaperPalette(
   canvas: HTMLCanvasElement | null,
@@ -150,7 +164,8 @@ function sampleCanvasPaperPalette(
   if (!canvas || canvas.width < 8 || canvas.height < 8) {
     return fallback;
   }
-  const ctx = canvas.getContext('2d', { willReadFrequently: true }) || canvas.getContext('2d');
+  const ctx =
+    canvas.getContext('2d', { willReadFrequently: true }) || canvas.getContext('2d');
   if (!ctx) return fallback;
 
   const cw = canvas.width;
@@ -195,7 +210,6 @@ function sampleCanvasPaperPalette(
 
   if (samples.length === 0) return fallback;
 
-  // Sort ascending by luminance and pick ~75th percentile so stray dark glyph edges are ignored
   samples.sort((a, b) => a.lum - b.lum);
   const pick = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.75))];
   return adaptRgbForPaperTheme(pick.r, pick.g, pick.b, pick.lum, paperTheme);
@@ -207,11 +221,30 @@ export interface OverflowHoverPayload {
   palette: SampledBoxPalette;
 }
 
+export interface SourcePeekPayload {
+  block: PaperOverlayBlock;
+  anchorRect: DOMRect;
+  clientX: number;
+  clientY: number;
+}
+
 export interface OverlaySentenceSelection {
   block: PaperOverlayBlock;
   sentenceText: string;
   rects: MarkRect[];
   anchorRect: DOMRect;
+}
+
+export interface OverlayPendingMarker {
+  id: string;
+  bbox: MarkRect;
+}
+
+export interface OverlayFailedMarker {
+  id: string;
+  logicalId: string;
+  bbox: MarkRect;
+  error?: string;
 }
 
 interface IndexedOverlayTextNode {
@@ -266,11 +299,6 @@ function getCharRectAtOffset(
   return null;
 }
 
-/**
- * Resolve the exact character offset under (clientX, clientY) inside an overlay block,
- * rejecting bogus Chromium caret jumps (e.g. Element nodes defaulting to offset 0 or
- * snapping to the first line) and falling back to an exact geometric character scan.
- */
 function getCaretOffsetInContainer(
   container: HTMLElement,
   clientX: number,
@@ -304,10 +332,14 @@ function getCaretOffsetInContainer(
     }
   }
 
-  // Resolve Element caretNode into a concrete child Text node if possible
-  if (caretNode && caretNode.nodeType === Node.ELEMENT_NODE && container.contains(caretNode)) {
+  if (
+    caretNode &&
+    caretNode.nodeType === Node.ELEMENT_NODE &&
+    container.contains(caretNode)
+  ) {
     const el = caretNode as HTMLElement;
-    const child = el.childNodes[Math.min(caretOffset, Math.max(0, el.childNodes.length - 1))];
+    const child =
+      el.childNodes[Math.min(caretOffset, Math.max(0, el.childNodes.length - 1))];
     if (child && child.nodeType === Node.TEXT_NODE) {
       caretNode = child;
       caretOffset = 0;
@@ -321,13 +353,15 @@ function getCaretOffsetInContainer(
     }
   }
 
-  // Validate caret hit geometrically against (clientX, clientY)
   if (caretNode && caretNode.nodeType === Node.TEXT_NODE) {
     const hit = textNodes.find((tn) => tn.node === caretNode);
     if (hit) {
       const candidate = Math.max(
         hit.start,
-        Math.min(hit.end - 1, hit.start + Math.min(caretOffset, Math.max(0, hit.node.length - 1)))
+        Math.min(
+          hit.end - 1,
+          hit.start + Math.min(caretOffset, Math.max(0, hit.node.length - 1))
+        )
       );
       const cr = getCharRectAtOffset(textNodes, candidate);
       if (
@@ -342,11 +376,9 @@ function getCaretOffsetInContainer(
     }
   }
 
-  // Precision geometric fallback: scan characters by line/rect distance
   let bestIdx = -1;
   let bestDist = Infinity;
   const totalLen = text.length;
-  // Coarse stride for very long blocks, then refine locally
   const step = totalLen > 240 ? 4 : 1;
   for (let i = 0; i < totalLen; i += step) {
     const cr = getCharRectAtOffset(textNodes, i);
@@ -425,6 +457,7 @@ function buildOverlayRangeRects(
 function extractOverlayTargetAtPoint(
   boxEl: HTMLElement,
   block: PaperOverlayBlock,
+  renderBox: MarkRect,
   mode: OverlayClickMode,
   clientX: number,
   clientY: number
@@ -436,7 +469,7 @@ function extractOverlayTargetAtPoint(
     return {
       block,
       sentenceText: block.translation,
-      rects: [block.bbox],
+      rects: [renderBox],
       anchorRect: fallbackAnchor,
     };
   }
@@ -458,18 +491,18 @@ function extractOverlayTargetAtPoint(
       wordSpan.start,
       wordSpan.end,
       pageRect,
-      block.bbox
+      renderBox
     );
     if (!rangeRes) return null;
     return {
       block,
       sentenceText: wordSpan.word,
       rects: rangeRes.rects,
-      anchorRect: rangeRes.anchorRect.width > 0 ? rangeRes.anchorRect : fallbackAnchor,
+      anchorRect:
+        rangeRes.anchorRect.width > 0 ? rangeRes.anchorRect : fallbackAnchor,
     };
   }
 
-  // mode === 'sentence'
   const isEndPunct = (ch: string) => /[。！？；!?;\n]/.test(ch);
   const isClosingTrail = (ch: string) => /[”’"'）\)】\]\d\s\[\-–—,]/.test(ch);
 
@@ -512,13 +545,13 @@ function extractOverlayTargetAtPoint(
     sStart,
     sEnd,
     pageRect,
-    block.bbox
+    renderBox
   );
   if (!rangeRes) {
     return {
       block,
       sentenceText,
-      rects: [block.bbox],
+      rects: [renderBox],
       anchorRect: fallbackAnchor,
     };
   }
@@ -526,35 +559,38 @@ function extractOverlayTargetAtPoint(
     block,
     sentenceText,
     rects: rangeRes.rects,
-    anchorRect: rangeRes.anchorRect.width > 0 ? rangeRes.anchorRect : fallbackAnchor,
+    anchorRect:
+      rangeRes.anchorRect.width > 0 ? rangeRes.anchorRect : fallbackAnchor,
   };
 }
 
-interface OverlayBlockItemProps {
+interface OverlayTextBlockItemProps {
   block: PaperOverlayBlock;
+  fit: FittedOverlayLayout;
   palette: SampledBoxPalette;
-  pageDims: { w: number; h: number };
-  unifiedBodyLineHeight: number;
-  fontScale: number;
   clickMode: OverlayClickMode;
   isActive: boolean;
+  isPairedHover: boolean;
   onSelectSentence: (selection: OverlaySentenceSelection) => void;
   onHoverRects?: (rects: MarkRect[]) => void;
+  onHoverBlockId?: (blockId: string | null) => void;
   onHoverOverflow: (payload: OverflowHoverPayload | null) => void;
+  onPeekSource?: (payload: SourcePeekPayload) => void;
 }
 
-const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
+const OverlayTextBlockItem: React.FC<OverlayTextBlockItemProps> = React.memo(
   ({
     block,
+    fit,
     palette,
-    pageDims,
-    unifiedBodyLineHeight,
-    fontScale,
     clickMode,
     isActive,
+    isPairedHover,
     onSelectSentence,
     onHoverRects,
+    onHoverBlockId,
     onHoverOverflow,
+    onPeekSource,
   }) => {
     const boxRef = useRef<HTMLDivElement>(null);
     const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
@@ -569,102 +605,9 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
       };
     }, []);
 
-    const initialFit = useMemo(
-      () =>
-        estimateInitialOverlayTypography({
-          bbox: block.bbox,
-          avgLineHeight: block.avgLineHeight,
-          unifiedBodyLineHeight,
-          fontScale,
-          kind: block.kind,
-          headingLevel: block.headingLevel,
-          translationLength: block.translation.length,
-          pageWidthPx: pageDims.w,
-          pageHeightPx: pageDims.h,
-        }),
-      [
-        block.bbox,
-        block.avgLineHeight,
-        unifiedBodyLineHeight,
-        fontScale,
-        block.kind,
-        block.headingLevel,
-        block.translation.length,
-        pageDims.w,
-        pageDims.h,
-      ]
-    );
-
-    const [fontSize, setFontSize] = useState(initialFit.fontSizePx);
-    const [lineHeight, setLineHeight] = useState(initialFit.lineHeight);
-    const [isOverflowing, setIsOverflowing] = useState(false);
-
-    useLayoutEffect(() => {
-      setFontSize(initialFit.fontSizePx);
-      setLineHeight(initialFit.lineHeight);
-      setIsOverflowing(false);
-    }, [
-      initialFit.fontSizePx,
-      initialFit.lineHeight,
-      block.translation,
-      pageDims.w,
-      pageDims.h,
-    ]);
-
-    // Stage-2 uniform-font overflow guardrail:
-    // 1) Never alter normal blocks — keep uniform body font size 100% locked.
-    // 2) If a dense block overflows, tighten lineHeight first (1.38 -> 1.28 -> 1.20 -> 1.16).
-    // 3) ONLY if still overflowing by > 20%, gently trim fontSize by at most 10% (minFontSizePx).
-    useLayoutEffect(() => {
-      const el = boxRef.current;
-      if (!el) return;
-      const clientH = el.clientHeight;
-      const scrollH = el.scrollHeight;
-      if (clientH <= 0 || scrollH <= clientH + 2) {
-        if (isOverflowing) setIsOverflowing(false);
-        return;
-      }
-
-      if (lineHeight > 1.29) {
-        setLineHeight(1.28);
-        return;
-      }
-      if (lineHeight > 1.21) {
-        setLineHeight(1.2);
-        return;
-      }
-      if (lineHeight > 1.17) {
-        setLineHeight(1.16);
-        return;
-      }
-
-      // Only shrink font (up to 10% max) when overflow exceeds 20% even at tightest line-height
-      if (scrollH > clientH * 1.2 && fontSize > initialFit.minFontSizePx + 0.15) {
-        const ratio = Math.sqrt(clientH / Math.max(1, scrollH)) * 0.98;
-        const nextFont = Number(
-          Math.max(initialFit.minFontSizePx, fontSize * ratio).toFixed(2)
-        );
-        if (nextFont < fontSize - 0.1) {
-          setFontSize(nextFont);
-          return;
-        }
-      }
-
-      if (!isOverflowing) {
-        setIsOverflowing(true);
-      }
-    }, [
-      fontSize,
-      lineHeight,
-      initialFit.minFontSizePx,
-      isOverflowing,
-      block.translation,
-      pageDims.w,
-      pageDims.h,
-    ]);
-
     const handleMouseEnter = () => {
-      if (!isOverflowing || !boxRef.current) return;
+      onHoverBlockId?.(block.id);
+      if (!fit.isOverflowing || !boxRef.current) return;
       onHoverOverflow({
         block,
         anchorRect: boxRef.current.getBoundingClientRect(),
@@ -684,19 +627,27 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
         const coords = hoverCoordsRef.current;
         const el = boxRef.current;
         if (!coords || !el) return;
-        const hit = extractOverlayTargetAtPoint(el, block, clickMode, coords.x, coords.y);
+        const hit = extractOverlayTargetAtPoint(
+          el,
+          block,
+          fit.renderBox,
+          clickMode,
+          coords.x,
+          coords.y
+        );
         onHoverRects?.(hit ? hit.rects : []);
       });
     };
 
     const handleMouseLeave = () => {
+      onHoverBlockId?.(null);
       hoverCoordsRef.current = null;
       if (hoverRafRef.current !== null) {
         cancelAnimationFrame(hoverRafRef.current);
         hoverRafRef.current = null;
       }
       onHoverRects?.([]);
-      if (!isOverflowing) return;
+      if (!fit.isOverflowing) return;
       onHoverOverflow(null);
     };
 
@@ -713,13 +664,13 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
       }
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
-        // Drag selection is handled by mouseup popover while preserving native Cmd+C copy
         return;
       }
       if (!boxRef.current) return;
       const picked = extractOverlayTargetAtPoint(
         boxRef.current,
         block,
+        fit.renderBox,
         clickMode,
         e.clientX,
         e.clientY
@@ -730,46 +681,63 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
       }
     };
 
+    const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!onPeekSource || !boxRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onPeekSource({
+        block,
+        anchorRect: boxRef.current.getBoundingClientRect(),
+        clientX: e.clientX,
+        clientY: e.clientY,
+      });
+    };
+
     const headingLevelClass =
       block.kind === 'heading' ? ` heading-h${block.headingLevel || 2}` : '';
     const boldBlockClass =
       block.kind === 'paragraph' && block.isBold ? ' is-bold-block' : '';
+    const italicBlockClass = block.isItalic ? ' is-italic-block' : '';
     const resolvedFg = resolveBlockInkColor(palette, block);
 
     return (
       <div
         ref={boxRef}
         data-overlay-block-id={block.id}
-        className={`overlay-block kind-${block.kind}${headingLevelClass}${boldBlockClass} mode-${clickMode}${
+        className={`overlay-block kind-${block.kind}${headingLevelClass}${boldBlockClass}${italicBlockClass} mode-${clickMode}${
           isActive && clickMode === 'paragraph' ? ' active' : ''
-        }${isOverflowing ? ' has-overflow' : ''}`}
+        }${isPairedHover ? ' paired-hover' : ''}${
+          fit.isOverflowing ? ' has-overflow' : ''
+        }`}
         style={{
-          left: `calc(${block.bbox.x * 100}% - 1.5px)`,
-          top: `calc(${block.bbox.y * 100}% - 1px)`,
-          width: `calc(${block.bbox.w * 100}% + 3px)`,
-          height: `calc(${block.bbox.h * 100}% + 2px)`,
-          backgroundColor: palette.bg,
+          left: `calc(${fit.renderBox.x * 100}% - 1.5px)`,
+          top: `calc(${fit.renderBox.y * 100}% - 1px)`,
+          width: `calc(${fit.renderBox.w * 100}% + 3px)`,
+          height: `calc(${fit.renderBox.h * 100}% + 2px)`,
           color: resolvedFg,
-          fontSize: `${fontSize}px`,
-          lineHeight,
+          fontSize: `${fit.fontSizePx}px`,
+          lineHeight: fit.lineHeight,
+          textIndent: fit.firstLineIndentPx > 0 ? `${fit.firstLineIndentPx}px` : undefined,
+          textAlign: block.textAlign || 'start',
         }}
         onMouseEnter={handleMouseEnter}
         onMouseMove={handleMouseMove}
         onMouseLeave={handleMouseLeave}
         onMouseDown={handleMouseDown}
         onClick={handleClick}
+        onContextMenu={handleContextMenu}
         title={
-          isOverflowing || clickMode === 'off'
-            ? undefined
+          fit.isOverflowing || clickMode === 'off'
+            ? '右键查看原英文 / 单段重译；按住 Option 透视整页英文'
             : clickMode === 'paragraph'
-              ? '单击选中整段进行高亮 / 问 AI / 记笔记（按住 Option 透视原英文）'
+              ? '单击选中整段；右键查看原英文 / 重译（按住 Option 透视整页）'
               : clickMode === 'word'
-                ? '单击选词进行高亮 / 问 AI / 记笔记（按住 Option 透视原英文）'
-                : '单击选句进行高亮 / 问 AI / 记笔记（按住 Option 透视原英文）'
+                ? '单击选词；右键查看原英文 / 重译（按住 Option 透视整页）'
+                : '单击选句；右键查看原英文 / 重译（按住 Option 透视整页）'
         }
       >
         <span className="overlay-block-text">{renderOverlayFormattedText(block)}</span>
-        {isOverflowing && (
+        {fit.isOverflowing && (
           <span
             className="overlay-overflow-indicator"
             style={{
@@ -787,6 +755,9 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
 
 export interface PdfTranslationOverlayProps {
   blocks: PaperOverlayBlock[];
+  visualRegions?: PaperRegion[];
+  pendingMarkers?: OverlayPendingMarker[];
+  failedMarkers?: OverlayFailedMarker[];
   isTranslatingPage: boolean;
   peekingOriginal: boolean;
   paperTheme?: ResolvedPaperTheme;
@@ -798,92 +769,210 @@ export interface PdfTranslationOverlayProps {
   canvasReadyVersion: number;
   pageDims: { w: number; h: number };
   activeBlockId?: string;
+  pairedHoverBlockId?: string | null;
   onSelectSentence: (selection: OverlaySentenceSelection) => void;
   onHoverRects?: (rects: MarkRect[]) => void;
+  onHoverBlockId?: (blockId: string | null) => void;
   onHoverOverflow: (payload: OverflowHoverPayload | null) => void;
+  onPeekSource?: (payload: SourcePeekPayload) => void;
+  onRetryFailedUnit?: (logicalId: string) => void;
 }
 
 export const PdfTranslationOverlay: React.FC<PdfTranslationOverlayProps> = React.memo(
   ({
     blocks,
+    visualRegions = [],
+    pendingMarkers = [],
+    failedMarkers = [],
     isTranslatingPage,
     peekingOriginal,
     paperTheme = 'white',
     clickMode = 'sentence',
     documentBodyLineHeight,
-    overlayFontFamily = 'sans',
-    overlayFontScale = 0.95,
+    overlayFontFamily = 'serif',
+    overlayFontScale = 1.0,
     canvasRef,
     canvasReadyVersion,
     pageDims,
     activeBlockId,
+    pairedHoverBlockId,
     onSelectSentence,
     onHoverRects,
+    onHoverBlockId,
     onHoverOverflow,
+    onPeekSource,
+    onRetryFailedUnit,
   }) => {
-    const [palettesById, setPalettesById] = useState<Map<string, SampledBoxPalette>>(
-      () => new Map()
-    );
-
-    const unifiedBodyLineHeight = useMemo(
-      () =>
-        documentBodyLineHeight && documentBodyLineHeight > 0
-          ? documentBodyLineHeight
-          : computeUniformBodyLineHeight(blocks),
-      [documentBodyLineHeight, blocks]
-    );
-
-    const resolvedFontCss = useMemo(
+    const fontStack = useMemo(
       () => resolveOverlayFontStack(overlayFontFamily),
       [overlayFontFamily]
     );
 
-    useEffect(() => {
-      if (blocks.length === 0 || canvasReadyVersion <= 0) return;
-      const canvas = canvasRef.current;
-      if (!canvas || canvas.width < 8) return;
-
-      const next = new Map<string, SampledBoxPalette>();
-      for (const b of blocks) {
-        next.set(b.id, sampleCanvasPaperPalette(canvas, b.bbox, paperTheme));
+    const unifiedBodyLineHeight = useMemo(() => {
+      if (
+        typeof documentBodyLineHeight === 'number' &&
+        Number.isFinite(documentBodyLineHeight) &&
+        documentBodyLineHeight > 0
+      ) {
+        return documentBodyLineHeight;
       }
-      setPalettesById(next);
+      return computeUniformBodyLineHeight(blocks);
+    }, [documentBodyLineHeight, blocks]);
+
+    const palettes = useMemo(() => {
+      const map = new Map<string, SampledBoxPalette>();
+      const canvas = canvasRef.current;
+      for (const blk of blocks) {
+        map.set(blk.id, sampleCanvasPaperPalette(canvas, blk.bbox, paperTheme));
+      }
+      return map;
     }, [blocks, canvasRef, canvasReadyVersion, paperTheme]);
 
-    if (blocks.length === 0 && !isTranslatingPage) {
-      return null;
-    }
+    const fitsByBlockId = useMemo(
+      () =>
+        computePageOverlayFits({
+          blocks,
+          visualRegions,
+          unifiedBodyLineHeight,
+          fontFamily: fontStack,
+          fontScale: overlayFontScale,
+          pageDims,
+        }),
+      [
+        blocks,
+        visualRegions,
+        unifiedBodyLineHeight,
+        fontStack,
+        overlayFontScale,
+        pageDims.w,
+        pageDims.h,
+      ]
+    );
 
-    const fallbackPalette = DEFAULT_PALETTE_BY_THEME[paperTheme];
+    const showPageLoadingChip =
+      isTranslatingPage && pendingMarkers.length === 0 && blocks.length === 0;
 
     return (
-      <div
-        className={`fulltext-overlay-layer${peekingOriginal ? ' is-peeking' : ''}`}
-        style={{ ['--overlay-font-family' as string]: resolvedFontCss }}
-      >
-        {isTranslatingPage && blocks.length === 0 && (
-          <div className="overlay-page-loading-pill">
-            <Loader2 size={11} className="spin" />
-            <span>正在翻译本页…</span>
-          </div>
-        )}
+      <>
+        {/* Layer 1 (z-index: 3): Opaque Paper Backing UNDER highlights so multiply tints never wash out text */}
+        <div
+          className={`overlay-paper-layer${peekingOriginal ? ' is-peeking' : ''}`}
+          aria-hidden="true"
+        >
+          {blocks.map((blk) => {
+            const palette =
+              palettes.get(blk.id) || DEFAULT_PALETTE_BY_THEME[paperTheme];
+            const fit = fitsByBlockId.get(blk.id);
+            const cover = fit ? fit.coverBox : blk.bbox;
+            const render = fit ? fit.renderBox : blk.bbox;
+            // Union source coverBox + renderBox so both original English and any expanded lines sit on clean paper
+            const x1 = Math.min(cover.x, render.x);
+            const y1 = Math.min(cover.y, render.y);
+            const x2 = Math.max(cover.x + cover.w, render.x + render.w);
+            const y2 = Math.max(cover.y + cover.h, render.y + render.h);
+            return (
+              <div
+                key={`bg-${blk.id}`}
+                className="overlay-paper-patch"
+                style={{
+                  left: `calc(${x1 * 100}% - 2px)`,
+                  top: `calc(${y1 * 100}% - 1.5px)`,
+                  width: `calc(${(x2 - x1) * 100}% + 4px)`,
+                  height: `calc(${(y2 - y1) * 100}% + 3px)`,
+                  backgroundColor: palette.bg,
+                }}
+              />
+            );
+          })}
+        </div>
 
-        {blocks.map((blk) => (
-          <OverlayBlockItem
-            key={blk.id}
-            block={blk}
-            palette={palettesById.get(blk.id) || fallbackPalette}
-            pageDims={pageDims}
-            unifiedBodyLineHeight={unifiedBodyLineHeight}
-            fontScale={overlayFontScale}
-            clickMode={clickMode}
-            isActive={activeBlockId === blk.id}
-            onSelectSentence={onSelectSentence}
-            onHoverRects={onHoverRects}
-            onHoverOverflow={onHoverOverflow}
-          />
-        ))}
-      </div>
+        {/* Layer 3 (z-index: 6): Crisp Translated Text Glyphs ABOVE highlights (z-index: 5) */}
+        <div
+          className={`fulltext-overlay-layer${peekingOriginal ? ' is-peeking' : ''}`}
+          style={{ '--overlay-font-family': fontStack } as React.CSSProperties}
+          data-overlay-count={blocks.length}
+        >
+          {blocks.map((blk) => {
+            const fit = fitsByBlockId.get(blk.id) || {
+              renderBox: blk.bbox,
+              coverBox: blk.bbox,
+              fontSizePx: 12,
+              lineHeight: 1.25,
+              firstLineIndentPx: 0,
+              scaleRatio: 1,
+              isOverflowing: false,
+            };
+            return (
+              <OverlayTextBlockItem
+                key={blk.id}
+                block={blk}
+                fit={fit}
+                palette={
+                  palettes.get(blk.id) || DEFAULT_PALETTE_BY_THEME[paperTheme]
+                }
+                clickMode={clickMode}
+                isActive={activeBlockId === blk.id}
+                isPairedHover={pairedHoverBlockId === blk.id}
+                onSelectSentence={onSelectSentence}
+                onHoverRects={onHoverRects}
+                onHoverBlockId={onHoverBlockId}
+                onHoverOverflow={onHoverOverflow}
+                onPeekSource={onPeekSource}
+              />
+            );
+          })}
+
+          {/* Agentero non-intrusive per-paragraph tail spinner (original English stays visible while translating) */}
+          {!peekingOriginal &&
+            pendingMarkers.map((pm) => (
+              <span
+                key={`spin-${pm.id}`}
+                className="overlay-tail-spinner"
+                style={{
+                  left: `calc(${(pm.bbox.x + pm.bbox.w) * 100}% - 20px)`,
+                  top: `calc(${(pm.bbox.y + pm.bbox.h) * 100}% - 16px)`,
+                }}
+                title="正在翻译此段…"
+              >
+                <Loader2 size={11} className="spin" />
+              </span>
+            ))}
+
+          {/* Agentero inline failed-paragraph tail retry marker (original English stays readable) */}
+          {!peekingOriginal &&
+            failedMarkers.map((fm) => (
+              <button
+                key={`fail-${fm.id}`}
+                type="button"
+                className="overlay-tail-retry"
+                style={{
+                  left: `min(calc(100% - 56px), calc(${(fm.bbox.x + fm.bbox.w) * 100}% - 44px))`,
+                  top: `calc(${(fm.bbox.y + fm.bbox.h) * 100}% - 17px)`,
+                }}
+                title={
+                  fm.error
+                    ? `此段翻译失败（${fm.error}），点击单段重译`
+                    : '此段翻译失败，点击单段重译'
+                }
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRetryFailedUnit?.(fm.logicalId);
+                }}
+              >
+                <RotateCw size={10} />
+                <span>重译</span>
+              </button>
+            ))}
+
+          {showPageLoadingChip && !peekingOriginal && (
+            <div className="overlay-page-loading-pill">
+              <Loader2 size={11} className="spin" />
+              <span>正在翻译本页…</span>
+            </div>
+          )}
+        </div>
+      </>
     );
   }
 );

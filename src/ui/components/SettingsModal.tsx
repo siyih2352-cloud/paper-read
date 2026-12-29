@@ -53,6 +53,7 @@ interface SettingsModalProps {
   onPdfPaperThemeChange?: (paperTheme: PdfPaperTheme) => void;
   onOverlayFontFamilyChange?: (family: OverlayFontFamily) => void;
   onOverlayFontScaleChange?: (scale: number) => void;
+  onOverlayPreserveCitationsChange?: (preserve: boolean) => void;
   onTitleDisplayModeChange?: (mode: TitleDisplayMode) => void;
   onUiFontSizeChange?: (size: number) => void;
   onTranslationFontSizeChange?: (size: number) => void;
@@ -93,6 +94,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onPdfPaperThemeChange,
   onOverlayFontFamilyChange,
   onOverlayFontScaleChange,
+  onOverlayPreserveCitationsChange,
   onTitleDisplayModeChange,
   onUiFontSizeChange,
   onTranslationFontSizeChange,
@@ -113,10 +115,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     settings.pdfPaperTheme || 'auto'
   );
   const [overlayFontFamily, setOverlayFontFamily] = useState<OverlayFontFamily>(
-    settings.overlayFontFamily || 'sans'
+    settings.overlayFontFamily || 'serif'
   );
   const [overlayFontScale, setOverlayFontScale] = useState<number>(
-    settings.overlayFontScale ?? 0.95
+    settings.overlayFontScale ?? 1.0
+  );
+  const [overlayPreserveCitations, setOverlayPreserveCitations] = useState<boolean>(
+    Boolean(settings.overlayPreserveCitations)
   );
   const [installableFonts, setInstallableFonts] = useState<InstallableFontInfo[]>([]);
   const [installingFontId, setInstallingFontId] = useState<InstallableFontId | null>(null);
@@ -634,6 +639,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         pdfPaperTheme,
         overlayFontFamily,
         overlayFontScale,
+        overlayPreserveCitations,
         titleDisplayMode,
         uiFontSize,
         translationFontSize,
@@ -1189,6 +1195,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   <div className="settings-switch-row">
+                    <span>全文译保留数字引用编号（如 [1]）</span>
+                    <ToggleSwitch
+                      checked={overlayPreserveCitations}
+                      ariaLabel="全文译保留数字引用编号"
+                      onChange={(next) => {
+                        setOverlayPreserveCitations(next);
+                        onOverlayPreserveCitationsChange?.(next);
+                      }}
+                    />
+                  </div>
+
+                  <div className="settings-switch-row">
                     <span>全文译阅读字体</span>
                     <select
                       className="select"
@@ -1200,8 +1218,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onOverlayFontFamilyChange?.(next);
                       }}
                     >
+                      <option value="serif">学术衬线（Agentero 默认）</option>
                       <option value="sans">系统黑体（苹方 / 微软雅黑）</option>
-                      <option value="serif">学术宋体（Songti / SimSun）</option>
                       <option value="kaiti">书卷楷体（Kaiti / KaiTi）</option>
                       <option value="fangsong">公文仿宋（STFangsong）</option>
                       <option value="lxgw">霞鹜文楷 Lite（开源推荐）</option>

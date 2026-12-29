@@ -138,6 +138,62 @@ function cleanTranslatedTitle(raw: string): string {
 
 const TITLE_CONTEXT_MARKER = '__PAPER_TITLE__';
 export const OVERLAY_CONTEXT_MARKER = '__PDF_OVERLAY_BLOCK__';
+export const OVERLAY_PRESERVE_CITES_MARKER = '__PDF_OVERLAY_BLOCK_PRESERVE_CITES__';
+
+interface MaskedInlineToken {
+  placeholder: string;
+  original: string;
+}
+
+/**
+ * Agentero-inspired inline token masking: protects bracketed citations (`[1]`, `[2, 5-8]`)
+ * and inline LaTeX math (`$...$`) during translation so models never drop or mangle them.
+ */
+export function maskOverlayProtectedTokens(text: string): {
+  masked: string;
+  tokens: MaskedInlineToken[];
+} {
+  const tokens: MaskedInlineToken[] = [];
+  let idx = 0;
+
+  // 1. Protect inline LaTeX formulas ($...$)
+  let out = text.replace(/\$([^$\n]{1,120})\$/g, (match) => {
+    const placeholder = `⟪M${idx++}⟫`;
+    tokens.push({ placeholder, original: match });
+    return placeholder;
+  });
+
+  // 2. Protect numeric bracketed citations ([1], [1, 2], [3-5]) while ignoring statistical intervals
+  out = out.replace(
+    /(?<![=<>≤≥±\d])\[\s*\d{1,3}(?:\s*[-–—,;\s]\s*\d{1,3})*\s*\]/g,
+    (match, offset: number, full: string) => {
+      const before = full.slice(Math.max(0, offset - 18), offset);
+      if (/\b(?:CI|IQR|range|SD|SE|95%|90%|99%)\s*$/i.test(before)) {
+        return match;
+      }
+      const placeholder = `⟪C${idx++}⟫`;
+      tokens.push({ placeholder, original: match });
+      return placeholder;
+    }
+  );
+
+  return { masked: out, tokens };
+}
+
+export function restoreOverlayProtectedTokens(
+  text: string,
+  tokens: MaskedInlineToken[]
+): string {
+  if (!text || tokens.length === 0) return text;
+  let out = text;
+  for (const tok of tokens) {
+    // Allow tolerant whitespace around placeholder brackets in case LLM added spaces
+    const inner = tok.placeholder.slice(1, -1);
+    const re = new RegExp(`⟪\\s*${inner}\\s*⟫`, 'g');
+    out = out.replace(re, tok.original);
+  }
+  return out;
+}
 
 export function resolveActiveAcademicPrompt(config: TranslationConfig): string {
   const custom = (config.customPrompt || '').trim();
@@ -156,6 +212,9 @@ function buildAcademicPrompt(
   }
   if (context === OVERLAY_CONTEXT_MARKER) {
     return `Target language: ${langName} (for in-place PDF layout overlay; omit bibliographic reference numbers such as superscript digits or [1,2]/[3-5] citations while strictly preserving all experimental numbers, P-values, CIs, units, and gene/protein symbols).\nTranslation instructions:\n${activePrompt}\n\nBlock:\n${text}`;
+  }
+  if (context === OVERLAY_PRESERVE_CITES_MARKER) {
+    return `Target language: ${langName} (for in-place PDF layout overlay; preserve EVERY placeholder token like ⟪C0⟫ or ⟪M0⟫ verbatim in its natural position without altering or removing it, and strictly preserve all experimental numbers, P-values, CIs, units, and gene/protein symbols).\nTranslation instructions:\n${activePrompt}\n\nBlock:\n${text}`;
   }
   if (isShortTerm(text) && context?.trim()) {
     return `You are reading an academic paper. Translate ONLY the target word/term into concise, accurate ${langName} as used in the given context (give the most fitting contextual meaning, optionally 1-2 short synonyms separated by " / ", do NOT translate the whole context sentence).\n\nTarget term: ${text}\nContext sentence: ${context.trim().slice(0, 500)}`;
@@ -177,13 +236,20 @@ async function translateBilibiliIndex(
   const activePrompt = resolveActiveAcademicPrompt(config);
   const titleMode = context === TITLE_CONTEXT_MARKER;
   const overlayMode = context === OVERLAY_CONTEXT_MARKER;
+  const overlayPreserveMode = context === OVERLAY_PRESERVE_CITES_MARKER;
   const shortTermMode =
-    !titleMode && !overlayMode && isShortTerm(text) && Boolean(context?.trim());
+    !titleMode &&
+    !overlayMode &&
+    !overlayPreserveMode &&
+    isShortTerm(text) &&
+    Boolean(context?.trim());
   const systemMsg = titleMode
     ? `You are a professional academic translator. Translate the user's academic paper title into a crisp, natural, publication-grade ${langName} title. Preserve standard acronyms, model names, and gene/protein symbols. Output ONLY the translated title with no quotes or trailing period.`
     : overlayMode
       ? `${activePrompt}\n\n[排版约束] 目标语言：${langName}。用于 PDF 原地覆盖排版：请自然流畅地翻译，自动省去原文句末或词后的文献引用编号（如上标数字、方括号 [1,2] 或 [3-5]），但必须完整保留实验数据、统计值（如 P<0.001、95% CI）、单位与基因/蛋白符号；严禁附加解释或括号英文注释，仅输出译文。`
-      : shortTermMode
+      : overlayPreserveMode
+        ? `${activePrompt}\n\n[排版约束] 目标语言：${langName}。用于 PDF 原地覆盖排版：请完整保留所有形如 ⟪C0⟫、⟪M0⟫ 的占位符原样置于译文对应位置（严禁删改或翻译占位符），并完整保留实验数据、统计值（如 P<0.001、95% CI）、单位与基因/蛋白符号；严禁附加解释或括号英文注释，仅输出译文。`
+        : shortTermMode
         ? `You are a professional academic dictionary/translator. Translate ONLY the user's target word or short term into concise, accurate ${langName} based on its meaning in the provided sentence context. Output ONLY the concise translation of that word/term (e.g. "黏附；锚定"), NEVER translate the whole context sentence. Context: ${context!
             .trim()
             .slice(0, 420)}`
@@ -595,7 +661,8 @@ export async function translatePaperTitle(
 export async function translateOverlayText(
   text: string,
   config: TranslationConfig,
-  overrideBilibiliModel?: BilibiliTranslateModel
+  overrideBilibiliModel?: BilibiliTranslateModel,
+  options?: { preserveCitations?: boolean }
 ): Promise<TranslateResult> {
   const cleaned = text.replace(/\s+/g, ' ').trim();
   if (!cleaned) {
@@ -611,20 +678,33 @@ export async function translateOverlayText(
     };
   }
 
+  const preserveCitations = Boolean(options?.preserveCitations);
+  const ctxMarker = preserveCitations
+    ? OVERLAY_PRESERVE_CITES_MARKER
+    : OVERLAY_CONTEXT_MARKER;
+
+  const translateChunk = async (chunkText: string): Promise<TranslateResult> => {
+    if (!preserveCitations) {
+      return translateText(chunkText, config, ctxMarker, overrideBilibiliModel);
+    }
+    const { masked, tokens } = maskOverlayProtectedTokens(chunkText);
+    const res = await translateText(masked, config, ctxMarker, overrideBilibiliModel);
+    return {
+      ...res,
+      sourceText: chunkText,
+      translation: restoreOverlayProtectedTokens(res.translation, tokens),
+    };
+  };
+
   const chunks = splitLongAcademicParagraph(cleaned, OVERLAY_LONG_CHUNK_LIMIT);
   if (chunks.length === 1) {
-    return translateText(cleaned, config, OVERLAY_CONTEXT_MARKER, overrideBilibiliModel);
+    return translateChunk(cleaned);
   }
 
   const translatedParts: string[] = [];
   let providerUsed = '';
   for (const chunk of chunks) {
-    const partRes = await translateText(
-      chunk,
-      config,
-      OVERLAY_CONTEXT_MARKER,
-      overrideBilibiliModel
-    );
+    const partRes = await translateChunk(chunk);
     translatedParts.push(partRes.translation.trim());
     if (!providerUsed) providerUsed = partRes.providerUsed;
   }

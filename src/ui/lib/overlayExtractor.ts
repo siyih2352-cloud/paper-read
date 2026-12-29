@@ -23,10 +23,11 @@ function clamp01(v: number): number {
 }
 
 function convertTextContentToSpans(
-  tc: { items: unknown[] },
+  tc: { items: unknown[]; styles?: Record<string, { fontFamily?: string }> },
   vp: pdfjsLib.PageViewport
 ): RawPageTextSpan[] {
   const spans: RawPageTextSpan[] = [];
+  const styles = tc.styles || {};
   let seq = 0;
 
   for (const rawItem of tc.items) {
@@ -71,6 +72,9 @@ function convertTextContentToSpans(
     const h = Math.min(1 - y, hPx / vp.height);
     if (w <= 0 || h <= 0) continue;
 
+    const fontName = typeof raw.fontName === 'string' ? raw.fontName : '';
+    const fontFamily = fontName ? styles[fontName]?.fontFamily || '' : '';
+
     spans.push({
       id: seq++,
       text: str,
@@ -78,8 +82,10 @@ function convertTextContentToSpans(
       y,
       w,
       h,
+      fontSize: fontH / vp.height,
       isRotated,
-      fontName: typeof raw.fontName === 'string' ? raw.fontName : '',
+      fontName,
+      fontFamily,
     });
   }
 
@@ -103,7 +109,10 @@ export async function getRawPdfPageSpans(
     const vp = page.getViewport({ scale: 1 });
     if (vp.width <= 0 || vp.height <= 0) return [];
     const tc = await page.getTextContent();
-    return convertTextContentToSpans(tc as { items: unknown[] }, vp);
+    return convertTextContentToSpans(
+      tc as { items: unknown[]; styles?: Record<string, { fontFamily?: string }> },
+      vp
+    );
   })();
 
   docMap.set(pageNum, job);
@@ -148,8 +157,9 @@ export async function extractSinglePageOverlay(params: {
   pageNum: number;
   layout: PaperLayout | null;
   inReferencesSection?: boolean;
+  preserveCitations?: boolean;
 }): Promise<PageOverlayExtractionResult> {
-  const { pdfDoc, pageNum, layout, inReferencesSection } = params;
+  const { pdfDoc, pageNum, layout, inReferencesSection, preserveCitations = false } = params;
   if (!layout || layout.regions.length === 0) {
     return {
       page: pageNum,
@@ -174,6 +184,7 @@ export async function extractSinglePageOverlay(params: {
     spans,
     paddleRegions: pageRegions,
     inReferencesSection: resolvedInRefs,
+    preserveCitations,
   });
 }
 

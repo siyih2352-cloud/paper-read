@@ -149,6 +149,7 @@ export const App: React.FC = () => {
   const topbarMoreBtnRef = useRef<HTMLButtonElement>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const pagePersistTimerRef = useRef<number | null>(null);
   const [translatingTitleIds, setTranslatingTitleIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -650,6 +651,8 @@ export const App: React.FC = () => {
           regionId,
           nonce: `${Date.now()}-${Math.random()}`,
         });
+      } else {
+        setJumpRequest(undefined);
       }
       bridge
         .callTool('app_update_settings', {
@@ -806,6 +809,43 @@ export const App: React.FC = () => {
     },
     [isWide]
   );
+
+  const handleJumpHandled = useCallback((nonce: string) => {
+    setJumpRequest((prev) => (prev?.nonce === nonce ? undefined : prev));
+  }, []);
+
+  const handlePendingChatHandled = useCallback((nonce: string) => {
+    setPendingChatRequest((prev) => (prev?.nonce === nonce ? null : prev));
+  }, []);
+
+  const handleReaderPageChange = useCallback(
+    (page: number) => {
+      setActiveReaderPage(page);
+      if (!activePaperId) return;
+      if (pagePersistTimerRef.current) {
+        window.clearTimeout(pagePersistTimerRef.current);
+      }
+      const paperIdForSave = activePaperId;
+      pagePersistTimerRef.current = window.setTimeout(() => {
+        pagePersistTimerRef.current = null;
+        bridge
+          .callTool('app_update_settings', {
+            lastOpenedPaperId: paperIdForSave,
+            lastOpenedPage: page,
+          })
+          .catch(() => {});
+      }, 450);
+    },
+    [activePaperId, bridge]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (pagePersistTimerRef.current) {
+        window.clearTimeout(pagePersistTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleAttachPapersContext = useCallback(
     async (selectedPapers: PaperRecord[]) => {
@@ -1308,6 +1348,7 @@ export const App: React.FC = () => {
               bridge={bridge}
               caps={caps}
               jumpRequest={jumpRequest}
+              onJumpHandled={handleJumpHandled}
               onPdfDocChange={setPdfDoc}
               onBilibiliModelChange={(nextModel) => {
                 setSettings((prev) =>
@@ -1324,15 +1365,7 @@ export const App: React.FC = () => {
                   prev ? { ...prev, translationFontSize: nextSize } : prev
                 );
               }}
-              onPageChange={(page) => {
-                setActiveReaderPage(page);
-                bridge
-                  .callTool('app_update_settings', {
-                    lastOpenedPaperId: activePaper.paperId,
-                    lastOpenedPage: page,
-                  })
-                  .catch(() => {});
-              }}
+              onPageChange={handleReaderPageChange}
               onMarksChanged={() => {
                 loadMarks(activePaper.paperId);
                 refreshBootstrap(true);
@@ -1459,6 +1492,7 @@ export const App: React.FC = () => {
                       currentPage={activeReaderPage}
                       activeQuote={activeReaderQuote}
                       pendingRequest={pendingChatRequest}
+                      onPendingRequestHandled={handlePendingChatHandled}
                       aiEngineSummary={aiEngineSummary}
                       bridge={bridge}
                       caps={caps}

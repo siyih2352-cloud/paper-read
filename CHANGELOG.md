@@ -5,6 +5,13 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.17.2] - 2026-12-29
+
+### 修复 / Fixed
+- **修复阅读器点击引用跳页后无法向下滑动、持续被拉回原页的问题 / Fix PDF Reader Scroll Snap-Back After Citation Jump**：此前点击 AI 对话、笔记、表图或批注中的引用跳页后，`jumpRequest` 状态未被消费清空，且 `App` 重渲染会生成新的 `onPageChange` 回调引用，导致 `PdfReader` 在用户滑动跨页或切换视图时反复重新执行旧的 `scrollToPage` 并将视口强制拉回第 1 页（或上次引用页）。现已为 `jumpRequest` 增加按 `nonce` 一次性消费与清空机制，使用 `ref` 稳定回调依赖，并将当前页判定升级为视口最大可见重叠面积计算，同时保留窄屏切换标签页后的滚动位置、清理了底部翻译栏重复的拼接/撤销按钮，并在消费 `pendingChatRequest` 后及时清空防止切 Tab 重发。
+
+---
+
 ## [1.17.1] - 2026-12-28
 
 ### 修复 / Fixed

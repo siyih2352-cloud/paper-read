@@ -31,6 +31,7 @@ interface PaperChatPanelProps {
     quote?: PaperChatQuote;
     nonce: string;
   } | null;
+  onPendingRequestHandled?: (nonce: string) => void;
   aiEngineSummary: AiEngineSummary | null;
   bridge: PaperReadHostBridge;
   caps: HostCapabilitiesSummary;
@@ -47,6 +48,7 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
   currentPage,
   activeQuote,
   pendingRequest,
+  onPendingRequestHandled,
   aiEngineSummary,
   bridge,
   caps,
@@ -157,8 +159,9 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
   useEffect(() => {
     if (!pendingRequest || pendingRequest.nonce === handledNonceRef.current) return;
     handledNonceRef.current = pendingRequest.nonce;
+    onPendingRequestHandled?.(pendingRequest.nonce);
     void sendQuestion(pendingRequest.question, pendingRequest.quote || null);
-  }, [pendingRequest, sendQuestion]);
+  }, [pendingRequest, sendQuestion, onPendingRequestHandled]);
 
   const handleClearChat = async () => {
     try {

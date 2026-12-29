@@ -176,6 +176,7 @@ interface PdfReaderProps {
     regionId?: string;
     nonce: string;
   };
+  onJumpHandled?: (nonce: string) => void;
   onPdfDocChange?: (doc: pdfjsLib.PDFDocumentProxy | null) => void;
   onBilibiliModelChange?: (model: BilibiliTranslateModel) => void;
   onTranslationFontSizeChange?: (size: number) => void;
@@ -748,6 +749,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   bridge,
   caps,
   jumpRequest,
+  onJumpHandled,
   onPdfDocChange,
   onBilibiliModelChange,
   onTranslationFontSizeChange,
@@ -766,6 +768,19 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const stackRef = useRef<HTMLDivElement>(null);
   const attachFileRef = useRef<HTMLInputElement>(null);
   const dockRef = useRef<HTMLDivElement>(null);
+
+  const onPageChangeRef = useRef(onPageChange);
+  onPageChangeRef.current = onPageChange;
+  const onPdfDocChangeRef = useRef(onPdfDocChange);
+  onPdfDocChangeRef.current = onPdfDocChange;
+  const onActiveQuoteChangeRef = useRef(onActiveQuoteChange);
+  onActiveQuoteChangeRef.current = onActiveQuoteChange;
+  const onJumpHandledRef = useRef(onJumpHandled);
+  onJumpHandledRef.current = onJumpHandled;
+  const handledJumpNonceRef = useRef<string | null>(null);
+  const programmaticScrollUntilRef = useRef<number>(0);
+  const lastScrollTopRef = useRef<number>(0);
+  const wasHiddenRef = useRef<boolean>(hidden);
 
   const [readerWidth, setReaderWidth] = useState(640);
   const [showToc, setShowToc] = useState(false);
@@ -1227,7 +1242,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
     async function loadPdf() {
       setPdfDoc(null);
-      onPdfDocChange?.(null);
+      onPdfDocChangeRef.current?.(null);
       clearPdfCropCache();
       setError(null);
       setDockState(null);
@@ -1235,6 +1250,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       setSelectedRegionId(undefined);
       setActiveHighlights([]);
       setReturnPage(null);
+      handledJumpNonceRef.current = null;
+      programmaticScrollUntilRef.current = 0;
+      lastScrollTopRef.current = 0;
 
       if (!paper.hasPdf) {
         setError('该论文目录尚未包含有效 PDF 文件，可直接将本地 PDF 拖拽到下方补挂。');
@@ -1311,7 +1329,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         const ideal = Math.max(0.7, Math.min(1.6, (containerW - 36) / vp.width));
         setScale(Number(ideal.toFixed(2)));
         setPdfDoc(loadedDoc);
-        onPdfDocChange?.(loadedDoc);
+        onPdfDocChangeRef.current?.(loadedDoc);
         setCurrentPage(1);
         setPageInput('1');
         setLoadProgress(100);
@@ -1327,12 +1345,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     loadPdf();
     return () => {
       cancelled = true;
-      onPdfDocChange?.(null);
+      onPdfDocChangeRef.current?.(null);
       if (loadedDoc) {
         loadedDoc.destroy().catch(() => {});
       }
     };
-  }, [paper.paperId, paper.hasPdf, paper.pdfSizeBytes, paper.pdfSha256, bridge, onPdfDocChange]);
+  }, [paper.paperId, paper.hasPdf, paper.pdfSizeBytes, paper.pdfSha256, bridge]);
 
   const handleAttachLocalPdf = async (file: File) => {
     setAttachingPct(1);
@@ -1366,6 +1384,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         const targetRect = target.getBoundingClientRect();
         const pageTopInContainer =
           scrollRef.current.scrollTop + (targetRect.top - containerRect.top);
+        programmaticScrollUntilRef.current = Date.now() + 450;
         if (typeof yNorm === 'number' && yNorm > 0.02) {
           const offsetWithinPage = Math.max(0, target.offsetHeight * yNorm - 24);
           scrollRef.current.scrollTo({
@@ -1381,7 +1400,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       }
       setCurrentPage(clamped);
       setPageInput(String(clamped));
-      onPageChange?.(clamped);
+      onPageChangeRef.current?.(clamped);
 
       if (highlightId) {
         setPulsingMarkId(highlightId);
@@ -1392,16 +1411,50 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         setTimeout(() => setPulsingRegionId(undefined), 3200);
       }
     },
-    [pdfDoc, onPageChange]
+    [pdfDoc]
   );
 
+  // Execute each jumpRequest at most once (keyed by nonce) so re-renders, scrolling,
+  // or tab switches never snap the viewport back to an earlier jumped page.
   useEffect(() => {
     if (!jumpRequest || !pdfDoc || hidden) return;
-    const timer = setTimeout(() => {
-      scrollToPage(jumpRequest.page, jumpRequest.highlightId, jumpRequest.regionId);
+    const { nonce, page, highlightId, regionId } = jumpRequest;
+    if (handledJumpNonceRef.current === nonce) return;
+    const timer = window.setTimeout(() => {
+      if (handledJumpNonceRef.current === nonce) return;
+      handledJumpNonceRef.current = nonce;
+      scrollToPage(page, highlightId, regionId);
+      onJumpHandledRef.current?.(nonce);
     }, 100);
-    return () => clearTimeout(timer);
+    return () => window.clearTimeout(timer);
   }, [jumpRequest, pdfDoc, hidden, scrollToPage]);
+
+  useEffect(() => {
+    const wasHidden = wasHiddenRef.current;
+    wasHiddenRef.current = hidden;
+    if (
+      wasHidden &&
+      !hidden &&
+      !jumpRequest &&
+      scrollRef.current &&
+      lastScrollTopRef.current > 0
+    ) {
+      const targetTop = lastScrollTopRef.current;
+      requestAnimationFrame(() => {
+        if (scrollRef.current && scrollRef.current.scrollTop === 0) {
+          scrollRef.current.scrollTop = targetTop;
+        }
+      });
+    }
+  }, [hidden, jumpRequest]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
 
   const handleScroll = useCallback(() => {
     if (scrollRafRef.current !== null) return;
@@ -1409,15 +1462,30 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       scrollRafRef.current = null;
       const container = scrollRef.current;
       if (!container) return;
+      if (!hidden) {
+        lastScrollTopRef.current = container.scrollTop;
+      }
+      if (Date.now() < programmaticScrollUntilRef.current) return;
       const pages = container.querySelectorAll<HTMLElement>('.pdf-page-wrapper');
-      const containerTop = container.getBoundingClientRect().top;
+      const containerRect = container.getBoundingClientRect();
+      const containerTop = containerRect.top;
+      const containerBottom = containerRect.bottom;
       let bestPage = currentPage;
+      let bestOverlap = -1;
       let bestDist = Infinity;
       let bestPageEl: HTMLElement | null = null;
       pages.forEach((el) => {
         const rect = el.getBoundingClientRect();
+        const overlap = Math.max(
+          0,
+          Math.min(rect.bottom, containerBottom) - Math.max(rect.top, containerTop)
+        );
         const dist = Math.abs(rect.top - containerTop - 16);
-        if (dist < bestDist) {
+        if (
+          overlap > bestOverlap + 1 ||
+          (Math.abs(overlap - bestOverlap) <= 1 && dist < bestDist)
+        ) {
+          bestOverlap = overlap;
           bestDist = dist;
           bestPage = Number(el.dataset.pageNum || 1);
           bestPageEl = el;
@@ -1426,7 +1494,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       if (bestPage !== currentPage) {
         setCurrentPage(bestPage);
         setPageInput(String(bestPage));
-        onPageChange?.(bestPage);
+        onPageChangeRef.current?.(bestPage);
       }
 
       if (tocItems.length > 0 && bestPageEl) {
@@ -1450,7 +1518,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         if (nextId !== activeTocId) setActiveTocId(nextId);
       }
     });
-  }, [currentPage, onPageChange, tocItems, activeTocId]);
+  }, [currentPage, hidden, tocItems, activeTocId]);
 
   // Append a new fragment to the existing dock segments (heals line-break hyphens & supports cross-column/page stitching)
   const appendSegmentIntoDock = useCallback(
@@ -1908,7 +1976,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   // Sync currently clicked quote to parent PaperChatPanel & optionally auto-sync lightweight pill to Antigravity
   useEffect(() => {
     if (!dockState) {
-      onActiveQuoteChange?.(null);
+      onActiveQuoteChangeRef.current?.(null);
       return;
     }
     const quote: PaperChatQuote = {
@@ -1918,7 +1986,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       regionLabel: dockState.region?.label,
       isWord: dockState.isWord,
     };
-    onActiveQuoteChange?.(quote);
+    onActiveQuoteChangeRef.current?.(quote);
     if (caps.canUpdateContext && autoSyncContext && dockState.text.trim()) {
       void attachContext(dockState, true);
     }
@@ -2457,6 +2525,15 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           ref={scrollRef}
           className="pdf-scroll-container"
           onScroll={handleScroll}
+          onWheel={() => {
+            programmaticScrollUntilRef.current = 0;
+          }}
+          onTouchStart={() => {
+            programmaticScrollUntilRef.current = 0;
+          }}
+          onPointerDown={() => {
+            programmaticScrollUntilRef.current = 0;
+          }}
           onMouseUp={handleMouseUp}
         >
           {loading && (
@@ -2749,33 +2826,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 >
                   <Maximize2 size={12} /> 整段
                 </button>
-              )}
-              <button
-                className={`btn btn-sm ${appendMode ? 'btn-primary' : 'btn-ghost'}`}
-                onClick={() => setAppendMode((v) => !v)}
-                title={
-                  appendMode
-                    ? '拼接模式已开启：点击下一句/跨页半句将追加到当前原文合并翻译（再次点击关闭）'
-                    : '开启拼接模式（或按住 Shift 直接点击下一句追加拼接翻译）'
-                }
-              >
-                <Plus size={12} /> 拼接
-              </button>
-
-              {dockState.segments && dockState.segments.length > 1 && (
-                <button
-                  className="btn btn-ghost btn-sm"
-                  onClick={handleUndoAppend}
-                  title="撤销上一次追加拼接的片段"
-                >
-                  <Undo2 size={11} /> 撤销
-                </button>
-              )}
-
-              {dockState.isWord && (
-                <span className="badge" style={{ fontSize: 10 }}>
-                  语境查词
-                </span>
               )}
 
               {dockState.result && (

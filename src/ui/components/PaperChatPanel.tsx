@@ -26,6 +26,7 @@ interface PaperChatPanelProps {
   paper: PaperRecord;
   currentPage: number;
   activeQuote: PaperChatQuote | null;
+  focusNonce?: number;
   pendingRequest?: {
     question: string;
     quote?: PaperChatQuote;
@@ -47,6 +48,7 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
   paper,
   currentPage,
   activeQuote,
+  focusNonce,
   pendingRequest,
   onPendingRequestHandled,
   aiEngineSummary,
@@ -66,7 +68,15 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
   const [savingNote, setSavingNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const handledNonceRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!focusNonce) return;
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, [focusNonce]);
 
   const engineReady = Boolean(aiEngineSummary?.ready);
 
@@ -416,6 +426,7 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
           }}
         >
           <textarea
+            ref={textareaRef}
             className="textarea paper-chat-textarea"
             rows={2}
             value={input}

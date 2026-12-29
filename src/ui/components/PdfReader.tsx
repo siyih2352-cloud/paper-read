@@ -3,11 +3,8 @@ import * as pdfjsLib from 'pdfjs-dist';
 import * as pdfjsWorker from 'pdfjs-dist/build/pdf.worker.mjs';
 import {
   ArrowUpRight,
-  BookmarkPlus,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   ExternalLink,
   Eye,
   FilePlus2,
@@ -15,13 +12,11 @@ import {
   ListTree,
   Loader2,
   Maximize2,
-  MessageSquarePlus,
   Paperclip,
   Plus,
   RotateCw,
   ScanText,
   Search,
-  Send,
   Sparkles,
   Undo2,
   Upload,
@@ -29,27 +24,27 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type {
-  BilibiliTranslateModel,
-  HighlightColor,
-  MarkRect,
-  PaperChatQuote,
-  PaperLayout,
-  PaperMark,
-  PaperOverlayBlock,
-  PaperOverlayDocument,
-  PaperRecord,
-  PaperRegion,
-  ParseJobStatus,
-  SearchHit,
-  TranslateResult,
+import {
+  OVERLAY_EXTRACTOR_VERSION,
+  type BilibiliTranslateModel,
+  type HighlightColor,
+  type MarkRect,
+  type PaperChatQuote,
+  type PaperLayout,
+  type PaperMark,
+  type PaperOverlayBlock,
+  type PaperOverlayDocument,
+  type PaperRecord,
+  type PaperRegion,
+  type ParseJobStatus,
+  type SearchHit,
+  type TranslateResult,
 } from '../../shared/types';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
 import { uploadPdfChunked } from '../lib/upload';
 import {
   buildStitchedParagraphText,
   collectLogicalParagraphChain,
-  extractClickedParagraphBlock,
   extractClickedSentenceGroup,
   extractClickedWord,
   joinContinuedText,
@@ -60,12 +55,18 @@ import { clearPdfCropCache } from '../lib/pdfCrop';
 import {
   PdfTranslationOverlay,
   type OverflowHoverPayload,
+  type OverlaySentenceSelection,
 } from './PdfTranslationOverlay';
 import {
   buildLogicalOverlayUnits,
   extractSinglePageOverlay,
   type PageOverlayExtractionResult,
 } from '../lib/overlayExtractor';
+import {
+  buildVisualRefTargetsFromLayout,
+  computePageMarginRefAnchors,
+  type VisualRefTarget,
+} from '../lib/visualRefs';
 
 // Register bundled worker on globalThis so pdf.js runs in-thread without `new Worker()`
 // (strictly required under Antigravity MCP App CSP `default-src 'none'`).
@@ -177,6 +178,8 @@ interface PdfReaderProps {
   marks: PaperMark[];
   layout: PaperLayout | null;
   parseJob: ParseJobStatus | null;
+  hasParserToken?: boolean;
+  justImported?: boolean;
   bilibiliModel: BilibiliTranslateModel;
   translationFontSize?: number;
   hidden?: boolean;
@@ -196,9 +199,12 @@ interface PdfReaderProps {
   onMarksChanged: () => void;
   onPaperAttached?: (paper: PaperRecord, msg: string) => void;
   onStartParse: (force?: boolean) => void;
+  onOpenParserSettings?: () => void;
+  onDismissImportPrompt?: () => void;
   onInsertToNotes: (markdownSnippet: string) => Promise<void>;
   onSelectMark?: (mark: PaperMark) => void;
   onActiveQuoteChange?: (quote: PaperChatQuote | null) => void;
+  onFocusPaperChat?: (quote?: PaperChatQuote) => void;
   onAskPaperChat?: (question: string, quote?: PaperChatQuote) => void;
   onToast: (msg: string) => void;
 }
@@ -238,14 +244,24 @@ interface PdfPageCardProps {
   activeSentenceRects?: MarkRect[];
   pulsingMarkId?: string;
   pulsingRegionId?: string;
+  pulsingTargetBbox?: MarkRect;
+  pulsingTargetNonce?: number;
+  jumpBackAnchor?: { fromPage: number; targetBbox: MarkRect };
+  visualRefTargets?: Map<string, VisualRefTarget>;
   overlayEnabled?: boolean;
   overlayBlocks?: PaperOverlayBlock[];
   isTranslatingOverlayPage?: boolean;
   peekingOriginal?: boolean;
   activeOverlayBlockId?: string;
   onSelectMark?: (mark: PaperMark) => void;
-  onClickOverlayBlock?: (block: PaperOverlayBlock, shiftKey: boolean) => void;
+  onSelectOverlaySentence?: (selection: OverlaySentenceSelection) => void;
   onHoverOverlayOverflow?: (payload: OverflowHoverPayload | null) => void;
+  onJumpToVisualRef?: (
+    fromPage: number,
+    target: VisualRefTarget,
+    sourceBbox: MarkRect
+  ) => void;
+  onJumpBackFromTarget?: () => void;
   onClickPagePoint: (params: {
     pageEl: HTMLElement;
     pageNum: number;
@@ -299,14 +315,20 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     activeSentenceRects,
     pulsingMarkId,
     pulsingRegionId,
+    pulsingTargetBbox,
+    pulsingTargetNonce,
+    jumpBackAnchor,
+    visualRefTargets,
     overlayEnabled = false,
     overlayBlocks = [],
     isTranslatingOverlayPage = false,
     peekingOriginal = false,
     activeOverlayBlockId,
     onSelectMark,
-    onClickOverlayBlock,
+    onSelectOverlaySentence,
     onHoverOverlayOverflow,
+    onJumpToVisualRef,
+    onJumpBackFromTarget,
     onClickPagePoint,
     onDoubleClickWord,
   }) => {
@@ -451,17 +473,34 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       };
     }, [pdfDoc, pageNum, scale, inRange]);
 
+    const marginRefAnchors = useMemo(() => {
+      if (!inRange || !visualRefTargets || visualRefTargets.size === 0) return [];
+      return computePageMarginRefAnchors({
+        pageNum,
+        pageRegions: regions,
+        overlayEnabled,
+        overlayBlocks,
+        targetsByKey: visualRefTargets,
+      });
+    }, [inRange, pageNum, regions, overlayEnabled, overlayBlocks, visualRefTargets]);
+
     const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest('.margin-ref-chip, .target-jump-back-btn')) {
+        if (hoveredRegionId) setHoveredRegionId(null);
+        if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
+        return;
+      }
       if (
         overlayEnabled &&
         !peekingOriginal &&
-        (e.target as HTMLElement | null)?.closest('.overlay-block')
+        targetEl?.closest('.overlay-block')
       ) {
         if (hoveredRegionId) setHoveredRegionId(null);
         if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
         return;
       }
-      if (clickMode === 'off') {
+      if (clickMode === 'off' || regions.length === 0) {
         if (hoveredRegionId) setHoveredRegionId(null);
         if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
         return;
@@ -483,44 +522,18 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         const nx = (coords.x - rect.left) / rect.width;
         const ny = (coords.y - rect.top) / rect.height;
 
-        const hit = regions.length > 0 ? hitTestRegion(regions, nx, ny) : null;
-        const isVisualHit =
-          hit &&
-          (hit.kind === 'figure' || hit.kind === 'table' || hit.kind === 'formula');
-
-        if (isVisualHit) {
-          setHoveredRegionId(hit.id);
+        const hit = hitTestRegion(regions, nx, ny);
+        if (!hit) {
+          setHoveredRegionId(null);
           if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
           return;
         }
+        const isVisualHit =
+          hit.kind === 'figure' || hit.kind === 'table' || hit.kind === 'formula';
 
-        if (clickMode === 'paragraph') {
-          if (hit) {
-            setHoveredRegionId(hit.id);
-            if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
-            return;
-          }
-          setHoveredRegionId(null);
-          // Fast hit short-circuit if cursor is still inside current unparsed paragraph bbox
-          const curRects = hoverPreviewRectsRef.current;
-          if (
-            curRects.length > 0 &&
-            curRects.some(
-              (r) =>
-                nx >= r.x &&
-                nx <= r.x + r.w &&
-                ny >= r.y &&
-                ny <= r.y + r.h
-            )
-          ) {
-            return;
-          }
-          const block = extractClickedParagraphBlock({
-            pageEl,
-            clientX: coords.x,
-            clientY: coords.y,
-          });
-          setHoverPreviewRects(block ? [block.bbox] : []);
+        if (isVisualHit || clickMode === 'paragraph') {
+          setHoveredRegionId(hit.id);
+          if (hoverPreviewRectsRef.current.length > 0) setHoverPreviewRects([]);
           return;
         }
 
@@ -544,6 +557,8 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
             pageNum,
             clientX: coords.x,
             clientY: coords.y,
+            region: hit,
+            regionsById,
             includeContext: false,
           });
           setHoverPreviewRects(wordHit ? wordHit.rects : []);
@@ -570,7 +585,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
           pageNum,
           clientX: coords.x,
           clientY: coords.y,
-          region: hit || undefined,
+          region: hit,
           regionsById,
         });
         if (res) {
@@ -660,7 +675,7 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         <canvas ref={canvasRef} />
 
         {/* Full-Text In-Place Chinese Overlay Layer */}
-        {overlayEnabled && inRange && onClickOverlayBlock && onHoverOverlayOverflow && (
+        {overlayEnabled && inRange && onSelectOverlaySentence && onHoverOverlayOverflow && (
           <PdfTranslationOverlay
             blocks={overlayBlocks}
             isTranslatingPage={isTranslatingOverlayPage}
@@ -669,9 +684,77 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
             canvasReadyVersion={canvasReadyVersion}
             pageDims={dims}
             activeBlockId={activeOverlayBlockId}
-            onClickBlock={onClickOverlayBlock}
+            onSelectSentence={onSelectOverlaySentence}
             onHoverOverflow={onHoverOverlayOverflow}
           />
+        )}
+
+        {/* Unified Text-Side Margin Figure/Table Jump Chips (English + Chinese Overlay) */}
+        {inRange && marginRefAnchors.length > 0 && onJumpToVisualRef && (
+          <div className="margin-ref-layer">
+            {marginRefAnchors.map((anchor) => (
+              <div
+                key={anchor.id}
+                className={`margin-ref-group side-${anchor.side}`}
+                style={{
+                  top: `${anchor.y * 100}%`,
+                  ...(anchor.side === 'left' ? { left: 4 } : { right: 4 }),
+                }}
+              >
+                {anchor.refs.map((ref) => (
+                  <button
+                    key={`${anchor.id}-${ref.refKey}`}
+                    type="button"
+                    className="margin-ref-chip"
+                    title={`跳转到 ${ref.label}（p.${ref.targetPage}）`}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onJumpToVisualRef(pageNum, ref, anchor.sourceBbox);
+                    }}
+                  >
+                    <ArrowUpRight size={9} />
+                    <span>{ref.shortLabel}</span>
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Pulse highlight frame for Figure/Table jump target or return-back source */}
+        {pulsingTargetBbox && (
+          <div
+            key={`pulse-${pulsingTargetNonce || 0}`}
+            className="visual-target-pulse"
+            style={{
+              left: `${Math.max(0, pulsingTargetBbox.x - 0.006) * 100}%`,
+              top: `${Math.max(0, pulsingTargetBbox.y - 0.005) * 100}%`,
+              width: `${Math.min(1, pulsingTargetBbox.w + 0.012) * 100}%`,
+              height: `${Math.min(1, pulsingTargetBbox.h + 0.01) * 100}%`,
+            }}
+          />
+        )}
+
+        {/* Target-Anchored Return-Back Button beside jumped Figure/Table */}
+        {jumpBackAnchor && onJumpBackFromTarget && (
+          <button
+            type="button"
+            className="target-jump-back-btn"
+            style={{
+              top: `max(6px, calc(${Math.max(0.01, jumpBackAnchor.targetBbox.y) * 100}% - 26px))`,
+              right: `max(8px, ${(1 - Math.min(0.98, jumpBackAnchor.targetBbox.x + jumpBackAnchor.targetBbox.w)) * 100}%)`,
+            }}
+            title={`返回原阅读位置（p.${jumpBackAnchor.fromPage}）`}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onJumpBackFromTarget();
+            }}
+          >
+            <Undo2 size={11} />
+            <span>返回 p.{jumpBackAnchor.fromPage}</span>
+          </button>
         )}
 
         {/* Highlight Marks Layer */}
@@ -797,6 +880,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   marks,
   layout,
   parseJob,
+  hasParserToken = false,
+  justImported = false,
   bilibiliModel,
   translationFontSize = 14,
   hidden = false,
@@ -805,23 +890,25 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   jumpRequest,
   onJumpHandled,
   onPdfDocChange,
-  onBilibiliModelChange,
-  onTranslationFontSizeChange,
   onPageChange,
   onMarksChanged,
   onPaperAttached,
   onStartParse,
+  onOpenParserSettings,
+  onDismissImportPrompt,
   onInsertToNotes,
   onSelectMark,
   onActiveQuoteChange,
-  onAskPaperChat,
+  onFocusPaperChat,
   onToast,
 }) => {
+  const isParsed = Boolean(layout && layout.regions.length > 0);
   const paneRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stackRef = useRef<HTMLDivElement>(null);
   const attachFileRef = useRef<HTMLInputElement>(null);
   const dockRef = useRef<HTMLDivElement>(null);
+  const overlayPopoverRef = useRef<HTMLDivElement>(null);
 
   const onPageChangeRef = useRef(onPageChange);
   onPageChangeRef.current = onPageChange;
@@ -840,7 +927,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [showToc, setShowToc] = useState(false);
   const [tocItems, setTocItems] = useState<TocItem[]>([]);
   const [autoSyncContext, setAutoSyncContext] = useState(true);
-  const [dockQuestion, setDockQuestion] = useState('');
   const [tocLoading, setTocLoading] = useState(false);
   const [activeTocId, setActiveTocId] = useState<string | null>(null);
 
@@ -867,7 +953,28 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
   const [clickMode, setClickMode] = useState<ClickSelectMode>('sentence');
   const [appendMode, setAppendMode] = useState(false);
-  const [returnPage, setReturnPage] = useState<number | null>(null);
+  const [jumpBackState, setJumpBackState] = useState<{
+    fromPage: number;
+    fromScrollTop: number;
+    fromBbox?: MarkRect;
+    targetPage: number;
+    targetRegionId?: string;
+    targetBbox: MarkRect;
+    targetLabel: string;
+  } | null>(null);
+  const [pulsingTarget, setPulsingTarget] = useState<{
+    page: number;
+    bbox: MarkRect;
+    nonce: number;
+  } | null>(null);
+  const pulsingTargetTimerRef = useRef<number | null>(null);
+  const [overlayPopover, setOverlayPopover] = useState<{
+    page: number;
+    text: string;
+    rects: MarkRect[];
+    anchorRect: DOMRect;
+    block?: PaperOverlayBlock;
+  } | null>(null);
 
   // Calm fixed bottom reading & translation dock (bounded L1 LRU cache + L2 SQLite cache on server)
   const [dockState, setDockState] = useState<DockedReadingState | null>(null);
@@ -990,70 +1097,16 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     return map;
   }, [layout]);
 
-  const refTargetsByKey = useMemo(() => {
-    const map = new Map<string, { label: string; targetPage: number; targetRegionId: string }>();
-    for (const r of layout?.regions || []) {
-      if (r.refKey && !map.has(r.refKey)) {
-        map.set(r.refKey, {
-          label: r.label || r.refKey,
-          targetPage: r.page,
-          targetRegionId: r.id,
-        });
-      }
-    }
-    return map;
-  }, [layout]);
+  const visualRefTargets = useMemo(
+    () => buildVisualRefTargetsFromLayout(layout),
+    [layout]
+  );
 
-  const dockRefs = useMemo(() => {
-    if (!dockState || refTargetsByKey.size === 0) return [];
-    const found: Array<{
-      refKey: string;
-      label: string;
-      targetPage: number;
-      targetRegionId: string;
-    }> = [];
-    const seen = new Set<string>();
-    const addKey = (key: string) => {
-      if (seen.has(key)) return;
-      const target = refTargetsByKey.get(key);
-      if (target) {
-        seen.add(key);
-        found.push({ refKey: key, ...target });
-      }
-    };
-
-    // Match explicit figure/table mentions inside the currently clicked sentence or paragraph
-    const text = dockState.text || '';
-    const patterns: Array<[RegExp, (m: RegExpExecArray) => string]> = [
-      [/\b(?:Extended\s+Data\s+Fig(?:ure)?\.?)\s*(\d+)/gi, (m) => `ext-fig:${m[1]}`],
-      [/\b(?:Supplement(?:al|ary)\s+Fig(?:ure)?\.?)\s*(\d+)/gi, (m) => `supp-fig:${m[1]}`],
-      [/\b(?:Supplement(?:al|ary)\s+Tab(?:le)?\.?)\s*(\d+)/gi, (m) => `supp-table:${m[1]}`],
-      [/\b(?:Fig(?:ures?|s)?\.?)\s*(\d+)/gi, (m) => `fig:${m[1]}`],
-      [/\b(?:Tables?|Tabs?\.?)\s*(\d+)/gi, (m) => `table:${m[1]}`],
-    ];
-    for (const [re, keyFn] of patterns) {
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(text)) !== null) {
-        addKey(keyFn(m));
-      }
-    }
-
-    // Fallback to region.refs when reading a full paragraph
-    if (!dockState.isSentence && found.length === 0 && dockState.region?.refs) {
-      for (const r of dockState.region.refs) {
-        if (r.targetPage && r.targetRegionId && !seen.has(r.refKey)) {
-          seen.add(r.refKey);
-          found.push({
-            refKey: r.refKey,
-            label: r.label,
-            targetPage: r.targetPage,
-            targetRegionId: r.targetRegionId,
-          });
-        }
-      }
-    }
-    return found.slice(0, 4);
-  }, [dockState, refTargetsByKey]);
+  const overlayPopoverMark = useMemo(() => {
+    if (!overlayPopover) return null;
+    const pageMarks = marksByPage.get(overlayPopover.page) || [];
+    return findMatchingMark(pageMarks, overlayPopover.text, overlayPopover.rects);
+  }, [overlayPopover, marksByPage]);
 
   const activeMark = useMemo(() => {
     if (!dockState) return null;
@@ -1103,7 +1156,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       try {
         const result = await bridge.callTool<TranslateResult>('app_translate', {
           text: normText.slice(0, 3000),
-          ...(nextDock.context ? { context: nextDock.context.slice(0, 500) } : {}),
+          ...(nextDock.context ? { context: nextDock.context.slice(0, 750) } : {}),
           ...(modelOverride ? { bilibili_model: modelOverride } : {}),
           ...(forceRefresh ? { force_refresh: true } : {}),
         });
@@ -1237,42 +1290,46 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     };
   }, []);
 
-  // Step cleanly to previous/next sentence in the current paragraph
-  const stepSentence = useCallback(
-    (delta: -1 | 1) => {
-      if (
-        !dockState?.sentenceGroup ||
-        dockState.sentenceIndex === undefined
-      ) {
-        return;
-      }
-      const nextIdx = dockState.sentenceIndex + delta;
-      const items = dockState.sentenceGroup.items;
-      if (nextIdx < 0 || nextIdx >= items.length) return;
-      const nextItem = items[nextIdx];
-      setActiveHighlights([{ page: dockState.sentenceGroup.page, rects: nextItem.rects }]);
-      triggerDockTranslation({
-        text: nextItem.text,
-        page: dockState.sentenceGroup.page,
-        rects: nextItem.rects,
-        region: dockState.sentenceGroup.region,
-        isSentence: true,
-        segments: [
-          {
-            text: nextItem.text,
-            page: dockState.sentenceGroup.page,
-            rects: nextItem.rects,
-          },
-        ],
-        stitchedLabel: nextItem.stitchedLabel,
-        sentenceGroup: dockState.sentenceGroup,
-        sentenceIndex: nextIdx,
-      });
-    },
-    [dockState, triggerDockTranslation]
-  );
+  // Close bottom dock automatically whenever entering full-text overlay mode
+  useEffect(() => {
+    if (overlayEnabled) {
+      setDockState(null);
+      setAppendMode(false);
+    } else {
+      setOverlayPopover(null);
+      setActiveOverlayBlockId(undefined);
+    }
+  }, [overlayEnabled]);
 
-  // Keyboard shortcuts: Cmd+/-/0 zoom, Cmd+F find, ArrowUp/Down for sentence stepping
+  // Dismiss overlay sentence popover on outside click
+  useEffect(() => {
+    if (!overlayPopover) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (overlayPopoverRef.current?.contains(e.target as Node)) return;
+      if ((e.target as HTMLElement | null)?.closest('.overlay-block')) return;
+      setOverlayPopover(null);
+      setActiveHighlights([]);
+      setActiveOverlayBlockId(undefined);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [overlayPopover]);
+
+  const handleToggleOverlayMode = useCallback(() => {
+    if (!overlayEnabled && !isParsed) {
+      if (hasParserToken) {
+        onToast('全文译需要基于版面解析结果，正在为你启动 PaddleOCR 解析…');
+        onStartParse(false);
+      } else {
+        onToast('请先配置百度 PaddleOCR Access Token 并解析版面后再启用全文译');
+        onOpenParserSettings?.();
+      }
+      return;
+    }
+    setOverlayEnabled((v) => !v);
+  }, [overlayEnabled, isParsed, hasParserToken, onStartParse, onOpenParserSettings, onToast]);
+
+  // Keyboard shortcuts: Cmd+/-/0 zoom, Cmd+F find, Cmd+Shift+Y full-text overlay, Esc dismiss
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (hidden) return;
@@ -1282,11 +1339,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       if (e.key === 'Alt') {
         setPeekingKeyHeld(true);
         setOverflowHover(null);
+        setOverlayPopover(null);
       }
 
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'y') {
         e.preventDefault();
-        setOverlayEnabled((v) => !v);
+        handleToggleOverlayMode();
         return;
       }
 
@@ -1307,16 +1365,15 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         return;
       }
 
-      if (!inInput && dockState?.sentenceGroup && dockState.isSentence) {
-        if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
-          e.preventDefault();
-          stepSentence(1);
-        } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
-          e.preventDefault();
-          stepSentence(-1);
-        } else if (e.key === 'Escape') {
+      if (!inInput && e.key === 'Escape') {
+        if (overlayPopover) {
+          setOverlayPopover(null);
+          setActiveHighlights([]);
+          setActiveOverlayBlockId(undefined);
+        } else if (dockState) {
           setDockState(null);
           setActiveHighlights([]);
+          setSelectedRegionId(undefined);
           setAppendMode(false);
         }
       }
@@ -1338,7 +1395,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', resetPeek);
     };
-  }, [hidden, dockState, stepSentence]);
+  }, [hidden, dockState, overlayPopover, handleToggleOverlayMode]);
 
   // Load PDF in chunks over app-only MCP tools
   useEffect(() => {
@@ -1354,7 +1411,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       setAppendMode(false);
       setSelectedRegionId(undefined);
       setActiveHighlights([]);
-      setReturnPage(null);
+      setJumpBackState(null);
+      setPulsingTarget(null);
       overlayRunTokenRef.current++;
       setOverlayEnabled(false);
       setHasSavedOverlay(Boolean(paper.hasOverlay));
@@ -1364,6 +1422,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       setOverlayRunning(false);
       setActiveOverlayBlockId(undefined);
       setOverflowHover(null);
+      setOverlayPopover(null);
       handledJumpNonceRef.current = null;
       programmaticScrollUntilRef.current = 0;
       lastScrollTopRef.current = 0;
@@ -1572,6 +1631,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
   const handleScroll = useCallback(() => {
     setOverflowHover((prev) => (prev ? null : prev));
+    setOverlayPopover((prev) => (prev ? null : prev));
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null;
@@ -1700,7 +1760,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     });
   }, [dockState, triggerDockTranslation]);
 
-  // Manual drag-to-select -> opens directly in the calm bottom reading dock (or appends when +拼接 is active)
+  // Manual drag-to-select -> floating popover in full-text overlay mode, or bottom translation dock in English mode
   const handleMouseUp = useCallback(() => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return;
@@ -1710,10 +1770,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     const range = sel.getRangeAt(0);
     let node: Node | null = range.commonAncestorContainer;
     if (node.nodeType === Node.TEXT_NODE) node = node.parentElement;
-    if ((node as HTMLElement | null)?.closest('.fulltext-overlay-layer')) {
-      // Preserve native text selection inside Chinese overlay blocks for Cmd+C copying
-      return;
-    }
     const pageEl = (node as HTMLElement | null)?.closest<HTMLElement>(
       '.pdf-page-wrapper'
     );
@@ -1732,6 +1788,28 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       h: Math.min(1, r.height / pageRect.height),
     }));
 
+    if ((node as HTMLElement | null)?.closest('.fulltext-overlay-layer')) {
+      // Keep native selection intact for Cmd+C copying while popping up Highlight / Ask AI / Note toolbar
+      const blockEl = (node as HTMLElement | null)?.closest<HTMLElement>('.overlay-block');
+      const blockId = blockEl?.dataset.overlayBlockId;
+      const pageBlocks = overlayBlocksByPage.get(pageNum) || [];
+      const matchedBlock = blockId ? pageBlocks.find((b) => b.id === blockId) : undefined;
+      const anchorRect = range.getBoundingClientRect();
+      if (anchorRect.width > 0 && rects.length > 0) {
+        setActiveOverlayBlockId(matchedBlock?.id);
+        setOverlayPopover({
+          page: pageNum,
+          text,
+          rects,
+          anchorRect,
+          block: matchedBlock,
+        });
+      }
+      return;
+    }
+
+    if (!isParsed) return;
+
     sel.removeAllRanges();
     if (appendMode && dockState) {
       appendSegmentIntoDock({ text, page: pageNum, rects });
@@ -1747,7 +1825,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       isSentence: false,
       segments: [{ text, page: pageNum, rects }],
     });
-  }, [appendMode, dockState, appendSegmentIntoDock, triggerDockTranslation]);
+  }, [appendMode, dockState, appendSegmentIntoDock, triggerDockTranslation, overlayBlocksByPage, isParsed]);
 
   const selectParagraphIntoDock = useCallback(
     (region: PaperRegion, shouldAppend = false) => {
@@ -1778,10 +1856,10 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     [regionsById, dockState, appendSegmentIntoDock, triggerDockTranslation]
   );
 
-  // Viewport-first (P0 currentPage -> P1 adjacent -> P2 remaining) full-text overlay scheduler.
+  // Viewport-first (P0 currentPage -> P1 adjacent -> P2 remaining) full-text overlay scheduler (OCR-only).
   // Caps concurrent MCP batches at 2 to strictly respect Antigravity's 24-call host limit.
   useEffect(() => {
-    if (!overlayEnabled || !pdfDoc) {
+    if (!overlayEnabled || !pdfDoc || !isParsed) {
       overlayRunTokenRef.current++;
       setOverlayRunning(false);
       setOverlayActivePages(new Set());
@@ -1792,8 +1870,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     const token = ++overlayRunTokenRef.current;
     const doc = pdfDoc;
     const totalPages = doc.numPages;
-    const desiredLayoutSource: 'local' | 'paddle' =
-      layout && layout.regions.length > 0 ? 'paddle' : 'local';
+    const desiredLayoutSource = 'paddle' as const;
 
     let firstErrorNotified = false;
 
@@ -1815,7 +1892,11 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           setHasSavedOverlay(true);
         }
 
-        if (persisted && persisted.layoutSource === desiredLayoutSource) {
+        if (
+          persisted &&
+          persisted.layoutSource === desiredLayoutSource &&
+          (persisted.extractorVersion ?? 1) === OVERLAY_EXTRACTOR_VERSION
+        ) {
           for (const blk of persisted.blocks) {
             const list = blocksMap.get(blk.page) || [];
             list.push(blk);
@@ -1975,10 +2056,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                     logical_id: u.logicalId,
                     text: u.text,
                     kind: u.kind,
+                    heading_level: u.headingLevel,
+                    is_bold: u.isBold,
                     slices: u.slices.map((s) => ({
                       id: s.id,
                       page: s.page,
                       order: s.order,
+                      heading_level: s.headingLevel,
+                      is_bold: s.isBold,
                       bbox: s.bbox,
                       avg_line_height: s.avgLineHeight,
                       source_text: s.sourceText,
@@ -2041,10 +2126,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   }, [overlayEnabled, pdfDoc, layout, paper.paperId, bridge, onToast]);
 
   const handleRetranslateCurrentOverlayPage = useCallback(async () => {
-    if (!pdfDoc || !overlayEnabled) return;
+    if (!pdfDoc || !overlayEnabled || !isParsed) return;
     const pageNum = currentPage;
-    const desiredLayoutSource: 'local' | 'paddle' =
-      layout && layout.regions.length > 0 ? 'paddle' : 'local';
+    const desiredLayoutSource = 'paddle' as const;
 
     setOverlayActivePages((prev) => new Set(prev).add(pageNum));
     try {
@@ -2080,10 +2164,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               logical_id: u.logicalId,
               text: u.text,
               kind: u.kind,
+              heading_level: u.headingLevel,
+              is_bold: u.isBold,
               slices: u.slices.map((s) => ({
                 id: s.id,
                 page: s.page,
                 order: s.order,
+                heading_level: s.headingLevel,
+                is_bold: s.isBold,
                 bbox: s.bbox,
                 avg_line_height: s.avgLineHeight,
                 source_text: s.sourceText,
@@ -2130,50 +2218,21 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     }
   }, [pdfDoc, overlayEnabled, currentPage, layout, bridge, paper.paperId, bilibiliModel, onToast]);
 
-  const handleClickOverlayBlock = useCallback(
-    (blk: PaperOverlayBlock, shiftKey: boolean) => {
-      const shouldAppend = Boolean((appendMode || shiftKey) && dockState);
-      if (shouldAppend) {
-        appendSegmentIntoDock({
-          text: blk.sourceText,
-          page: blk.page,
-          rects: [blk.bbox],
-        });
-        return;
-      }
-
-      const region = blk.regionId ? regionsById.get(blk.regionId) : undefined;
-      const sourceText = blk.fullLogicalSource || blk.sourceText;
-      const translationText = blk.fullLogicalTranslation || blk.translation;
-      const translateRes: TranslateResult = {
-        translation: translationText,
-        providerUsed: blk.providerUsed || '全文译',
-        sourceText,
-        targetLang: 'zh-CN',
-        cached: true,
-      };
-
-      translateCacheRef.current.set(
-        `${bilibiliModel}::${sourceText.replace(/\s+/g, ' ').trim()}`,
-        translateRes
-      );
-
-      setActiveOverlayBlockId(blk.id);
-      setSelectedRegionId(region?.id);
-      setActiveHighlights([{ page: blk.page, rects: [blk.bbox] }]);
-      setDockState({
-        text: sourceText,
-        page: blk.page,
-        rects: [blk.bbox],
-        region,
-        isSentence: false,
-        segments: [{ text: sourceText, page: blk.page, rects: [blk.bbox] }],
-        stitchedLabel: blk.fullLogicalSource ? '已拼接跨栏/跨页完整段' : undefined,
-        translating: false,
-        result: translateRes,
+  // Full-text overlay single-click -> recognize clicked Chinese sentence & open floating Highlight / Ask AI / Note popover (never opens bottom dock)
+  const handleSelectOverlaySentence = useCallback(
+    (sel: OverlaySentenceSelection) => {
+      setDockState(null);
+      setActiveOverlayBlockId(sel.block.id);
+      setActiveHighlights([{ page: sel.block.page, rects: sel.rects }]);
+      setOverlayPopover({
+        page: sel.block.page,
+        text: sel.sentenceText,
+        rects: sel.rects,
+        anchorRect: sel.anchorRect,
+        block: sel.block,
       });
     },
-    [appendMode, dockState, appendSegmentIntoDock, regionsById, bilibiliModel]
+    []
   );
 
   const handleClickExistingMark = useCallback(
@@ -2210,6 +2269,55 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     [triggerDockTranslation, onSelectMark]
   );
 
+  const buildSurroundingSentenceContext = useCallback(
+    (
+      group: SentenceNavigationGroup,
+      activeIndex: number,
+      region?: PaperRegion
+    ): string | undefined => {
+      const cleanRegionText = (raw: string) =>
+        (raw || '')
+          .replace(/^#+\s*/gm, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      const splitRoughSentences = (txt: string): string[] =>
+        txt
+          .split(/(?<=[.!?。！？])\s+(?=[A-Z0-9"“(\[\u4e00-\u9fff])/)
+          .map((s) => s.trim())
+          .filter((s) => s.length >= 8);
+
+      let prevSentence = activeIndex > 0 ? group.items[activeIndex - 1]?.text?.trim() : '';
+      let nextSentence =
+        activeIndex < group.items.length - 1
+          ? group.items[activeIndex + 1]?.text?.trim()
+          : '';
+
+      if ((!prevSentence || !nextSentence) && region && layout?.regions?.length) {
+        const textRegions = layout.regions
+          .filter((r) => r.kind === 'paragraph' || r.kind === 'caption')
+          .sort((a, b) => a.page - b.page || a.order - b.order);
+        const rIdx = textRegions.findIndex((r) => r.id === region.id);
+        if (rIdx >= 0) {
+          if (!prevSentence && rIdx > 0) {
+            const prevSents = splitRoughSentences(cleanRegionText(textRegions[rIdx - 1].content));
+            if (prevSents.length > 0) prevSentence = prevSents[prevSents.length - 1];
+          }
+          if (!nextSentence && rIdx < textRegions.length - 1) {
+            const nextSents = splitRoughSentences(cleanRegionText(textRegions[rIdx + 1].content));
+            if (nextSents.length > 0) nextSentence = nextSents[0];
+          }
+        }
+      }
+
+      const parts: string[] = [];
+      if (prevSentence) parts.push(`前句：${prevSentence.slice(-300)}`);
+      if (nextSentence) parts.push(`后句：${nextSentence.slice(0, 300)}`);
+      return parts.length > 0 ? parts.join('\n') : undefined;
+    },
+    [layout]
+  );
+
   const handleDoubleClickWord = useCallback(
     (params: {
       pageEl: HTMLElement;
@@ -2218,12 +2326,13 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       clientY: number;
       region: PaperRegion | null;
     }) => {
+      if (!isParsed || !params.region || (overlayEnabled && !peekingOriginal)) return;
       const wordRes = extractClickedWord({
         pageEl: params.pageEl,
         pageNum: params.pageNum,
         clientX: params.clientX,
         clientY: params.clientY,
-        region: params.region || undefined,
+        region: params.region,
         regionsById,
         includeContext: true,
       });
@@ -2235,14 +2344,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         text: wordRes.word,
         page: params.pageNum,
         rects: wordRes.rects,
-        region: params.region || undefined,
+        region: params.region,
         isSentence: false,
         isWord: true,
         context: wordRes.context,
         segments: [{ text: wordRes.word, page: params.pageNum, rects: wordRes.rects }],
       });
     },
-    [regionsById, triggerDockTranslation]
+    [isParsed, overlayEnabled, peekingOriginal, regionsById, triggerDockTranslation]
   );
 
   const handleClickPagePoint = useCallback(
@@ -2254,15 +2363,16 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       region: PaperRegion | null;
       shiftKey: boolean;
     }) => {
+      if (!isParsed || (overlayEnabled && !peekingOriginal)) return;
       const { pageEl, pageNum, clientX, clientY, region, shiftKey } = params;
+      if (!region) return;
       const shouldAppend = Boolean((appendMode || shiftKey) && dockState);
 
       // Visual Figure/Table/Formula block -> opens calmly in the bottom dock
       if (
-        region &&
-        (region.kind === 'figure' ||
-          region.kind === 'table' ||
-          region.kind === 'formula')
+        region.kind === 'figure' ||
+        region.kind === 'table' ||
+        region.kind === 'formula'
       ) {
         const text = [region.label, region.caption, region.content]
           .filter(Boolean)
@@ -2286,7 +2396,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           pageNum,
           clientX,
           clientY,
-          region: region || undefined,
+          region,
           regionsById,
           includeContext: !shouldAppend,
         });
@@ -2301,7 +2411,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           text: wordRes.word,
           page: pageNum,
           rects: wordRes.rects,
-          region: region || undefined,
+          region,
           isSentence: false,
           isWord: true,
           context: wordRes.context,
@@ -2311,36 +2421,17 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       }
 
       if (clickMode === 'paragraph') {
-        if (region) {
-          selectParagraphIntoDock(region, shouldAppend);
-        } else {
-          const block = extractClickedParagraphBlock({ pageEl, clientX, clientY });
-          if (block) {
-            if (shouldAppend) {
-              appendSegmentIntoDock({ text: block.text, page: pageNum, rects: [block.bbox] });
-              return;
-            }
-            setSelectedRegionId(undefined);
-            setActiveHighlights([{ page: pageNum, rects: [block.bbox] }]);
-            triggerDockTranslation({
-              text: block.text,
-              page: pageNum,
-              rects: [block.bbox],
-              isSentence: false,
-              segments: [{ text: block.text, page: pageNum, rects: [block.bbox] }],
-            });
-          }
-        }
+        selectParagraphIntoDock(region, shouldAppend);
         return;
       }
 
-      // clickMode === 'sentence': calm, zero-jump click -> gray highlight + auto-translate in fixed bottom dock
+      // clickMode === 'sentence': OCR-backed click -> gray highlight + prev/next sentence auto-context translation
       const res = extractClickedSentenceGroup({
         pageEl,
         pageNum,
         clientX,
         clientY,
-        region: region || undefined,
+        region,
         regionsById,
       });
 
@@ -2350,59 +2441,113 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           appendSegmentIntoDock({ text: item.text, page: pageNum, rects: item.rects });
           return;
         }
+        const surroundingContext = buildSurroundingSentenceContext(
+          res.group,
+          res.activeIndex,
+          region
+        );
         setSelectedRegionId(undefined);
         setActiveHighlights([{ page: pageNum, rects: item.rects }]);
         triggerDockTranslation({
           text: item.text,
           page: pageNum,
           rects: item.rects,
-          region: region || undefined,
+          region,
           isSentence: true,
+          context: surroundingContext,
           segments: [{ text: item.text, page: pageNum, rects: item.rects }],
           stitchedLabel: item.stitchedLabel,
           sentenceGroup: res.group,
           sentenceIndex: res.activeIndex,
         });
-      } else if (region) {
+      } else {
         selectParagraphIntoDock(region, shouldAppend);
       }
     },
     [
+      isParsed,
+      overlayEnabled,
+      peekingOriginal,
       clickMode,
       appendMode,
       dockState,
       regionsById,
       appendSegmentIntoDock,
       selectParagraphIntoDock,
+      buildSurroundingSentenceContext,
       triggerDockTranslation,
     ]
   );
 
-  const handleJumpToRef = useCallback(
-    (fromPage: number, targetPage: number, targetRegionId: string) => {
-      if (fromPage !== targetPage) {
-        setReturnPage(fromPage);
-      }
+  const triggerTargetPulse = useCallback((page: number, bbox: MarkRect) => {
+    if (pulsingTargetTimerRef.current !== null) {
+      window.clearTimeout(pulsingTargetTimerRef.current);
+    }
+    setPulsingTarget({ page, bbox, nonce: Date.now() });
+    pulsingTargetTimerRef.current = window.setTimeout(() => {
+      pulsingTargetTimerRef.current = null;
+      setPulsingTarget(null);
+    }, 2600);
+  }, []);
+
+  const handleJumpToVisualRef = useCallback(
+    (fromPage: number, target: VisualRefTarget, sourceBbox: MarkRect) => {
+      const fromScrollTop = scrollRef.current?.scrollTop ?? 0;
+      setJumpBackState({
+        fromPage,
+        fromScrollTop,
+        fromBbox: sourceBbox,
+        targetPage: target.targetPage,
+        targetRegionId: target.targetRegionId,
+        targetBbox: target.targetBbox,
+        targetLabel: target.label,
+      });
       setSelectedRegionId(undefined);
       setActiveHighlights([]);
-      scrollToPage(targetPage, undefined, targetRegionId);
+      triggerTargetPulse(target.targetPage, target.targetBbox);
+      scrollToPage(
+        target.targetPage,
+        undefined,
+        target.targetRegionId,
+        Math.max(0, target.targetBbox.y - 0.04)
+      );
     },
-    [scrollToPage]
+    [scrollToPage, triggerTargetPulse]
   );
 
-  // Deduplicated highlight toggle & recolor:
-  // - If not marked yet: create highlight in chosen color
-  // - If marked with a different color: recolor existing mark in place (never duplicates!)
-  // - If marked with the SAME color: remove highlight cleanly
+  const handleJumpBack = useCallback(() => {
+    if (!jumpBackState) return;
+    const { fromPage, fromScrollTop, fromBbox } = jumpBackState;
+    setJumpBackState(null);
+    if (scrollRef.current && fromScrollTop > 0) {
+      programmaticScrollUntilRef.current = Date.now() + 450;
+      scrollRef.current.scrollTo({
+        top: fromScrollTop,
+        behavior: 'smooth',
+      });
+      setCurrentPage(fromPage);
+      setPageInput(String(fromPage));
+      onPageChangeRef.current?.(fromPage);
+    } else {
+      scrollToPage(fromPage, undefined, undefined, fromBbox ? Math.max(0, fromBbox.y - 0.08) : undefined);
+    }
+    if (fromBbox) {
+      triggerTargetPulse(fromPage, fromBbox);
+    }
+  }, [jumpBackState, scrollToPage, triggerTargetPulse]);
+
+  // Deduplicated highlight toggle & recolor (works for both bottom dock and full-text overlay popover)
   const handleToggleHighlightColor = async (
     target: { page: number; rects: MarkRect[]; text: string; translation?: string },
     color: HighlightColor
   ) => {
     try {
-      if (activeMark && activeMark.color === color) {
+      const pageMarks = marksByPage.get(target.page) || [];
+      const existing = findMatchingMark(pageMarks, target.text, target.rects);
+      if (existing && existing.color === color) {
         await bridge.callTool('app_delete_mark', {
           paper_id: paper.paperId,
-          mark_id: activeMark.id,
+          mark_id: existing.id,
         });
         onMarksChanged();
         onToast(`已取消高亮（p.${target.page}）`);
@@ -2411,50 +2556,22 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
       await bridge.callTool('app_save_mark', {
         paper_id: paper.paperId,
-        id: activeMark?.id,
-        kind: activeMark?.kind || (target.translation ? 'translation' : 'highlight'),
+        id: existing?.id,
+        kind: existing?.kind || (target.translation ? 'translation' : 'highlight'),
         page: target.page,
-        rects: activeMark?.rects?.length ? activeMark.rects : target.rects,
+        rects: existing?.rects?.length ? existing.rects : target.rects,
         text: target.text.slice(0, 2000),
         color,
-        translation: target.translation ?? activeMark?.translation,
+        translation: target.translation ?? existing?.translation,
       });
       onMarksChanged();
       onToast(
-        activeMark
+        existing
           ? `已切换为${COLOR_LABEL[color]}高亮（p.${target.page}）`
           : `已添加${COLOR_LABEL[color]}高亮（p.${target.page}）`
       );
     } catch (err) {
       onToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  };
-
-  const saveTranslationMark = async (target: {
-    page: number;
-    rects: MarkRect[];
-    text: string;
-    translation?: string;
-  }) => {
-    try {
-      await bridge.callTool('app_save_mark', {
-        paper_id: paper.paperId,
-        id: activeMark?.id,
-        kind: 'translation',
-        page: target.page,
-        rects: activeMark?.rects?.length ? activeMark.rects : target.rects,
-        text: target.text.slice(0, 2000),
-        color: activeMark?.color || 'blue',
-        translation: target.translation,
-      });
-      onMarksChanged();
-      onToast(
-        activeMark
-          ? `已更新批注译文（p.${target.page}）`
-          : `译文已存为批注（p.${target.page}）`
-      );
-    } catch (err) {
-      onToast(`保存失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -2516,43 +2633,12 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     autoSyncContext,
   ]);
 
-  const askAntigravity = async (
-    target: { page: number; text: string; region?: PaperRegion; isSentence?: boolean },
-    promptPrefix = '请结合论文上下文，用中文清晰解释以下内容的核心含义、图表结论或公式逻辑：',
-    targetMode: 'current' | 'new' = 'current'
-  ) => {
-    try {
-      const tag =
-        !target.isSentence && target.region?.label ? ` / ${target.region.label}` : '';
-      const msg = `${promptPrefix}\n\n来源：《${paper.title}》（\`${paper.paperId}#p${target.page}\`${tag}）\n> ${target.text}`;
-      await bridge.sendMessageToChat(msg, { target: targetMode });
-      onToast(targetMode === 'new' ? '已在新会话发给反重力' : '已发送到反重力对话');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleDockAskSubmit = async (
-    questionText: string,
-    route: 'auto' | 'current' | 'new' | 'local' = 'auto'
-  ) => {
-    if (!dockState) return;
-    const q = questionText.trim();
-    if (!q) return;
-    const quote: PaperChatQuote = {
-      page: dockState.page,
-      text: dockState.text,
-      regionId: dockState.region?.id,
-      regionLabel: dockState.region?.label,
-      isWord: dockState.isWord,
-    };
-    setDockQuestion('');
-    if (route === 'local' || (route === 'auto' && !caps.canSendMessage)) {
-      onAskPaperChat?.(q, quote);
-      return;
-    }
-    await askAntigravity(dockState, q, route === 'new' ? 'new' : 'current');
-  };
+  const sendQuoteToSideChat = useCallback(
+    (quote: PaperChatQuote) => {
+      onFocusPaperChat?.(quote);
+    },
+    [onFocusPaperChat]
+  );
 
   const insertToNotes = async (
     target: { page: number; text: string; region?: PaperRegion; isSentence?: boolean },
@@ -2583,30 +2669,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     onToast(`已插入到 NOTES.md（p.${target.page}）`);
   };
 
-  const handleSwitchBilibiliModel = async (nextModel: BilibiliTranslateModel) => {
-    onBilibiliModelChange?.(nextModel);
-    bridge
-      .callTool('app_update_settings', {
-        translation: { bilibiliModel: nextModel },
-      })
-      .catch(() => {});
-    if (dockState) {
-      triggerDockTranslation(
-        {
-          text: dockState.text,
-          page: dockState.page,
-          rects: dockState.rects,
-          region: dockState.region,
-          isSentence: dockState.isSentence,
-          stitchedLabel: dockState.stitchedLabel,
-          sentenceGroup: dockState.sentenceGroup,
-          sentenceIndex: dockState.sentenceIndex,
-        },
-        { modelOverride: nextModel }
-      );
-    }
-  };
-
   const handleForceRetranslate = () => {
     if (!dockState) return;
     triggerDockTranslation(
@@ -2616,6 +2678,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         rects: dockState.rects,
         region: dockState.region,
         isSentence: dockState.isSentence,
+        isWord: dockState.isWord,
+        context: dockState.context,
+        segments: dockState.segments,
         stitchedLabel: dockState.stitchedLabel,
         sentenceGroup: dockState.sentenceGroup,
         sentenceIndex: dockState.sentenceIndex,
@@ -2657,27 +2722,18 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     setScale(Number(next.toFixed(2)));
   };
 
-  const handleChangeFontSize = (delta: -1 | 1) => {
-    const nextSize = Math.max(12, Math.min(22, translationFontSize + delta));
-    if (nextSize === translationFontSize) return;
-    onTranslationFontSizeChange?.(nextSize);
-    bridge
-      .callTool('app_update_settings', { translationFontSize: nextSize })
-      .catch(() => {});
-  };
-
   const handleStartResizeDock = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     const startY = e.clientY;
-    const startH = dockRef.current?.getBoundingClientRect().height || dockHeight || 200;
+    const startH = dockRef.current?.getBoundingClientRect().height || dockHeight || 130;
     const paneH = paneRef.current?.getBoundingClientRect().height || 680;
-    const maxH = Math.max(200, Math.round(paneH * 0.65));
+    const maxH = Math.max(160, Math.round(paneH * 0.55));
     setResizingDock(true);
     const prevUserSelect = document.body.style.userSelect;
     document.body.style.userSelect = 'none';
 
     const onMove = (ev: PointerEvent) => {
-      const next = Math.max(118, Math.min(maxH, Math.round(startH + (startY - ev.clientY))));
+      const next = Math.max(84, Math.min(maxH, Math.round(startH + (startY - ev.clientY))));
       setDockHeight(next);
     };
     const onUp = () => {
@@ -2785,13 +2841,15 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 type="button"
                 className={`btn btn-sm ${overlayEnabled ? 'btn-primary' : 'btn-ghost'}`}
                 disabled={!pdfDoc}
-                onClick={() => setOverlayEnabled((v) => !v)}
+                onClick={handleToggleOverlayMode}
                 title={
-                  overlayEnabled
-                    ? '关闭全文中文覆盖层，恢复原版英文 PDF（快捷键 Cmd+Shift+Y）'
-                    : hasSavedOverlay
-                      ? '开启一键全文中文覆盖（已有本地持久化译文，0 秒即显；快捷键 Cmd+Shift+Y）'
-                      : '开启一键全文中文覆盖：按原排版盖住英文，自动保护图表/三线表/公式（快捷键 Cmd+Shift+Y）'
+                  !isParsed
+                    ? '需先完成 PaddleOCR 版面解析后再启用全文译'
+                    : overlayEnabled
+                      ? '关闭全文中文覆盖层，恢复原版英文 PDF（快捷键 Cmd+Shift+Y）'
+                      : hasSavedOverlay
+                        ? '开启一键全文中文覆盖（已有本地持久化译文，0 秒即显；快捷键 Cmd+Shift+Y）'
+                        : '开启一键全文中文覆盖：按原排版盖住英文，自动保护图表/三线表/公式（快捷键 Cmd+Shift+Y）'
                 }
               >
                 {overlayEnabled && overlayRunning ? (
@@ -3164,6 +3222,69 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             </div>
           )}
 
+          {paper.hasPdf && !isParsed && (
+            <div className={`ocr-required-banner${justImported ? ' is-highlighted' : ''}`}>
+              <div className="ocr-required-banner-text">
+                {isParsing ? (
+                  <>
+                    <Loader2 size={13} className="spin" />
+                    <span>
+                      {parseJob?.totalPages && parseJob?.extractedPages !== undefined
+                        ? `正在进行 PaddleOCR 版面解析（${parseJob.extractedPages}/${parseJob.totalPages} 页）…`
+                        : parseJob?.message || '正在提交 PaddleOCR 版面解析…'}
+                    </span>
+                  </>
+                ) : hasParserToken ? (
+                  <>
+                    <ScanText size={13} />
+                    <span>
+                      {justImported
+                        ? '论文已录入，建议立即完成版面解析以启用精准点选翻译、全文译与页边图表跳转。'
+                        : '本文尚未完成版面解析，解析后即可使用点选翻译、全文译与页边图表跳转。'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <ScanText size={13} />
+                    <span>
+                      尚未配置百度 PaddleOCR Key，请先设置 Key 并解析版面以启用点选翻译、全文译与图表跳转。
+                    </span>
+                  </>
+                )}
+              </div>
+              <div className="ocr-required-banner-actions">
+                {!isParsing && hasParserToken && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => onStartParse(false)}
+                  >
+                    <ScanText size={12} /> 立即解析
+                  </button>
+                )}
+                {!isParsing && !hasParserToken && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => onOpenParserSettings?.()}
+                  >
+                    去设置 Key
+                  </button>
+                )}
+                {justImported && !isParsing && onDismissImportPrompt && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon btn-sm"
+                    onClick={onDismissImportPrompt}
+                    title="稍后提醒"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {pdfDoc && (
             <div ref={stackRef} className="pdf-pages-stack">
               {Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1).map((pageNum) => (
@@ -3185,14 +3306,31 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   })()}
                   pulsingMarkId={pulsingMarkId}
                   pulsingRegionId={pulsingRegionId}
+                  pulsingTargetBbox={
+                    pulsingTarget?.page === pageNum ? pulsingTarget.bbox : undefined
+                  }
+                  pulsingTargetNonce={
+                    pulsingTarget?.page === pageNum ? pulsingTarget.nonce : undefined
+                  }
+                  jumpBackAnchor={
+                    jumpBackState && jumpBackState.targetPage === pageNum
+                      ? {
+                          fromPage: jumpBackState.fromPage,
+                          targetBbox: jumpBackState.targetBbox,
+                        }
+                      : undefined
+                  }
+                  visualRefTargets={visualRefTargets}
                   overlayEnabled={overlayEnabled}
                   overlayBlocks={overlayBlocksByPage.get(pageNum) || []}
                   isTranslatingOverlayPage={overlayActivePages.has(pageNum)}
                   peekingOriginal={peekingOriginal}
                   activeOverlayBlockId={activeOverlayBlockId}
                   onSelectMark={handleClickExistingMark}
-                  onClickOverlayBlock={handleClickOverlayBlock}
+                  onSelectOverlaySentence={handleSelectOverlaySentence}
                   onHoverOverlayOverflow={setOverflowHover}
+                  onJumpToVisualRef={handleJumpToVisualRef}
+                  onJumpBackFromTarget={handleJumpBack}
                   onClickPagePoint={handleClickPagePoint}
                   onDoubleClickWord={handleDoubleClickWord}
                 />
@@ -3229,33 +3367,125 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         >
           <div className="overlay-overflow-floating-meta">
             <span>完整译文 · p.{overflowHover.block.page}</span>
-            <span>单击段落可在底部栏对照英文原文</span>
+            <span>单击句子可高亮 / 问 AI，按住 Option 透视原文</span>
           </div>
           <div>{overflowHover.block.translation}</div>
         </div>
       )}
 
+      {/* Full-Text Overlay Sentence Action Popover (4-color highlighter + Ask AI + Note, replaces bottom dock) */}
+      {overlayEnabled && !peekingOriginal && overlayPopover && (
+        <div
+          ref={overlayPopoverRef}
+          className="overlay-selection-popover"
+          style={(() => {
+            const r = overlayPopover.anchorRect;
+            const winW = window.innerWidth || 1024;
+            const popW = 286;
+            const centerX = r.left + r.width / 2;
+            const left = Math.max(12, Math.min(winW - popW - 12, centerX - popW / 2));
+            const top = r.top > 56 ? r.top - 44 : Math.min((window.innerHeight || 720) - 52, r.bottom + 8);
+            return { left, top };
+          })()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="dock-color-group" title="用荧光笔高亮当前中文单句（再点同色取消）">
+            {(['yellow', 'green', 'blue', 'pink'] as HighlightColor[]).map((c) => {
+              const isActive = overlayPopoverMark?.color === c;
+              return (
+                <button
+                  key={c}
+                  type="button"
+                  className={`color-dot ${c}${isActive ? ' active' : ''}`}
+                  title={
+                    isActive
+                      ? `取消${COLOR_LABEL[c]}高亮`
+                      : overlayPopoverMark
+                        ? `切换为${COLOR_LABEL[c]}高亮`
+                        : `${COLOR_LABEL[c]}荧光笔高亮`
+                  }
+                  onClick={async () => {
+                    await handleToggleHighlightColor(
+                      {
+                        page: overlayPopover.page,
+                        rects: overlayPopover.rects,
+                        text: overlayPopover.text,
+                        translation: overlayPopover.text,
+                      },
+                      c
+                    );
+                    setOverlayPopover(null);
+                    setActiveHighlights([]);
+                    setActiveOverlayBlockId(undefined);
+                    window.getSelection()?.removeAllRanges();
+                  }}
+                />
+              );
+            })}
+          </div>
+          <span className="overlay-popover-divider" />
+          <button
+            type="button"
+            className="dock-action-btn"
+            title="将选中单句挂载到右侧 AI 对话并聚焦输入"
+            onClick={() => {
+              const region = overlayPopover.block?.regionId
+                ? regionsById.get(overlayPopover.block.regionId)
+                : undefined;
+              sendQuoteToSideChat({
+                page: overlayPopover.page,
+                text: overlayPopover.text,
+                regionId: region?.id,
+                regionLabel: region?.label,
+              });
+              setOverlayPopover(null);
+              window.getSelection()?.removeAllRanges();
+            }}
+          >
+            <Sparkles size={12} /> 问 AI
+          </button>
+          <button
+            type="button"
+            className="dock-action-btn"
+            title="附带页码引用插入 NOTES.md"
+            onClick={async () => {
+              const region = overlayPopover.block?.regionId
+                ? regionsById.get(overlayPopover.block.regionId)
+                : undefined;
+              await insertToNotes({
+                page: overlayPopover.page,
+                text: overlayPopover.text,
+                region,
+                isSentence: true,
+              });
+              setOverlayPopover(null);
+              setActiveHighlights([]);
+              window.getSelection()?.removeAllRanges();
+            }}
+          >
+            <FilePlus2 size={12} /> 记笔记
+          </button>
+        </div>
+      )}
+
       {/* Floating Jump-Back Pill after clicking Figure/Table reference */}
-      {returnPage !== null && (
+      {jumpBackState !== null && (
         <button
           className="jump-back-pill"
           style={dockState ? { bottom: (dockHeight ?? 200) + 14 } : undefined}
-          onClick={() => {
-            const p = returnPage;
-            setReturnPage(null);
-            scrollToPage(p);
-          }}
+          onClick={handleJumpBack}
+          title={`返回原阅读位置（p.${jumpBackState.fromPage}）`}
         >
           <Undo2 size={13} />
-          返回 p.{returnPage}
+          返回 p.{jumpBackState.fromPage}
         </button>
       )}
 
-      {/* Calm Fixed Bottom Sentence-by-Sentence Reading & Translation Dock (Resizable) */}
-      {dockState && (
+      {/* Streamlined Fixed Bottom Translation Dock (English reading mode only; auto-hidden in full-text overlay mode) */}
+      {dockState && !overlayEnabled && (
         <div
           ref={dockRef}
-          className="sentence-dock"
+          className="sentence-dock sentence-dock-minimal"
           style={dockHeight ? { height: dockHeight } : undefined}
         >
           <div
@@ -3268,79 +3498,20 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           </div>
 
           <div className="sentence-dock-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-              <span
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  fontWeight: 600,
-                  fontSize: 12,
-                }}
-              >
-                <Languages size={13} style={{ color: 'var(--accent)' }} />
+            <div className="dock-toolbar-group">
+              <span className="dock-page-chip">
+                <Languages size={12} style={{ color: 'var(--accent)' }} />
                 p.{dockState.page}
               </span>
 
-              {dockState.sentenceGroup && dockState.sentenceIndex !== undefined && (
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                  <button
-                    className="btn btn-ghost btn-icon btn-sm"
-                    disabled={dockState.sentenceIndex <= 0}
-                    onClick={() => stepSentence(-1)}
-                    title="上一句 (↑)"
-                  >
-                    <ChevronUp size={14} />
-                  </button>
-                  <span style={{ fontSize: 11, color: 'var(--text-2)', minWidth: 28, textAlign: 'center' }}>
-                    {dockState.sentenceIndex + 1}/{dockState.sentenceGroup.items.length}
-                  </span>
-                  <button
-                    className="btn btn-ghost btn-icon btn-sm"
-                    disabled={
-                      dockState.sentenceIndex >=
-                      dockState.sentenceGroup.items.length - 1
-                    }
-                    onClick={() => stepSentence(1)}
-                    title="下一句 (↓)"
-                  >
-                    <ChevronDown size={14} />
-                  </button>
-                </div>
-              )}
-
-              {/* Quick 2B / 35B Bilibili Index-Translate Switcher */}
-              <div className="segmented" title="B站免费 Index-Translate 模型尺寸切换">
-                <button
-                  className={bilibiliModel === 'Index-Translate-2B' ? 'active' : ''}
-                  onClick={() => handleSwitchBilibiliModel('Index-Translate-2B')}
-                >
-                  2B
-                </button>
-                <button
-                  className={bilibiliModel === 'Index-Translate-35B-A3B' ? 'active' : ''}
-                  onClick={() => handleSwitchBilibiliModel('Index-Translate-35B-A3B')}
-                >
-                  35B
-                </button>
-              </div>
-
               <button
-                className="btn btn-ghost btn-icon btn-sm"
-                disabled={dockState.translating}
-                onClick={handleForceRetranslate}
-                title="绕过缓存重新翻译"
-              >
-                <RotateCw size={12} className={dockState.translating ? 'spin' : ''} />
-              </button>
-
-              <button
-                className={`btn btn-sm ${appendMode ? 'btn-primary' : 'btn-ghost'}`}
+                type="button"
+                className={`dock-action-btn${appendMode ? ' is-active' : ''}`}
                 onClick={() => setAppendMode((v) => !v)}
                 title={
                   appendMode
-                    ? '拼接模式已开启：点击下一句/跨页半句将追加到当前原文合并翻译（再次点击关闭）'
-                    : '开启拼接模式（或按住 Shift 直接点击下一句追加拼接翻译）'
+                    ? '拼接模式已开启：继续点击下一句将合并翻译（再点关闭）'
+                    : '开启拼接模式（或按住 Shift 点击下一句追加合并翻译）'
                 }
               >
                 <Plus size={12} /> 拼接
@@ -3348,53 +3519,33 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
               {dockState.segments && dockState.segments.length > 1 && (
                 <button
-                  className="btn btn-ghost btn-sm"
+                  type="button"
+                  className="dock-action-btn"
                   onClick={handleUndoAppend}
                   title="撤销上一次追加拼接的片段"
                 >
-                  <Undo2 size={11} /> 撤销
+                  <Undo2 size={12} /> 撤销
                 </button>
               )}
 
-              {dockState.isWord && (
-                <span className="badge" style={{ fontSize: 10 }}>
-                  语境查词
-                </span>
-              )}
-
-              {dockState.result && (
-                <span className="badge" style={{ fontSize: 10 }}>
-                  {dockState.result.providerUsed}
-                  {dockState.result.cached ? ' · 缓存' : ''}
-                </span>
-              )}
-              {dockState.stitchedLabel && (
-                <span className="badge badge-done" style={{ fontSize: 10 }}>
-                  {dockState.stitchedLabel}
-                </span>
-              )}
-              {dockRefs.map((ref) => (
+              {dockState.isSentence && dockState.region && (
                 <button
-                  key={`dock-ref-${ref.refKey}`}
-                  className="dock-ref-pill"
-                  title={`跳转到 ${ref.label}（p.${ref.targetPage}）`}
-                  onClick={() =>
-                    handleJumpToRef(dockState.page, ref.targetPage, ref.targetRegionId)
-                  }
+                  type="button"
+                  className="dock-action-btn"
+                  onClick={() => selectParagraphIntoDock(dockState.region!)}
+                  title="扩展翻译当前完整逻辑段落（含跨栏/跨页续接）"
                 >
-                  <ArrowUpRight size={11} />
-                  {ref.label} · p.{ref.targetPage}
+                  <Maximize2 size={12} /> 整段
                 </button>
-              ))}
+              )}
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-              {/* 4-Color Deduplicated Highlighter (click other color to recolor, click active color again to remove) */}
+            <div className="dock-toolbar-group">
               <div
                 className="dock-color-group"
                 title={
                   activeMark
-                    ? `当前${COLOR_LABEL[activeMark.color]}高亮：点击其他颜色原地换色，再点同色取消高亮`
+                    ? `当前${COLOR_LABEL[activeMark.color]}高亮：点击其他颜色换色，再点同色取消`
                     : '选择荧光笔颜色高亮当前内容'
                 }
               >
@@ -3403,10 +3554,11 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   return (
                     <button
                       key={c}
+                      type="button"
                       className={`color-dot ${c}${isActive ? ' active' : ''}`}
                       title={
                         isActive
-                          ? `当前为${COLOR_LABEL[c]}高亮（再次点击取消高亮）`
+                          ? `取消${COLOR_LABEL[c]}高亮`
                           : activeMark
                             ? `切换为${COLOR_LABEL[c]}高亮`
                             : `用${COLOR_LABEL[c]}荧光笔高亮`
@@ -3422,118 +3574,59 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 })}
               </div>
 
-              {/* Translation Font Size Stepper (12px–22px, auto-saved) */}
-              <div className="font-size-stepper" title="调节译文字号（自动记住设置）">
-                <button
-                  disabled={translationFontSize <= 12}
-                  onClick={() => handleChangeFontSize(-1)}
-                  title="缩小译文字号"
-                >
-                  A-
-                </button>
-                <span>{translationFontSize}</span>
-                <button
-                  disabled={translationFontSize >= 22}
-                  onClick={() => handleChangeFontSize(1)}
-                  title="增大译文字号"
-                >
-                  A+
-                </button>
-              </div>
-
-              {dockState.isSentence && dockState.region && (
-                <button
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => selectParagraphIntoDock(dockState.region!)}
-                  title="扩展到完整逻辑段落（含跨栏/跨页续接）"
-                >
-                  <Maximize2 size={12} /> 整段
-                </button>
-              )}
-
-              {dockState.result && (
-                <button
-                  className="btn btn-ghost btn-icon btn-sm"
-                  onClick={() =>
-                    saveTranslationMark({
-                      ...dockState,
-                      translation: dockState.result?.translation,
-                    })
-                  }
-                  title={activeMark ? '更新当前高亮的译文批注' : '保存原文+译文到批注'}
-                >
-                  <BookmarkPlus size={13} />
-                </button>
-              )}
               <button
-                className="btn btn-ghost btn-sm"
+                type="button"
+                className="dock-action-btn is-icon"
+                disabled={dockState.translating}
+                onClick={handleForceRetranslate}
+                title="重新翻译"
+              >
+                <RotateCw size={12} className={dockState.translating ? 'spin' : ''} />
+              </button>
+
+              <button
+                type="button"
+                className="dock-action-btn"
                 onClick={() => insertToNotes(dockState, dockState.result?.translation)}
                 title="附带页码引用与译文插入 NOTES.md"
               >
                 <FilePlus2 size={12} /> 记笔记
               </button>
-              {caps.canUpdateContext && (
-                <button
-                  className="btn btn-ghost btn-icon btn-sm"
-                  onClick={() => attachContext(dockState)}
-                  title="挂载为下一条反重力对话上下文"
-                >
-                  <Paperclip size={13} />
-                </button>
-              )}
-              {caps.canSendMessage && (
-                <>
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    onClick={() =>
-                      askAntigravity(
-                        dockState,
-                        '请结合论文上下文，深入解读这句话的科研含义、专业术语与隐含逻辑：',
-                        'current'
-                      )
-                    }
-                    title="发给当前反重力对话深挖"
-                  >
-                    <Sparkles size={12} /> 问反重力
-                  </button>
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    onClick={() =>
-                      askAntigravity(
-                        dockState,
-                        '请结合论文上下文，深入解读这句话的科研含义、专业术语与隐含逻辑：',
-                        'new'
-                      )
-                    }
-                    title="在新会话中发给反重力（推荐：避免超长旧会话膨胀）"
-                  >
-                    <MessageSquarePlus size={12} /> 新会话
-                  </button>
-                </>
-              )}
+
               <button
-                className="btn btn-ghost btn-icon btn-sm"
+                type="button"
+                className="dock-action-btn"
+                onClick={() =>
+                  sendQuoteToSideChat({
+                    page: dockState.page,
+                    text: dockState.text,
+                    regionId: dockState.region?.id,
+                    regionLabel: dockState.region?.label,
+                    isWord: dockState.isWord,
+                  })
+                }
+                title="带入右侧双栏 AI 对话继续提问"
+              >
+                <Sparkles size={12} /> 问 AI
+              </button>
+
+              <button
+                type="button"
+                className="dock-action-btn is-icon"
                 onClick={() => {
                   setDockState(null);
                   setActiveHighlights([]);
                   setSelectedRegionId(undefined);
                   setAppendMode(false);
                 }}
-                title="关闭逐句栏 (Esc)"
+                title="关闭翻译栏 (Esc)"
               >
-                <X size={14} />
+                <X size={13} />
               </button>
             </div>
           </div>
 
-          <div className="sentence-dock-body">
-            <div
-              className="sentence-dock-source"
-              title={dockState.text}
-              style={{ fontSize: Math.max(11, translationFontSize - 2) }}
-            >
-              {dockState.text}
-            </div>
+          <div className="sentence-dock-body sentence-dock-body-minimal">
             {dockState.translating ? (
               <div
                 style={{
@@ -3556,82 +3649,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 {dockState.result?.translation}
               </div>
             )}
-          </div>
-
-          {/* Inline Quick-Ask Bar: Ask your own question right where you are reading */}
-          <div className="sentence-dock-askbar">
-            <div className="dock-quick-chips">
-              {(dockState.region &&
-              (dockState.region.kind === 'figure' || dockState.region.kind === 'table')
-                ? [
-                    ['解读数据', '解读这个图/表的关键数据变化与核心结论'],
-                    ['对比方法', '对比这里各组/基线方法的差异与优劣'],
-                    ['找局限', '指出这个图/表实验设计或证据上的潜在局限'],
-                  ]
-                : [
-                    ['解释逻辑', '结合上下文用直白中文解释这句话的因果逻辑与核心含义'],
-                    ['拆解术语', '解释这里的关键专业术语/公式符号在本研究中的具体含义'],
-                    ['原文依据', '核对这句话在论文中的实验或理论依据，附页码引用'],
-                  ]
-              ).map(([label, prompt]) => (
-                <button
-                  key={label}
-                  type="button"
-                  className="dock-quick-chip"
-                  onClick={() => void handleDockAskSubmit(prompt, 'auto')}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <form
-              className="dock-ask-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleDockAskSubmit(dockQuestion, 'auto');
-              }}
-            >
-              <input
-                className="input dock-ask-input"
-                value={dockQuestion}
-                onChange={(e) => setDockQuestion(e.target.value)}
-                placeholder={
-                  caps.canSendMessage
-                    ? '围绕此处输入你的问题…（Enter 发反重力）'
-                    : '围绕此处输入你的问题…（Enter 在右侧 AI 对话回答）'
-                }
-              />
-              {caps.canSendMessage ? (
-                <>
-                  <button
-                    type="submit"
-                    className="btn btn-primary btn-sm"
-                    disabled={!dockQuestion.trim()}
-                    title="发送到当前反重力对话"
-                  >
-                    <Send size={12} /> 发送
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!dockQuestion.trim()}
-                    onClick={() => void handleDockAskSubmit(dockQuestion, 'new')}
-                    title="开启全新反重力会话提问（避免长会话膨胀）"
-                  >
-                    <MessageSquarePlus size={12} /> 新会话
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="submit"
-                  className="btn btn-primary btn-sm"
-                  disabled={!dockQuestion.trim()}
-                  title="在右侧 AI 对话栏中基于本文回答"
-                >
-                  <Sparkles size={12} /> 问 AI
-                </button>
-              )}
-            </form>
           </div>
         </div>
       )}

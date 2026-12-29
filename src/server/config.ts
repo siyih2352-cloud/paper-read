@@ -60,6 +60,7 @@ export function getDefaultSettings(): PluginSettings {
       provider: 'auto',
       targetLang: 'zh-CN',
       bilibiliModel: 'Index-Translate-35B-A3B',
+      customPrompt: '',
       openai: {
         baseUrl: 'https://api.openai.com/v1',
         apiKey: '',
@@ -256,6 +257,7 @@ export class ConfigStore {
         provider: s.translation.provider,
         targetLang: s.translation.targetLang,
         bilibiliModel: s.translation.bilibiliModel || 'Index-Translate-35B-A3B',
+        customPrompt: s.translation.customPrompt || '',
         openai: {
           baseUrl: s.translation.openai.baseUrl,
           apiKeyMasked: maskSecret(key),
@@ -318,6 +320,7 @@ export class ConfigStore {
       provider?: 'auto' | 'bilibili' | 'free' | 'openai' | 'ollama';
       targetLang?: string;
       bilibiliModel?: BilibiliTranslateModel;
+      customPrompt?: string;
       openai?: {
         baseUrl?: string;
         apiKey?: string;
@@ -410,6 +413,10 @@ export class ConfigStore {
           patch.translation?.bilibiliModel ??
           cur.translation.bilibiliModel ??
           'Index-Translate-35B-A3B',
+        customPrompt:
+          patch.translation?.customPrompt !== undefined
+            ? patch.translation.customPrompt.trim()
+            : cur.translation.customPrompt ?? '',
         openai: {
           baseUrl:
             patch.translation?.openai?.baseUrl !== undefined

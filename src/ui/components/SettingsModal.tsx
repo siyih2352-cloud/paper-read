@@ -16,19 +16,20 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type {
-  AiEngineProvider,
-  AiEngineSummary,
-  BilibiliTranslateModel,
-  CliEngineKind,
-  CliInstallJobStatus,
-  JournalMetrics,
-  PublicPluginSettings,
-  ThemePreset,
-  TitleDisplayMode,
-  TranslateResult,
-  TranslationCacheStats,
-  UpdateStatus,
+import {
+  DEFAULT_MEDICAL_TRANSLATION_PROMPT,
+  type AiEngineProvider,
+  type AiEngineSummary,
+  type BilibiliTranslateModel,
+  type CliEngineKind,
+  type CliInstallJobStatus,
+  type JournalMetrics,
+  type PublicPluginSettings,
+  type ThemePreset,
+  type TitleDisplayMode,
+  type TranslateResult,
+  type TranslationCacheStats,
+  type UpdateStatus,
 } from '../../shared/types';
 import type { PaperReadHostBridge } from '../lib/mcp';
 import { THEME_PRESETS } from '../lib/themes';
@@ -165,6 +166,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [targetLang, setTargetLang] = useState(settings.translation.targetLang);
   const [bilibiliModel, setBilibiliModel] = useState<BilibiliTranslateModel>(
     settings.translation.bilibiliModel || 'Index-Translate-35B-A3B'
+  );
+  const [customPrompt, setCustomPrompt] = useState(
+    settings.translation.customPrompt?.trim() || DEFAULT_MEDICAL_TRANSLATION_PROMPT
   );
   const [openaiBaseUrl, setOpenaiBaseUrl] = useState(settings.translation.openai.baseUrl);
   const [openaiApiKey, setOpenaiApiKey] = useState('');
@@ -437,8 +441,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setTesting(true);
     setTestResult(null);
     try {
+      const normalizedPrompt =
+        customPrompt.trim() === DEFAULT_MEDICAL_TRANSLATION_PROMPT.trim()
+          ? ''
+          : customPrompt.trim();
+      await bridge.callTool('app_update_settings', {
+        translation: {
+          provider,
+          targetLang,
+          bilibiliModel,
+          customPrompt: normalizedPrompt,
+        },
+      });
       const res = await bridge.callTool<TranslateResult>('app_translate', {
-        text: 'We propose a simple network architecture, the Transformer, based solely on attention mechanisms.',
+        text: 'Elevated plasma chemerin levels were independently associated with coronary artery aneurysm formation (OR = 2.84, 95% CI 1.45–5.58, P < 0.001) [12].',
+        force_refresh: true,
       });
       setTestResult(`[${res.providerUsed}] ${res.translation}`);
     } catch (err) {
@@ -526,6 +543,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           provider,
           targetLang,
           bilibiliModel,
+          customPrompt:
+            customPrompt.trim() === DEFAULT_MEDICAL_TRANSLATION_PROMPT.trim()
+              ? ''
+              : customPrompt.trim(),
           openai: openaiPatch,
           ollama: { baseUrl: ollamaBaseUrl, model: ollamaModel },
         },
@@ -651,7 +672,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="settings-card">
                   <div className="settings-card-head">
                     <span>自动更新</span>
-                    <span className="badge">v{updateStatus?.currentVersion || '1.17.2'}</span>
+                    <span className="badge">v{updateStatus?.currentVersion || '1.19.0'}</span>
                   </div>
 
                   <div className="settings-switch-row">
@@ -1359,6 +1380,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onChange={(e) => setOllamaModel(e.target.value)}
                         placeholder="模型名，如 qwen2.5:7b"
                       />
+                    </div>
+                  )}
+
+                  {provider !== 'free' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <label className="field-label" style={{ margin: 0 }}>
+                          医学 / 学术翻译提示词（Prompt）
+                        </label>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ height: 22, fontSize: 11, padding: '0 7px' }}
+                          onClick={() => setCustomPrompt(DEFAULT_MEDICAL_TRANSLATION_PROMPT)}
+                          title="恢复内置临床医学与生物医学学术默认提示词"
+                        >
+                          <RefreshCw size={11} /> 恢复医学学术默认
+                        </button>
+                      </div>
+                      <textarea
+                        className="input"
+                        rows={5}
+                        style={{
+                          height: 'auto',
+                          minHeight: 96,
+                          padding: '7px 9px',
+                          fontSize: 11.5,
+                          lineHeight: 1.5,
+                          resize: 'vertical',
+                          fontFamily: 'inherit',
+                        }}
+                        value={customPrompt}
+                        onChange={(e) => setCustomPrompt(e.target.value)}
+                        placeholder={DEFAULT_MEDICAL_TRANSLATION_PROMPT}
+                      />
+                      <div style={{ fontSize: 11, color: 'var(--text-3)', lineHeight: 1.45 }}>
+                        作用于默认模型（B站 Index-Translate）、OpenAI 与 Ollama，同时覆盖「全文译」与底部精读栏；修改后将自动跳过旧缓存生效。
+                      </div>
                     </div>
                   )}
 

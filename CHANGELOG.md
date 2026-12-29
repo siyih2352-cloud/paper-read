@@ -5,6 +5,21 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.19.0] - 2026-12-29
+
+### 新增 / Added
+- **医学学术默认翻译提示词与自定义 Prompt 支持 / Built-In Biomedical Default Prompt & Custom Translation Prompt**：在「设置 → 翻译」新增可编辑的「医学 / 学术翻译提示词（Prompt）」与一键「恢复医学学术默认」按钮，内置符合中华医学会/人民卫生出版社术语规范、保留基因/蛋白符号与统计学表达的临床与生物医学默认提示词；支持默认 **B站 Index-Translate**、OpenAI 与 Ollama 全引擎，同时作用于「全文译」与底部精读栏，修改提示词后缓存键自动混入 Prompt 哈希立即生效。
+- **页边文字旁双向图/表跳转 / Unified Margin Figure & Table Jump Chips + Target Return-Back**：在英文原版与全文译两种模式下，于提及图/表的正文段落外侧页边常驻轻量半透明跳转标签（如 `↗ 图1`、`↗ 表2`）；点击精准滚动并脉冲高亮目标图/表，同时在目标图/表右上角与右下角悬浮胶囊提供一键原位回跳（返回原滚动位置并高亮原段落）；同步移除底部栏的图表跳转按钮。
+- **全文译中文单句悬浮操作气泡 / Full-Text Overlay Sentence Action Popover**：开启「全文译」后自动关闭底部翻译栏；单击中文译文块自动通过 `caretRangeFromPoint` 定位所在单句（亦支持自由划选并保留原生 `Cmd+C` 复制），就近弹出悬浮气泡提供 `4 色荧光笔`、`问 AI`（挂载引用并自动切换聚焦至右侧双栏「AI 对话」）与 `记笔记`。
+- **单句翻译自动附带前后句上下文 / Automatic Prev/Next Sentence Context for Single-Sentence Translation**：点击单句翻译时自动提取当前句的「前一句 + 后一句」（段首/段尾自动从相邻段落补足）作为语境参考传给翻译模型，并明确约束仅用于术语与指代消歧、严禁输出上下文内容，显著提升单句翻译准确度。
+
+### 优化 / Changed
+- **底部翻译栏全面极简重构与双栏 AI 对话统一 / Streamlined Translation-Only Bottom Dock & Unified Right-Pane AI Chat**：移除底栏原文框、底栏行内 AI 提问栏与快捷芯片、`↑/↓` 切句、模型切换器与模型/缓存徽章、`A-/A+` 字号步进（统一在「设置 → 外观」调节）、存批注书签及反重力快捷按钮；底栏仅展示纯净中文译文，所有按钮统一为 `26px` 等高紧凑样式（保留 `拼接`/`撤销`/`整段`/`4 色荧光笔`/`重译`/`记笔记`/`问 AI`），全部 AI 问答统一收口至右侧双栏「AI 对话」。
+- **全文译现代学术层级排版与非正文精准过滤 / Publication Typography Hierarchy & Non-Body Section Filtering**：自动识别 `H1 / H2 / H3` 标题层级与原 PDF 字体加粗特征，对大小标题按层级加粗加深、自动加粗结构化段首引导词（如「背景：」「方法：」「结果：」「结论：」）及图表标题编号前缀；默认跳过论文标题、作者列表、单位/通讯地址、期刊元信息、`Keywords` 以及文末 `References`、致谢、基金、利益冲突、作者贡献、伦理与数据可用性声明（升级 `extractorVersion = 2`，旧缓存通过 `translationMap` 零 API 消耗自动迁移）。
+- **全面转向 OCR-First 版面架构 / OCR-First Reading & Layout Architecture**：取消非 OCR 几何版面与本地图表扫描兜底，大幅精简代码与消除闪烁；录入 PDF 后及打开未解析论文时在阅读器顶部自动显示解析引导条（已配 Key 一键「立即解析」，未配 Key 直达「去设置 Key」），所有核心精读功能统一建立在 PaddleOCR 解析结果之上。
+
+---
+
 ## [1.18.0] - 2026-12-29
 
 ### 新增 / Added

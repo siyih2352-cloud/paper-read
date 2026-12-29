@@ -108,6 +108,11 @@ export const App: React.FC = () => {
   const [splitEnabled, setSplitEnabled] = useState<boolean>(true);
   const [activeReaderPage, setActiveReaderPage] = useState<number>(1);
   const [activeReaderQuote, setActiveReaderQuote] = useState<PaperChatQuote | null>(null);
+  const [chatFocusNonce, setChatFocusNonce] = useState(0);
+  const [importParsePrompt, setImportParsePrompt] = useState<{
+    paperId: string;
+    title: string;
+  } | null>(null);
   const [pendingChatRequest, setPendingChatRequest] = useState<{
     question: string;
     quote?: PaperChatQuote;
@@ -810,6 +815,20 @@ export const App: React.FC = () => {
     [isWide]
   );
 
+  const handleFocusPaperChat = useCallback(
+    (quote?: PaperChatQuote) => {
+      if (quote) setActiveReaderQuote(quote);
+      if (isWide) {
+        setSplitEnabled(true);
+        setSplitRightTab('chat');
+      } else {
+        setNarrowTab('chat');
+      }
+      setChatFocusNonce((n) => n + 1);
+    },
+    [isWide]
+  );
+
   const handleJumpHandled = useCallback((nonce: string) => {
     setJumpRequest((prev) => (prev?.nonce === nonce ? undefined : prev));
   }, []);
@@ -1340,6 +1359,8 @@ export const App: React.FC = () => {
               marks={marks}
               layout={layout}
               parseJob={parseJob}
+              hasParserToken={Boolean(settings?.parser?.hasAccessToken)}
+              justImported={importParsePrompt?.paperId === activePaper.paperId}
               bilibiliModel={
                 settings?.translation?.bilibiliModel || 'Index-Translate-35B-A3B'
               }
@@ -1373,11 +1394,23 @@ export const App: React.FC = () => {
               onPaperAttached={async (updated, msg) => {
                 await refreshBootstrap(true);
                 setActivePaperId(updated.paperId);
+                if (updated.hasPdf && !updated.hasLayout) {
+                  setImportParsePrompt({ paperId: updated.paperId, title: updated.title });
+                }
                 showToast(msg);
               }}
-              onStartParse={handleStartParse}
+              onStartParse={(force) => {
+                setImportParsePrompt(null);
+                void handleStartParse(force);
+              }}
+              onOpenParserSettings={() => {
+                setSettingsTab('services');
+                setShowSettings(true);
+              }}
+              onDismissImportPrompt={() => setImportParsePrompt(null)}
               onInsertToNotes={handleInsertToNotes}
               onActiveQuoteChange={setActiveReaderQuote}
+              onFocusPaperChat={handleFocusPaperChat}
               onAskPaperChat={handleAskPaperChat}
               onToast={showToast}
             />
@@ -1491,6 +1524,7 @@ export const App: React.FC = () => {
                       paper={activePaper}
                       currentPage={activeReaderPage}
                       activeQuote={activeReaderQuote}
+                      focusNonce={chatFocusNonce}
                       pendingRequest={pendingChatRequest}
                       onPendingRequestHandled={handlePendingChatHandled}
                       aiEngineSummary={aiEngineSummary}
@@ -1562,7 +1596,16 @@ export const App: React.FC = () => {
             setShowImport(false);
             await refreshBootstrap(true);
             openPaper(paper.paperId, 1);
-            showToast(message);
+            if (paper.hasPdf && !paper.hasLayout) {
+              setImportParsePrompt({ paperId: paper.paperId, title: paper.title });
+              if (!settings?.parser?.hasAccessToken) {
+                showToast(`${message} · 请先设置 PaddleOCR Key 并解析版面`);
+              } else {
+                showToast(`${message} · 请点击顶部「立即解析」完成版面解析`);
+              }
+            } else {
+              showToast(message);
+            }
           }}
         />
       )}

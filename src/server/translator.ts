@@ -1,7 +1,8 @@
-import type {
-  BilibiliTranslateModel,
-  TranslateResult,
-  TranslationConfig,
+import {
+  DEFAULT_MEDICAL_TRANSLATION_PROMPT,
+  type BilibiliTranslateModel,
+  type TranslateResult,
+  type TranslationConfig,
 } from '../shared/types.js';
 
 export const BILIBILI_TRANSLATE_ENDPOINT =
@@ -58,21 +59,31 @@ function cleanTranslatedTitle(raw: string): string {
 const TITLE_CONTEXT_MARKER = '__PAPER_TITLE__';
 export const OVERLAY_CONTEXT_MARKER = '__PDF_OVERLAY_BLOCK__';
 
-function buildAcademicPrompt(text: string, targetLang: string, context?: string): string {
-  const langName = targetLangDisplayName(targetLang);
+export function resolveActiveAcademicPrompt(config: TranslationConfig): string {
+  const custom = (config.customPrompt || '').trim();
+  return custom || DEFAULT_MEDICAL_TRANSLATION_PROMPT;
+}
+
+function buildAcademicPrompt(
+  text: string,
+  config: TranslationConfig,
+  context?: string
+): string {
+  const langName = targetLangDisplayName(config.targetLang);
+  const activePrompt = resolveActiveAcademicPrompt(config);
   if (context === TITLE_CONTEXT_MARKER) {
     return `Translate this academic paper title into a crisp, accurate, publication-grade ${langName} title. Preserve well-known model names, acronyms, and gene/protein symbols. Output ONLY the translated title with no quotes, markdown, or trailing period.\n\nTitle:\n${text}`;
   }
   if (context === OVERLAY_CONTEXT_MARKER) {
-    return `Translate the following scientific/biomedical paper block into concise, accurate, publication-grade ${langName} for in-place PDF layout overlay.\nRules:\n1. Preserve gene/protein symbols (e.g., chemerin, CMKLR1, IL-6, TNF-α), standard clinical/scientific acronyms (e.g., CAA, KD, IVIG, ROC, AUC), mathematical variables, and statistical notation (e.g., OR, HR, 95% CI, P < 0.001, n = 42) in their original form.\n2. Keep inline citation numbers (e.g., [12], [3-5]) intact.\n3. Do NOT add parenthetical English explanations that inflate text length. Output ONLY the translated text without commentary.\n\nBlock:\n${text}`;
+    return `Target language: ${langName} (for in-place PDF layout overlay; keep translation concise so it fits the original bounding box).\nTranslation instructions:\n${activePrompt}\n\nBlock:\n${text}`;
   }
   if (isShortTerm(text) && context?.trim()) {
     return `You are reading an academic paper. Translate ONLY the target word/term into concise, accurate ${langName} as used in the given context (give the most fitting contextual meaning, optionally 1-2 short synonyms separated by " / ", do NOT translate the whole context sentence).\n\nTarget term: ${text}\nContext sentence: ${context.trim().slice(0, 500)}`;
   }
   const ctxBlock = context?.trim()
-    ? `\n\nContext around the excerpt (for terminology disambiguation only, do not translate context):\n"""${context.trim().slice(0, 600)}"""`
-    : '';
-  return `Translate the following academic paper excerpt into accurate, natural ${langName}. Preserve mathematical notation, variable names, citations, and standard technical terminology. Output ONLY the translation without commentary.${ctxBlock}\n\nExcerpt:\n${text}`;
+    ? `\n\n[Surrounding Context — FOR DISAMBIGUATION ONLY; DO NOT TRANSLATE OR INCLUDE THIS IN YOUR OUTPUT]:\n"""${context.trim().slice(0, 750)}"""\n\nTranslate ONLY the target excerpt below:`
+    : '\n\nExcerpt:';
+  return `Target language: ${langName}.\nTranslation instructions:\n${activePrompt}${ctxBlock}\n${text}`;
 }
 
 async function translateBilibiliIndex(
@@ -83,6 +94,7 @@ async function translateBilibiliIndex(
 ): Promise<TranslateResult> {
   const model = overrideModel || config.bilibiliModel || 'Index-Translate-35B-A3B';
   const langName = targetLangDisplayName(config.targetLang);
+  const activePrompt = resolveActiveAcademicPrompt(config);
   const titleMode = context === TITLE_CONTEXT_MARKER;
   const overlayMode = context === OVERLAY_CONTEXT_MARKER;
   const shortTermMode =
@@ -90,16 +102,16 @@ async function translateBilibiliIndex(
   const systemMsg = titleMode
     ? `You are a professional academic translator. Translate the user's academic paper title into a crisp, natural, publication-grade ${langName} title. Preserve standard acronyms, model names, and gene/protein symbols. Output ONLY the translated title with no quotes or trailing period.`
     : overlayMode
-      ? `You are a senior biomedical and scientific academic translator. Translate the user input into concise, accurate, publication-grade ${langName} for in-place PDF bounding-box overlay. Keep gene/protein symbols (e.g. CMKLR1, IL-6), standard clinical/technical acronyms (e.g. CAA, KD, AUC), statistical expressions (95% CI, P < 0.001), mathematical variables, and citation brackets ([12]) in their original form. Never add extra parenthetical English glosses. Output ONLY the translation.`
+      ? `${activePrompt}\n\n[排版约束] 目标语言：${langName}。用于 PDF 原地覆盖排版，请保持精炼准确，严禁附加任何解释或括号英文注释，仅输出译文。`
       : shortTermMode
-      ? `You are a professional academic dictionary/translator. Translate ONLY the user's target word or short term into concise, accurate ${langName} based on its meaning in the provided sentence context. Output ONLY the concise translation of that word/term (e.g. "黏附；锚定"), NEVER translate the whole context sentence. Context: ${context!
-          .trim()
-          .slice(0, 420)}`
-      : context?.trim()
-        ? `You are a professional academic translator. Translate the user input into accurate, concise ${langName}. Preserve technical acronyms, gene/protein names, and mathematical notation. Output ONLY the translation. Context for disambiguation: ${context
+        ? `You are a professional academic dictionary/translator. Translate ONLY the user's target word or short term into concise, accurate ${langName} based on its meaning in the provided sentence context. Output ONLY the concise translation of that word/term (e.g. "黏附；锚定"), NEVER translate the whole context sentence. Context: ${context!
             .trim()
-            .slice(0, 400)}`
-        : `You are a professional academic translator. Translate the user input into accurate, concise ${langName}. Preserve technical acronyms, gene/protein names, and mathematical notation. Output ONLY the translation.`;
+            .slice(0, 420)}`
+        : context?.trim()
+          ? `${activePrompt}\n\n目标语言：${langName}。\n【前后句语境参考（仅供术语与指代消歧，严禁翻译或输出以下参考句）】\n${context
+              .trim()
+              .slice(0, 700)}\n\n请仅翻译用户提供的目标句本身，严禁将上述参考句内容写入译文。`
+          : `${activePrompt}\n\n目标语言：${langName}。仅输出译文。`;
 
   const res = await fetchWithTimeout(
     BILIBILI_TRANSLATE_ENDPOINT,
@@ -177,11 +189,11 @@ async function translateOpenAI(
         {
           role: 'system',
           content:
-            'You are a precise academic translator for computer science and scientific papers. Output only the translation.',
+            'You are a precise biomedical and scientific academic translator. Follow the user instructions strictly and output only the translation.',
         },
         {
           role: 'user',
-          content: buildAcademicPrompt(text, config.targetLang, context),
+          content: buildAcademicPrompt(text, config, context),
         },
       ],
     }),
@@ -233,11 +245,11 @@ async function translateOllama(
           {
             role: 'system',
             content:
-              'You are a precise academic translator for scientific papers. Output only the translation.',
+              'You are a precise biomedical and scientific academic translator. Follow the user instructions strictly and output only the translation.',
           },
           {
             role: 'user',
-            content: buildAcademicPrompt(text, config.targetLang, context),
+            content: buildAcademicPrompt(text, config, context),
           },
         ],
       }),

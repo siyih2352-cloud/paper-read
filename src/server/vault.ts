@@ -2,30 +2,31 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type {
-  DuplicateGroup,
-  DuplicateResolutionMode,
-  HighlightColor,
-  ImportResult,
-  JournalMetrics,
-  LinkedPaperBrief,
-  MarkKind,
-  MarkRect,
-  NoteDocument,
-  NoteKind,
-  PaperLayout,
-  PaperMark,
-  PaperOverlayBlock,
-  PaperOverlayDocument,
-  PaperOverlayTranslationEntry,
-  PaperRecord,
-  PaperRegion,
-  ReadingState,
-  RegionKind,
-  SearchHit,
-  TrashItem,
-  VaultNoteSummary,
-  WikilinkTarget,
+import {
+  OVERLAY_EXTRACTOR_VERSION,
+  type DuplicateGroup,
+  type DuplicateResolutionMode,
+  type HighlightColor,
+  type ImportResult,
+  type JournalMetrics,
+  type LinkedPaperBrief,
+  type MarkKind,
+  type MarkRect,
+  type NoteDocument,
+  type NoteKind,
+  type PaperLayout,
+  type PaperMark,
+  type PaperOverlayBlock,
+  type PaperOverlayDocument,
+  type PaperOverlayTranslationEntry,
+  type PaperRecord,
+  type PaperRegion,
+  type ReadingState,
+  type RegionKind,
+  type SearchHit,
+  type TrashItem,
+  type VaultNoteSummary,
+  type WikilinkTarget,
 } from '../shared/types.js';
 import {
   NOTE_KIND_META,
@@ -3234,9 +3235,13 @@ export class VaultEngine {
       ...(params.extraTranslations || {}),
     };
 
-    // If upgrading from 'local' layout to 'paddle' OCR layout, drop old local-bbox blocks
-    // while retaining translationMap so new OCR boxes reuse existing translations cleanly.
-    const layoutChanged = Boolean(existing && existing.layoutSource !== params.layoutSource);
+    // If upgrading layout source ('local' -> 'paddle') or extractor schema version (v1 -> v2),
+    // drop stale old blocks while retaining translationMap so unchanged body blocks reuse translations cleanly.
+    const layoutChanged = Boolean(
+      existing &&
+        (existing.layoutSource !== params.layoutSource ||
+          (existing.extractorVersion ?? 1) !== OVERLAY_EXTRACTOR_VERSION)
+    );
     const replacePageSet = new Set<number>(params.replacePages || []);
     const incomingById = new Map<string, PaperOverlayBlock>();
     for (const blk of params.blocks) {
@@ -3298,6 +3303,7 @@ export class VaultEngine {
 
     const doc: PaperOverlayDocument = {
       version: 1,
+      extractorVersion: OVERLAY_EXTRACTOR_VERSION,
       paperId: params.paperId,
       pdfSha256: paper.pdfSha256 || existing?.pdfSha256 || '',
       targetLang,

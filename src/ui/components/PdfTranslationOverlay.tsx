@@ -11,9 +11,59 @@ interface SampledBoxPalette {
 
 const DEFAULT_PALETTE: SampledBoxPalette = {
   bg: '#ffffff',
-  fg: '#111827',
+  fg: '#1f2937',
   isDarkBg: false,
 };
+
+const CAPTION_PREFIX_RE =
+  /^((?:扩展数据|补充|附)?[图表]\s*[S]?\d+[A-Za-z]?(?:\s*[-–—]\s*\d+)?\s*[.:：|—–-]?|(?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Fig(?:ure)?\.?|Table|Tab\.?|Scheme|Box)\s*[S]?\d+[A-Za-z]?(?:\s*[-–—]\s*\d+)?\s*[.:：|—–-]?)\s*/i;
+
+const STRUCTURED_LEAD_IN_RE =
+  /^((?:研究)?(?:背景|目的|方法|结果|结论|意义|亮点|设计|对象|局限性|发现|展望)|(?:对象|材料|患者)与方法|背景与目的|主要(?:结果|发现|结局)|次要结局|临床(?:意义|启示|背景|视角)|创新点|摘要|引言|讨论|统计(?:学)?分析|已知内容|新增发现|临床价值)\s*[：:]\s*/;
+
+function renderOverlayFormattedText(block: PaperOverlayBlock): React.ReactNode {
+  const text = block.translation || '';
+  if (!text) return null;
+
+  if (block.kind === 'caption') {
+    const m = CAPTION_PREFIX_RE.exec(text);
+    if (m && m[0].length < text.length) {
+      return (
+        <>
+          <strong className="overlay-caption-prefix">{m[0]}</strong>
+          {text.slice(m[0].length)}
+        </>
+      );
+    }
+    return text;
+  }
+
+  if (block.kind === 'paragraph') {
+    const m = STRUCTURED_LEAD_IN_RE.exec(text);
+    if (m && m[0].length < text.length) {
+      return (
+        <>
+          <strong className="overlay-lead-in">{m[0]}</strong>
+          {text.slice(m[0].length)}
+        </>
+      );
+    }
+  }
+
+  return text;
+}
+
+function resolveBlockInkColor(
+  palette: SampledBoxPalette,
+  block: PaperOverlayBlock
+): string {
+  if (palette.isDarkBg) {
+    return block.kind === 'caption' ? '#e2e8f0' : '#f8fafc';
+  }
+  if (block.kind === 'heading') return '#0f172a';
+  if (block.kind === 'caption') return '#334155';
+  return '#1f2937';
+}
 
 /**
  * Sample 16 perimeter pixels around `bbox` on the rendered PDF `<canvas>` so
@@ -90,17 +140,185 @@ export interface OverflowHoverPayload {
   palette: SampledBoxPalette;
 }
 
+export interface OverlaySentenceSelection {
+  block: PaperOverlayBlock;
+  sentenceText: string;
+  rects: MarkRect[];
+  anchorRect: DOMRect;
+}
+
+function getCaretOffsetInContainer(
+  container: HTMLElement,
+  clientX: number,
+  clientY: number
+): { text: string; offset: number; textNodes: Array<{ node: Text; start: number; end: number }> } | null {
+  const textNodes: Array<{ node: Text; start: number; end: number }> = [];
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let fullText = '';
+  let cur: Node | null;
+  while ((cur = walker.nextNode())) {
+    const t = cur as Text;
+    const parentEl = t.parentElement;
+    if (parentEl?.classList.contains('overlay-overflow-indicator')) continue;
+    const val = t.nodeValue || '';
+    if (!val) continue;
+    const start = fullText.length;
+    fullText += val;
+    textNodes.push({ node: t, start, end: fullText.length });
+  }
+  if (!fullText.trim() || textNodes.length === 0) return null;
+
+  let caretNode: Node | null = null;
+  let caretOffset = 0;
+
+  const docAny = document as unknown as {
+    caretRangeFromPoint?: (x: number, y: number) => Range | null;
+    caretPositionFromPoint?: (
+      x: number,
+      y: number
+    ) => { offsetNode: Node; offset: number } | null;
+  };
+  if (typeof docAny.caretRangeFromPoint === 'function') {
+    const r = docAny.caretRangeFromPoint(clientX, clientY);
+    if (r) {
+      caretNode = r.startContainer;
+      caretOffset = r.startOffset;
+    }
+  } else if (typeof docAny.caretPositionFromPoint === 'function') {
+    const pos = docAny.caretPositionFromPoint(clientX, clientY);
+    if (pos) {
+      caretNode = pos.offsetNode;
+      caretOffset = pos.offset;
+    }
+  }
+
+  let globalOffset = 0;
+  if (caretNode) {
+    const hit = textNodes.find((tn) => tn.node === caretNode);
+    if (hit) {
+      globalOffset = Math.min(hit.end, hit.start + caretOffset);
+    }
+  }
+  return { text: fullText, offset: globalOffset, textNodes };
+}
+
+function extractClickedOverlaySentence(
+  boxEl: HTMLElement,
+  block: PaperOverlayBlock,
+  clientX: number,
+  clientY: number
+): OverlaySentenceSelection {
+  const fallbackAnchor = boxEl.getBoundingClientRect();
+  const pageEl = boxEl.closest<HTMLElement>('.pdf-page-wrapper');
+  const pageRect = pageEl?.getBoundingClientRect();
+
+  const caretInfo = getCaretOffsetInContainer(boxEl, clientX, clientY);
+  if (!caretInfo || !pageRect || pageRect.width <= 0 || pageRect.height <= 0) {
+    return {
+      block,
+      sentenceText: block.translation,
+      rects: [block.bbox],
+      anchorRect: fallbackAnchor,
+    };
+  }
+
+  const { text, offset, textNodes } = caretInfo;
+  const isEndPunct = (ch: string) => /[。！？；!?;\n]/.test(ch);
+  const isClosingTrail = (ch: string) => /[”’"'）\)】\]\d\s\[\-–—,]/.test(ch);
+
+  // Walk backward to sentence start
+  let sStart = Math.max(0, Math.min(text.length - 1, offset));
+  if (sStart > 0 && isEndPunct(text[sStart])) {
+    sStart--;
+  }
+  while (sStart > 0 && !isEndPunct(text[sStart - 1])) {
+    sStart--;
+  }
+  while (sStart < text.length && /\s/.test(text[sStart])) {
+    sStart++;
+  }
+
+  // Walk forward to sentence end (including trailing punctuation & closing quotes/citations)
+  let sEnd = Math.max(sStart, offset);
+  while (sEnd < text.length && !isEndPunct(text[sEnd])) {
+    sEnd++;
+  }
+  if (sEnd < text.length && isEndPunct(text[sEnd])) {
+    sEnd++;
+    while (sEnd < text.length && isClosingTrail(text[sEnd])) {
+      if (text[sEnd] === '[') {
+        const closeIdx = text.indexOf(']', sEnd);
+        if (closeIdx !== -1 && closeIdx - sEnd <= 10) {
+          sEnd = closeIdx + 1;
+          continue;
+        }
+        break;
+      }
+      if (/\d/.test(text[sEnd])) break;
+      sEnd++;
+    }
+  }
+
+  const sentenceText = text.slice(sStart, sEnd).trim() || block.translation;
+
+  const findPoint = (idx: number): { node: Text; offset: number } => {
+    for (const tn of textNodes) {
+      if (idx >= tn.start && idx <= tn.end) {
+        return { node: tn.node, offset: idx - tn.start };
+      }
+    }
+    const last = textNodes[textNodes.length - 1];
+    return { node: last.node, offset: last.node.length };
+  };
+
+  try {
+    const startPt = findPoint(sStart);
+    const endPt = findPoint(sEnd);
+    const range = document.createRange();
+    range.setStart(startPt.node, startPt.offset);
+    range.setEnd(endPt.node, endPt.offset);
+
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 2 && r.height > 2
+    );
+    if (clientRects.length > 0) {
+      const rects: MarkRect[] = clientRects.map((r) => ({
+        x: Math.max(0, (r.left - pageRect.left) / pageRect.width),
+        y: Math.max(0, (r.top - pageRect.top) / pageRect.height),
+        w: Math.min(1, r.width / pageRect.width),
+        h: Math.min(1, r.height / pageRect.height),
+      }));
+      const anchorRect = range.getBoundingClientRect();
+      return {
+        block,
+        sentenceText,
+        rects,
+        anchorRect: anchorRect.width > 0 ? anchorRect : fallbackAnchor,
+      };
+    }
+  } catch {
+    // Fallback to whole block bbox
+  }
+
+  return {
+    block,
+    sentenceText,
+    rects: [block.bbox],
+    anchorRect: fallbackAnchor,
+  };
+}
+
 interface OverlayBlockItemProps {
   block: PaperOverlayBlock;
   palette: SampledBoxPalette;
   pageDims: { w: number; h: number };
   isActive: boolean;
-  onClickBlock: (block: PaperOverlayBlock, shiftKey: boolean) => void;
+  onSelectSentence: (selection: OverlaySentenceSelection) => void;
   onHoverOverflow: (payload: OverflowHoverPayload | null) => void;
 }
 
 const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
-  ({ block, palette, pageDims, isActive, onClickBlock, onHoverOverflow }) => {
+  ({ block, palette, pageDims, isActive, onSelectSentence, onHoverOverflow }) => {
     const boxRef = useRef<HTMLDivElement>(null);
     const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -110,6 +328,7 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
           bbox: block.bbox,
           avgLineHeight: block.avgLineHeight,
           kind: block.kind,
+          headingLevel: block.headingLevel,
           translationLength: block.translation.length,
           pageWidthPx: pageDims.w,
           pageHeightPx: pageDims.h,
@@ -118,6 +337,7 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
         block.bbox,
         block.avgLineHeight,
         block.kind,
+        block.headingLevel,
         block.translation.length,
         pageDims.w,
         pageDims.h,
@@ -207,25 +427,39 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
       }
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
-        // Allow user to freely drag-select & Cmd+C copy Chinese text without triggering dock jump
+        // Drag selection is handled by mouseup popover while preserving native Cmd+C copy
         return;
       }
-      onClickBlock(block, e.shiftKey);
+      if (!boxRef.current) return;
+      const picked = extractClickedOverlaySentence(
+        boxRef.current,
+        block,
+        e.clientX,
+        e.clientY
+      );
+      onSelectSentence(picked);
     };
+
+    const headingLevelClass =
+      block.kind === 'heading' ? ` heading-h${block.headingLevel || 2}` : '';
+    const boldBlockClass =
+      block.kind === 'paragraph' && block.isBold ? ' is-bold-block' : '';
+    const resolvedFg = resolveBlockInkColor(palette, block);
 
     return (
       <div
         ref={boxRef}
-        className={`overlay-block kind-${block.kind}${isActive ? ' active' : ''}${
-          isOverflowing ? ' has-overflow' : ''
-        }`}
+        data-overlay-block-id={block.id}
+        className={`overlay-block kind-${block.kind}${headingLevelClass}${boldBlockClass}${
+          isActive ? ' active' : ''
+        }${isOverflowing ? ' has-overflow' : ''}`}
         style={{
           left: `calc(${block.bbox.x * 100}% - 1.5px)`,
           top: `calc(${block.bbox.y * 100}% - 1px)`,
           width: `calc(${block.bbox.w * 100}% + 3px)`,
           height: `calc(${block.bbox.h * 100}% + 2px)`,
           backgroundColor: palette.bg,
-          color: palette.fg,
+          color: resolvedFg,
           fontSize: `${fontSize}px`,
           lineHeight,
         }}
@@ -236,10 +470,10 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
         title={
           isOverflowing
             ? undefined
-            : '单击在底部精读栏对照英文原文 / 加高亮 / 记笔记（按住 Option 键透视底下原英文）'
+            : '单击选中单句进行荧光笔高亮 / 问 AI / 记笔记（按住 Option 透视原英文）'
         }
       >
-        <span className="overlay-block-text">{block.translation}</span>
+        <span className="overlay-block-text">{renderOverlayFormattedText(block)}</span>
         {isOverflowing && (
           <span
             className="overlay-overflow-indicator"
@@ -264,7 +498,7 @@ export interface PdfTranslationOverlayProps {
   canvasReadyVersion: number;
   pageDims: { w: number; h: number };
   activeBlockId?: string;
-  onClickBlock: (block: PaperOverlayBlock, shiftKey: boolean) => void;
+  onSelectSentence: (selection: OverlaySentenceSelection) => void;
   onHoverOverflow: (payload: OverflowHoverPayload | null) => void;
 }
 
@@ -277,7 +511,7 @@ export const PdfTranslationOverlay: React.FC<PdfTranslationOverlayProps> = React
     canvasReadyVersion,
     pageDims,
     activeBlockId,
-    onClickBlock,
+    onSelectSentence,
     onHoverOverflow,
   }) => {
     const [palettesById, setPalettesById] = useState<Map<string, SampledBoxPalette>>(
@@ -318,7 +552,7 @@ export const PdfTranslationOverlay: React.FC<PdfTranslationOverlayProps> = React
             palette={palettesById.get(blk.id) || DEFAULT_PALETTE}
             pageDims={pageDims}
             isActive={activeBlockId === blk.id}
-            onClickBlock={onClickBlock}
+            onSelectSentence={onSelectSentence}
             onHoverOverflow={onHoverOverflow}
           />
         ))}

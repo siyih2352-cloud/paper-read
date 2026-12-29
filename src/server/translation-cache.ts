@@ -21,23 +21,33 @@ export function resolveEffectiveModelKey(
   config: TranslationConfig,
   overrideBilibiliModel?: BilibiliTranslateModel
 ): string {
-  if (overrideBilibiliModel) return `bilibili:${overrideBilibiliModel}`;
-  if (config.provider === 'bilibili') {
-    return `bilibili:${config.bilibiliModel || 'Index-Translate-35B-A3B'}`;
-  }
-  if (config.provider === 'openai') {
-    return `openai:${config.openai.model || 'gpt-4o-mini'}`;
-  }
-  if (config.provider === 'ollama') {
-    return `ollama:${config.ollama.model || 'local'}`;
-  }
-  if (config.provider === 'free') {
+  let baseKey: string;
+  if (overrideBilibiliModel) {
+    baseKey = `bilibili:${overrideBilibiliModel}`;
+  } else if (config.provider === 'bilibili') {
+    baseKey = `bilibili:${config.bilibiliModel || 'Index-Translate-35B-A3B'}`;
+  } else if (config.provider === 'openai') {
+    baseKey = `openai:${config.openai.model || 'gpt-4o-mini'}`;
+  } else if (config.provider === 'ollama') {
+    baseKey = `ollama:${config.ollama.model || 'local'}`;
+  } else if (config.provider === 'free') {
     return 'free:default';
+  } else if (config.openai.apiKey) {
+    baseKey = `openai:${config.openai.model || 'gpt-4o-mini'}`;
+  } else if (config.ollama.model) {
+    baseKey = `ollama:${config.ollama.model}`;
+  } else {
+    baseKey = `bilibili:${config.bilibiliModel || 'Index-Translate-35B-A3B'}`;
   }
-  // auto
-  if (config.openai.apiKey) return `openai:${config.openai.model || 'gpt-4o-mini'}`;
-  if (config.ollama.model) return `ollama:${config.ollama.model}`;
-  return `bilibili:${config.bilibiliModel || 'Index-Translate-35B-A3B'}`;
+
+  const customPrompt = (config.customPrompt || '').trim();
+  if (!customPrompt) return baseKey;
+  const promptHash = crypto
+    .createHash('sha256')
+    .update(customPrompt)
+    .digest('hex')
+    .slice(0, 8);
+  return `${baseKey}:p_${promptHash}`;
 }
 
 export function buildTranslationCacheKey(params: {

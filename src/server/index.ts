@@ -462,7 +462,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.18.0',
+    version: '1.19.0',
   });
 
   // ---- UI Resource ----
@@ -1856,12 +1856,18 @@ export function createPaperReadServer(options?: {
               logical_id: z.string().min(1),
               text: z.string().min(1),
               kind: z.enum(['heading', 'paragraph', 'caption']),
+              heading_level: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
+              is_bold: z.boolean().optional(),
               slices: z
                 .array(
                   z.object({
                     id: z.string().min(1),
                     page: z.number().int().min(1),
                     order: z.number().int().optional(),
+                    heading_level: z
+                      .union([z.literal(1), z.literal(2), z.literal(3)])
+                      .optional(),
+                    is_bold: z.boolean().optional(),
                     bbox: z.object({
                       x: z.number(),
                       y: z.number(),
@@ -1949,6 +1955,8 @@ export function createPaperReadServer(options?: {
               page: sl.page,
               order: sl.order,
               kind: item.kind,
+              headingLevel: sl.heading_level ?? item.heading_level,
+              isBold: sl.is_bold ?? item.is_bold,
               bbox: sl.bbox,
               avgLineHeight: sl.avg_line_height,
               sourceText: normSlice,
@@ -1970,6 +1978,8 @@ export function createPaperReadServer(options?: {
                 page: sl.page,
                 order: sl.order,
                 kind: item.kind,
+                headingLevel: sl.heading_level ?? item.heading_level,
+                isBold: sl.is_bold ?? item.is_bold,
                 bbox: sl.bbox,
                 avgLineHeight: sl.avg_line_height,
                 sourceText: normSlice,
@@ -2381,6 +2391,7 @@ export function createPaperReadServer(options?: {
             bilibiliModel: z
               .enum(['Index-Translate-2B', 'Index-Translate-9B', 'Index-Translate-35B-A3B'])
               .optional(),
+            customPrompt: z.string().max(4000).optional(),
             openai: z
               .object({
                 baseUrl: z.string().optional(),

@@ -175,31 +175,116 @@ interface IndexedTextNode {
   cy: number;
 }
 
-function mergeLineRects(rects: MarkRect[]): MarkRect[] {
-  if (rects.length <= 1) return rects;
-  const sorted = [...rects].sort((a, b) =>
-    Math.abs(a.y - b.y) > 0.007 ? a.y - b.y : a.x - b.x
-  );
-  const merged: MarkRect[] = [];
-  for (const r of sorted) {
-    const last = merged[merged.length - 1];
-    if (
-      last &&
-      Math.abs(last.y - r.y) <= Math.max(0.008, last.h * 0.55) &&
-      r.x <= last.x + last.w + 0.025
-    ) {
-      const x2 = Math.max(last.x + last.w, r.x + r.w);
-      const y1 = Math.min(last.y, r.y);
-      const y2 = Math.max(last.y + last.h, r.y + r.h);
-      last.x = Math.min(last.x, r.x);
-      last.y = y1;
-      last.w = x2 - last.x;
-      last.h = y2 - y1;
+/**
+ * Merge same-line character/span boxes cleanly, clamp stray PDF font-metric outliers
+ * inside optional `clampBbox`, and trim vertical seam overlaps between adjacent lines
+ * so highlights never produce uneven double-painted gray stripes.
+ */
+export function normalizeLineRects(
+  rects: MarkRect[],
+  clampBbox?: MarkRect
+): MarkRect[] {
+  if (rects.length === 0) return [];
+
+  const filtered: MarkRect[] = [];
+  for (const r of rects) {
+    if (r.w <= 0.0005 || r.h <= 0.0005) continue;
+    if (clampBbox) {
+      const cx = r.x + r.w / 2;
+      const cy = r.y + r.h / 2;
+      const padX = 0.008;
+      const padY = 0.008;
+      if (
+        cx < clampBbox.x - padX ||
+        cx > clampBbox.x + clampBbox.w + padX ||
+        cy < clampBbox.y - padY ||
+        cy > clampBbox.y + clampBbox.h + padY
+      ) {
+        continue;
+      }
+      const x1 = Math.max(clampBbox.x - 0.003, r.x);
+      const y1 = Math.max(clampBbox.y - 0.003, r.y);
+      const x2 = Math.min(clampBbox.x + clampBbox.w + 0.003, r.x + r.w);
+      const y2 = Math.min(clampBbox.y + clampBbox.h + 0.003, r.y + r.h);
+      if (x2 <= x1 || y2 <= y1) continue;
+      filtered.push({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
     } else {
-      merged.push({ ...r });
+      filtered.push({ ...r });
     }
   }
+
+  if (filtered.length <= 1) return filtered;
+
+  // Cluster by visual line center (cy) first so superscripts/italics on the same line stay unified
+  const heights = filtered.map((r) => r.h).sort((a, b) => a - b);
+  const medH = heights[Math.floor(heights.length / 2)] || 0.012;
+  const lineTol = Math.max(0.005, medH * 0.62);
+
+  const byY = [...filtered].sort((a, b) => a.y + a.h / 2 - (b.y + b.h / 2));
+  const rowGroups: Array<{ cy: number; items: MarkRect[] }> = [];
+  for (const r of byY) {
+    const cy = r.y + r.h / 2;
+    let placed = false;
+    for (let i = rowGroups.length - 1; i >= Math.max(0, rowGroups.length - 3); i--) {
+      if (Math.abs(cy - rowGroups[i].cy) <= lineTol) {
+        rowGroups[i].items.push(r);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      rowGroups.push({ cy, items: [r] });
+    }
+  }
+
+  const merged: MarkRect[] = [];
+  for (const grp of rowGroups) {
+    grp.items.sort((a, b) => a.x - b.x);
+    for (const r of grp.items) {
+      const last = merged[merged.length - 1];
+      const sameRow =
+        last && Math.abs(last.y + last.h / 2 - (r.y + r.h / 2)) <= lineTol;
+      if (sameRow && r.x <= last.x + last.w + 0.038) {
+        const x1 = Math.min(last.x, r.x);
+        const y1 = Math.min(last.y, r.y);
+        const x2 = Math.max(last.x + last.w, r.x + r.w);
+        const y2 = Math.max(last.y + last.h, r.y + r.h);
+        last.x = x1;
+        last.y = y1;
+        last.w = x2 - x1;
+        last.h = y2 - y1;
+      } else {
+        merged.push({ ...r });
+      }
+    }
+  }
+
+  // Trim any vertical overlap between consecutive lines cleanly at their midpoint
+  merged.sort((a, b) => (Math.abs(a.y - b.y) > 0.002 ? a.y - b.y : a.x - b.x));
+  for (let i = 1; i < merged.length; i++) {
+    const prev = merged[i - 1];
+    const cur = merged[i];
+    const horizOverlap =
+      Math.min(prev.x + prev.w, cur.x + cur.w) - Math.max(prev.x, cur.x);
+    if (horizOverlap <= 0) continue;
+    const prevBottom = prev.y + prev.h;
+    if (prevBottom > cur.y) {
+      const mid = (prevBottom + cur.y) / 2;
+      const halfGap = 0.0005;
+      const nextPrevH = Math.max(0.002, mid - halfGap - prev.y);
+      const nextCurY = Math.min(cur.y + cur.h - 0.002, mid + halfGap);
+      const nextCurH = Math.max(0.002, cur.y + cur.h - nextCurY);
+      prev.h = nextPrevH;
+      cur.y = nextCurY;
+      cur.h = nextCurH;
+    }
+  }
+
   return merged;
+}
+
+function mergeLineRects(rects: MarkRect[], clampBbox?: MarkRect): MarkRect[] {
+  return normalizeLineRects(rects, clampBbox);
 }
 
 function getCaretPositionFromPoint(
@@ -246,7 +331,8 @@ function computeRangeRectsForSentence(
   indexed: IndexedTextNode[],
   sentStart: number,
   sentEnd: number,
-  pageRect: DOMRect
+  pageRect: DOMRect,
+  clampBbox?: MarkRect
 ): MarkRect[] {
   const rawRects: MarkRect[] = [];
 
@@ -276,7 +362,7 @@ function computeRangeRectsForSentence(
     }
   }
 
-  return mergeLineRects(rawRects);
+  return normalizeLineRects(rawRects, clampBbox);
 }
 
 /**
@@ -311,7 +397,7 @@ export function extractClickedSentenceGroup(params: {
     cy: number;
   }> = [];
 
-  const pad = 0.012;
+  const pad = 0.005;
   const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT);
   let curNode: Node | null;
   while ((curNode = walker.nextNode())) {
@@ -334,14 +420,23 @@ export function extractClickedSentenceGroup(params: {
 
     if (region) {
       const b = region.bbox;
+      const ix =
+        Math.min(nr.x + nr.w, b.x + b.w + pad) - Math.max(nr.x, b.x - pad);
+      const iy =
+        Math.min(nr.y + nr.h, b.y + b.h + pad) - Math.max(nr.y, b.y - pad);
+      const spanArea = Math.max(1e-7, nr.w * nr.h);
+      const overlapRatio = ix > 0 && iy > 0 ? (ix * iy) / spanArea : 0;
       if (
-        cx < b.x - pad ||
-        cx > b.x + b.w + pad ||
-        cy < b.y - pad ||
-        cy > b.y + b.h + pad
+        overlapRatio < 0.45 &&
+        (cx < b.x - pad ||
+          cx > b.x + b.w + pad ||
+          cy < b.y - pad ||
+          cy > b.y + b.h + pad)
       ) {
         continue;
       }
+      // Reject wide spans that cross into an adjacent column far outside region.bbox
+      if (overlapRatio < 0.35) continue;
     } else {
       const clickColRight = clickNx >= 0.5;
       if (nr.w < 0.48 && (cx >= 0.5) !== clickColRight) continue;
@@ -416,7 +511,9 @@ export function extractClickedSentenceGroup(params: {
     });
   }
 
-  // 1. Determine EXACT clicked character offset via document.caretRangeFromPoint
+  // 1. Determine clicked character offset via document.caretRangeFromPoint ONLY when its
+  // geometric box genuinely matches (clickNx, clickNy) — prevents Chromium caret snap-jumps
+  // to distant lines or adjacent columns when clicking inter-line gaps.
   let clickCharPos = -1;
   const caret = getCaretPositionFromPoint(clientX, clientY);
   if (caret) {
@@ -424,25 +521,44 @@ export function extractClickedSentenceGroup(params: {
       (it) => it.node === caret.node || it.node.parentElement === caret.node
     );
     if (matched) {
-      const clampedOffset = Math.max(0, Math.min(matched.rawLength, caret.offset));
-      clickCharPos = matched.start + clampedOffset;
+      const dx = Math.max(
+        0,
+        matched.rect.x - clickNx,
+        clickNx - (matched.rect.x + matched.rect.w)
+      );
+      const dy = Math.max(
+        0,
+        matched.rect.y - clickNy,
+        clickNy - (matched.rect.y + matched.rect.h)
+      );
+      if (dx <= 0.022 && dy <= Math.max(0.012, medH * 0.95)) {
+        const clampedOffset = Math.max(0, Math.min(matched.rawLength, caret.offset));
+        clickCharPos = matched.start + clampedOffset;
+      }
     }
   }
 
-  // 2. Fallback: geometric hit-test + horizontal ratio interpolation inside closest span
+  // 2. Precision line-first geometric hit-test: lock onto the exact visual line under clickNy
+  // before choosing the nearest span along X, eliminating vertical/cross-line jump bugs.
   if (clickCharPos === -1) {
+    const yTol = Math.max(0.01, medH * 0.85);
+    const sameLineCandidates = indexed.filter(
+      (it) => clickNy >= it.rect.y - yTol && clickNy <= it.rect.y + it.rect.h + yTol
+    );
+    const pool = sameLineCandidates.length > 0 ? sameLineCandidates : indexed;
+
     let bestItem: IndexedTextNode | null = null;
     let bestDist = Infinity;
-    for (const it of indexed) {
+    for (const it of pool) {
       const dx = Math.max(0, it.rect.x - clickNx, clickNx - (it.rect.x + it.rect.w));
       const dy = Math.max(0, it.rect.y - clickNy, clickNy - (it.rect.y + it.rect.h));
-      const d = Math.hypot(dx, dy * 1.8);
+      const d = Math.hypot(dx, dy * 3.2);
       if (d < bestDist) {
         bestDist = d;
         bestItem = it;
       }
     }
-    if (!bestItem || bestDist > 0.04) return null;
+    if (!bestItem || bestDist > Math.max(0.032, medH * 2.2)) return null;
     const ratio =
       bestItem.rect.w > 0
         ? Math.max(0, Math.min(1, (clickNx - bestItem.rect.x) / bestItem.rect.w))
@@ -470,9 +586,15 @@ export function extractClickedSentenceGroup(params: {
     });
   }
 
-  // Precompute all sentences in this region so ↑/↓ stepping is instantaneous!
+  // Precompute all sentences in this region so stepping is instantaneous and clamped inside region
   const items: SentenceSelectionItem[] = sentences.map((s, idx) => {
-    const rects = computeRangeRectsForSentence(indexed, s.start, s.end, pageRect);
+    const rects = computeRangeRectsForSentence(
+      indexed,
+      s.start,
+      s.end,
+      pageRect,
+      region?.bbox
+    );
     // Clean line-break hyphens like "mech-\nanism" -> "mechanism"
     let cleanText = s.text
       .replace(/([a-zA-Z])-\s+([a-z])/g, '$1$2')

@@ -1,9 +1,15 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
-import type { MarkRect, PaperOverlayBlock } from '../../shared/types';
-import { estimateInitialOverlayTypography } from '../../shared/overlay-layout';
+import type { MarkRect, OverlayFontFamily, PaperOverlayBlock } from '../../shared/types';
+import {
+  computeUniformBodyLineHeight,
+  estimateInitialOverlayTypography,
+  resolveOverlayFontStack,
+} from '../../shared/overlay-layout';
+import { findWordSpanAtOffset, normalizeLineRects } from '../lib/sentence';
 
 export type ResolvedPaperTheme = 'white' | 'beige' | 'green' | 'dark';
+export type OverlayClickMode = 'word' | 'sentence' | 'paragraph' | 'off';
 
 interface SampledBoxPalette {
   bg: string;
@@ -208,12 +214,17 @@ export interface OverlaySentenceSelection {
   anchorRect: DOMRect;
 }
 
-function getCaretOffsetInContainer(
-  container: HTMLElement,
-  clientX: number,
-  clientY: number
-): { text: string; offset: number; textNodes: Array<{ node: Text; start: number; end: number }> } | null {
-  const textNodes: Array<{ node: Text; start: number; end: number }> = [];
+interface IndexedOverlayTextNode {
+  node: Text;
+  start: number;
+  end: number;
+}
+
+function collectOverlayTextNodes(container: HTMLElement): {
+  text: string;
+  textNodes: IndexedOverlayTextNode[];
+} | null {
+  const textNodes: IndexedOverlayTextNode[] = [];
   const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
   let fullText = '';
   let cur: Node | null;
@@ -228,6 +239,46 @@ function getCaretOffsetInContainer(
     textNodes.push({ node: t, start, end: fullText.length });
   }
   if (!fullText.trim() || textNodes.length === 0) return null;
+  return { text: fullText, textNodes };
+}
+
+function getCharRectAtOffset(
+  textNodes: IndexedOverlayTextNode[],
+  globalIdx: number
+): DOMRect | null {
+  if (textNodes.length === 0) return null;
+  const maxLen = textNodes[textNodes.length - 1].end;
+  const idx = Math.max(0, Math.min(maxLen - 1, globalIdx));
+  for (const tn of textNodes) {
+    if (idx >= tn.start && idx < tn.end) {
+      try {
+        const range = document.createRange();
+        const local = idx - tn.start;
+        range.setStart(tn.node, local);
+        range.setEnd(tn.node, Math.min(tn.node.length, local + 1));
+        const r = range.getBoundingClientRect();
+        if (r.width > 0 || r.height > 0) return r;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the exact character offset under (clientX, clientY) inside an overlay block,
+ * rejecting bogus Chromium caret jumps (e.g. Element nodes defaulting to offset 0 or
+ * snapping to the first line) and falling back to an exact geometric character scan.
+ */
+function getCaretOffsetInContainer(
+  container: HTMLElement,
+  clientX: number,
+  clientY: number
+): { text: string; offset: number; textNodes: IndexedOverlayTextNode[] } | null {
+  const collected = collectOverlayTextNodes(container);
+  if (!collected) return null;
+  const { text, textNodes } = collected;
 
   let caretNode: Node | null = null;
   let caretOffset = 0;
@@ -253,28 +304,135 @@ function getCaretOffsetInContainer(
     }
   }
 
-  let globalOffset = 0;
-  if (caretNode) {
-    const hit = textNodes.find((tn) => tn.node === caretNode);
-    if (hit) {
-      globalOffset = Math.min(hit.end, hit.start + caretOffset);
+  // Resolve Element caretNode into a concrete child Text node if possible
+  if (caretNode && caretNode.nodeType === Node.ELEMENT_NODE && container.contains(caretNode)) {
+    const el = caretNode as HTMLElement;
+    const child = el.childNodes[Math.min(caretOffset, Math.max(0, el.childNodes.length - 1))];
+    if (child && child.nodeType === Node.TEXT_NODE) {
+      caretNode = child;
+      caretOffset = 0;
+    } else if (child) {
+      const subWalker = document.createTreeWalker(child, NodeFilter.SHOW_TEXT);
+      const firstTxt = subWalker.nextNode();
+      if (firstTxt) {
+        caretNode = firstTxt;
+        caretOffset = 0;
+      }
     }
   }
-  return { text: fullText, offset: globalOffset, textNodes };
+
+  // Validate caret hit geometrically against (clientX, clientY)
+  if (caretNode && caretNode.nodeType === Node.TEXT_NODE) {
+    const hit = textNodes.find((tn) => tn.node === caretNode);
+    if (hit) {
+      const candidate = Math.max(
+        hit.start,
+        Math.min(hit.end - 1, hit.start + Math.min(caretOffset, Math.max(0, hit.node.length - 1)))
+      );
+      const cr = getCharRectAtOffset(textNodes, candidate);
+      if (
+        cr &&
+        clientX >= cr.left - 24 &&
+        clientX <= cr.right + 24 &&
+        clientY >= cr.top - 16 &&
+        clientY <= cr.bottom + 16
+      ) {
+        return { text, offset: candidate, textNodes };
+      }
+    }
+  }
+
+  // Precision geometric fallback: scan characters by line/rect distance
+  let bestIdx = -1;
+  let bestDist = Infinity;
+  const totalLen = text.length;
+  // Coarse stride for very long blocks, then refine locally
+  const step = totalLen > 240 ? 4 : 1;
+  for (let i = 0; i < totalLen; i += step) {
+    const cr = getCharRectAtOffset(textNodes, i);
+    if (!cr) continue;
+    const dx = Math.max(0, cr.left - clientX, clientX - cr.right);
+    const dy = Math.max(0, cr.top - clientY, clientY - cr.bottom);
+    const d = Math.hypot(dx, dy * 3.0);
+    if (d < bestDist) {
+      bestDist = d;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx >= 0 && step > 1) {
+    const lo = Math.max(0, bestIdx - step);
+    const hi = Math.min(totalLen - 1, bestIdx + step);
+    for (let i = lo; i <= hi; i++) {
+      const cr = getCharRectAtOffset(textNodes, i);
+      if (!cr) continue;
+      const dx = Math.max(0, cr.left - clientX, clientX - cr.right);
+      const dy = Math.max(0, cr.top - clientY, clientY - cr.bottom);
+      const d = Math.hypot(dx, dy * 3.0);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+  }
+
+  if (bestIdx < 0 || bestDist > 26) return null;
+  return { text, offset: bestIdx, textNodes };
 }
 
-function extractClickedOverlaySentence(
+function buildOverlayRangeRects(
+  textNodes: IndexedOverlayTextNode[],
+  sStart: number,
+  sEnd: number,
+  pageRect: DOMRect,
+  clampBbox: MarkRect
+): { rects: MarkRect[]; anchorRect: DOMRect } | null {
+  const findPoint = (idx: number): { node: Text; offset: number } => {
+    for (const tn of textNodes) {
+      if (idx >= tn.start && idx <= tn.end) {
+        return { node: tn.node, offset: idx - tn.start };
+      }
+    }
+    const last = textNodes[textNodes.length - 1];
+    return { node: last.node, offset: last.node.length };
+  };
+
+  try {
+    const startPt = findPoint(sStart);
+    const endPt = findPoint(sEnd);
+    const range = document.createRange();
+    range.setStart(startPt.node, startPt.offset);
+    range.setEnd(endPt.node, endPt.offset);
+
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 1.5 && r.height > 1.5
+    );
+    if (clientRects.length === 0) return null;
+    const rawRects: MarkRect[] = clientRects.map((r) => ({
+      x: Math.max(0, (r.left - pageRect.left) / pageRect.width),
+      y: Math.max(0, (r.top - pageRect.top) / pageRect.height),
+      w: Math.min(1, r.width / pageRect.width),
+      h: Math.min(1, r.height / pageRect.height),
+    }));
+    const rects = normalizeLineRects(rawRects, clampBbox);
+    if (rects.length === 0) return null;
+    const anchorRect = range.getBoundingClientRect();
+    return { rects, anchorRect };
+  } catch {
+    return null;
+  }
+}
+
+function extractOverlayTargetAtPoint(
   boxEl: HTMLElement,
   block: PaperOverlayBlock,
+  mode: OverlayClickMode,
   clientX: number,
   clientY: number
-): OverlaySentenceSelection {
+): OverlaySentenceSelection | null {
+  if (mode === 'off') return null;
   const fallbackAnchor = boxEl.getBoundingClientRect();
-  const pageEl = boxEl.closest<HTMLElement>('.pdf-page-wrapper');
-  const pageRect = pageEl?.getBoundingClientRect();
 
-  const caretInfo = getCaretOffsetInContainer(boxEl, clientX, clientY);
-  if (!caretInfo || !pageRect || pageRect.width <= 0 || pageRect.height <= 0) {
+  if (mode === 'paragraph') {
     return {
       block,
       sentenceText: block.translation,
@@ -283,11 +441,38 @@ function extractClickedOverlaySentence(
     };
   }
 
+  const pageEl = boxEl.closest<HTMLElement>('.pdf-page-wrapper');
+  const pageRect = pageEl?.getBoundingClientRect();
+  const caretInfo = getCaretOffsetInContainer(boxEl, clientX, clientY);
+  if (!caretInfo || !pageRect || pageRect.width <= 0 || pageRect.height <= 0) {
+    return null;
+  }
+
   const { text, offset, textNodes } = caretInfo;
+
+  if (mode === 'word') {
+    const wordSpan = findWordSpanAtOffset(text, offset);
+    if (!wordSpan) return null;
+    const rangeRes = buildOverlayRangeRects(
+      textNodes,
+      wordSpan.start,
+      wordSpan.end,
+      pageRect,
+      block.bbox
+    );
+    if (!rangeRes) return null;
+    return {
+      block,
+      sentenceText: wordSpan.word,
+      rects: rangeRes.rects,
+      anchorRect: rangeRes.anchorRect.width > 0 ? rangeRes.anchorRect : fallbackAnchor,
+    };
+  }
+
+  // mode === 'sentence'
   const isEndPunct = (ch: string) => /[。！？；!?;\n]/.test(ch);
   const isClosingTrail = (ch: string) => /[”’"'）\)】\]\d\s\[\-–—,]/.test(ch);
 
-  // Walk backward to sentence start
   let sStart = Math.max(0, Math.min(text.length - 1, offset));
   if (sStart > 0 && isEndPunct(text[sStart])) {
     sStart--;
@@ -299,7 +484,6 @@ function extractClickedOverlaySentence(
     sStart++;
   }
 
-  // Walk forward to sentence end (including trailing punctuation & closing quotes/citations)
   let sEnd = Math.max(sStart, offset);
   while (sEnd < text.length && !isEndPunct(text[sEnd])) {
     sEnd++;
@@ -320,52 +504,29 @@ function extractClickedOverlaySentence(
     }
   }
 
-  const sentenceText = text.slice(sStart, sEnd).trim() || block.translation;
+  const sentenceText = text.slice(sStart, sEnd).trim();
+  if (!sentenceText) return null;
 
-  const findPoint = (idx: number): { node: Text; offset: number } => {
-    for (const tn of textNodes) {
-      if (idx >= tn.start && idx <= tn.end) {
-        return { node: tn.node, offset: idx - tn.start };
-      }
-    }
-    const last = textNodes[textNodes.length - 1];
-    return { node: last.node, offset: last.node.length };
-  };
-
-  try {
-    const startPt = findPoint(sStart);
-    const endPt = findPoint(sEnd);
-    const range = document.createRange();
-    range.setStart(startPt.node, startPt.offset);
-    range.setEnd(endPt.node, endPt.offset);
-
-    const clientRects = Array.from(range.getClientRects()).filter(
-      (r) => r.width > 2 && r.height > 2
-    );
-    if (clientRects.length > 0) {
-      const rects: MarkRect[] = clientRects.map((r) => ({
-        x: Math.max(0, (r.left - pageRect.left) / pageRect.width),
-        y: Math.max(0, (r.top - pageRect.top) / pageRect.height),
-        w: Math.min(1, r.width / pageRect.width),
-        h: Math.min(1, r.height / pageRect.height),
-      }));
-      const anchorRect = range.getBoundingClientRect();
-      return {
-        block,
-        sentenceText,
-        rects,
-        anchorRect: anchorRect.width > 0 ? anchorRect : fallbackAnchor,
-      };
-    }
-  } catch {
-    // Fallback to whole block bbox
+  const rangeRes = buildOverlayRangeRects(
+    textNodes,
+    sStart,
+    sEnd,
+    pageRect,
+    block.bbox
+  );
+  if (!rangeRes) {
+    return {
+      block,
+      sentenceText,
+      rects: [block.bbox],
+      anchorRect: fallbackAnchor,
+    };
   }
-
   return {
     block,
     sentenceText,
-    rects: [block.bbox],
-    anchorRect: fallbackAnchor,
+    rects: rangeRes.rects,
+    anchorRect: rangeRes.anchorRect.width > 0 ? rangeRes.anchorRect : fallbackAnchor,
   };
 }
 
@@ -373,21 +534,48 @@ interface OverlayBlockItemProps {
   block: PaperOverlayBlock;
   palette: SampledBoxPalette;
   pageDims: { w: number; h: number };
+  unifiedBodyLineHeight: number;
+  fontScale: number;
+  clickMode: OverlayClickMode;
   isActive: boolean;
   onSelectSentence: (selection: OverlaySentenceSelection) => void;
+  onHoverRects?: (rects: MarkRect[]) => void;
   onHoverOverflow: (payload: OverflowHoverPayload | null) => void;
 }
 
 const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
-  ({ block, palette, pageDims, isActive, onSelectSentence, onHoverOverflow }) => {
+  ({
+    block,
+    palette,
+    pageDims,
+    unifiedBodyLineHeight,
+    fontScale,
+    clickMode,
+    isActive,
+    onSelectSentence,
+    onHoverRects,
+    onHoverOverflow,
+  }) => {
     const boxRef = useRef<HTMLDivElement>(null);
     const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
+    const hoverRafRef = useRef<number | null>(null);
+    const hoverCoordsRef = useRef<{ x: number; y: number } | null>(null);
+
+    useEffect(() => {
+      return () => {
+        if (hoverRafRef.current !== null) {
+          cancelAnimationFrame(hoverRafRef.current);
+        }
+      };
+    }, []);
 
     const initialFit = useMemo(
       () =>
         estimateInitialOverlayTypography({
           bbox: block.bbox,
           avgLineHeight: block.avgLineHeight,
+          unifiedBodyLineHeight,
+          fontScale,
           kind: block.kind,
           headingLevel: block.headingLevel,
           translationLength: block.translation.length,
@@ -397,6 +585,8 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
       [
         block.bbox,
         block.avgLineHeight,
+        unifiedBodyLineHeight,
+        fontScale,
         block.kind,
         block.headingLevel,
         block.translation.length,
@@ -421,7 +611,10 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
       pageDims.h,
     ]);
 
-    // Stage-2 micro-fit against real DOM scrollHeight (down to 82% readable floor)
+    // Stage-2 uniform-font overflow guardrail:
+    // 1) Never alter normal blocks — keep uniform body font size 100% locked.
+    // 2) If a dense block overflows, tighten lineHeight first (1.38 -> 1.28 -> 1.20 -> 1.16).
+    // 3) ONLY if still overflowing by > 20%, gently trim fontSize by at most 10% (minFontSizePx).
     useLayoutEffect(() => {
       const el = boxRef.current;
       if (!el) return;
@@ -432,23 +625,31 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
         return;
       }
 
-      if (lineHeight > 1.23) {
-        setLineHeight(1.22);
+      if (lineHeight > 1.29) {
+        setLineHeight(1.28);
+        return;
+      }
+      if (lineHeight > 1.21) {
+        setLineHeight(1.2);
+        return;
+      }
+      if (lineHeight > 1.17) {
+        setLineHeight(1.16);
         return;
       }
 
-      if (fontSize > initialFit.minFontSizePx + 0.25) {
-        const ratio = Math.sqrt(clientH / Math.max(1, scrollH)) * 0.97;
+      // Only shrink font (up to 10% max) when overflow exceeds 20% even at tightest line-height
+      if (scrollH > clientH * 1.2 && fontSize > initialFit.minFontSizePx + 0.15) {
+        const ratio = Math.sqrt(clientH / Math.max(1, scrollH)) * 0.98;
         const nextFont = Number(
           Math.max(initialFit.minFontSizePx, fontSize * ratio).toFixed(2)
         );
-        if (nextFont < fontSize - 0.15) {
+        if (nextFont < fontSize - 0.1) {
           setFontSize(nextFont);
           return;
         }
       }
 
-      // Still slightly taller at 82% floor -> clamp cleanly and enable hover card expansion
       if (!isOverflowing) {
         setIsOverflowing(true);
       }
@@ -471,7 +672,30 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
       });
     };
 
+    const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.buttons !== 0) return;
+      if (clickMode === 'off' || clickMode === 'paragraph') {
+        return;
+      }
+      hoverCoordsRef.current = { x: e.clientX, y: e.clientY };
+      if (hoverRafRef.current !== null) return;
+      hoverRafRef.current = requestAnimationFrame(() => {
+        hoverRafRef.current = null;
+        const coords = hoverCoordsRef.current;
+        const el = boxRef.current;
+        if (!coords || !el) return;
+        const hit = extractOverlayTargetAtPoint(el, block, clickMode, coords.x, coords.y);
+        onHoverRects?.(hit ? hit.rects : []);
+      });
+    };
+
     const handleMouseLeave = () => {
+      hoverCoordsRef.current = null;
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+        hoverRafRef.current = null;
+      }
+      onHoverRects?.([]);
       if (!isOverflowing) return;
       onHoverOverflow(null);
     };
@@ -481,6 +705,7 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
     };
 
     const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (clickMode === 'off') return;
       e.stopPropagation();
       const down = pointerDownRef.current;
       if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) {
@@ -492,13 +717,17 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
         return;
       }
       if (!boxRef.current) return;
-      const picked = extractClickedOverlaySentence(
+      const picked = extractOverlayTargetAtPoint(
         boxRef.current,
         block,
+        clickMode,
         e.clientX,
         e.clientY
       );
-      onSelectSentence(picked);
+      if (picked) {
+        onHoverRects?.([]);
+        onSelectSentence(picked);
+      }
     };
 
     const headingLevelClass =
@@ -511,8 +740,8 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
       <div
         ref={boxRef}
         data-overlay-block-id={block.id}
-        className={`overlay-block kind-${block.kind}${headingLevelClass}${boldBlockClass}${
-          isActive ? ' active' : ''
+        className={`overlay-block kind-${block.kind}${headingLevelClass}${boldBlockClass} mode-${clickMode}${
+          isActive && clickMode === 'paragraph' ? ' active' : ''
         }${isOverflowing ? ' has-overflow' : ''}`}
         style={{
           left: `calc(${block.bbox.x * 100}% - 1.5px)`,
@@ -525,13 +754,18 @@ const OverlayBlockItem: React.FC<OverlayBlockItemProps> = React.memo(
           lineHeight,
         }}
         onMouseEnter={handleMouseEnter}
+        onMouseMove={handleMouseMove}
         onMouseLeave={handleMouseLeave}
         onMouseDown={handleMouseDown}
         onClick={handleClick}
         title={
-          isOverflowing
+          isOverflowing || clickMode === 'off'
             ? undefined
-            : '单击选中单句进行荧光笔高亮 / 问 AI / 记笔记（按住 Option 透视原英文）'
+            : clickMode === 'paragraph'
+              ? '单击选中整段进行高亮 / 问 AI / 记笔记（按住 Option 透视原英文）'
+              : clickMode === 'word'
+                ? '单击选词进行高亮 / 问 AI / 记笔记（按住 Option 透视原英文）'
+                : '单击选句进行高亮 / 问 AI / 记笔记（按住 Option 透视原英文）'
         }
       >
         <span className="overlay-block-text">{renderOverlayFormattedText(block)}</span>
@@ -556,11 +790,16 @@ export interface PdfTranslationOverlayProps {
   isTranslatingPage: boolean;
   peekingOriginal: boolean;
   paperTheme?: ResolvedPaperTheme;
+  clickMode?: OverlayClickMode;
+  documentBodyLineHeight?: number;
+  overlayFontFamily?: OverlayFontFamily;
+  overlayFontScale?: number;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   canvasReadyVersion: number;
   pageDims: { w: number; h: number };
   activeBlockId?: string;
   onSelectSentence: (selection: OverlaySentenceSelection) => void;
+  onHoverRects?: (rects: MarkRect[]) => void;
   onHoverOverflow: (payload: OverflowHoverPayload | null) => void;
 }
 
@@ -570,15 +809,33 @@ export const PdfTranslationOverlay: React.FC<PdfTranslationOverlayProps> = React
     isTranslatingPage,
     peekingOriginal,
     paperTheme = 'white',
+    clickMode = 'sentence',
+    documentBodyLineHeight,
+    overlayFontFamily = 'sans',
+    overlayFontScale = 0.95,
     canvasRef,
     canvasReadyVersion,
     pageDims,
     activeBlockId,
     onSelectSentence,
+    onHoverRects,
     onHoverOverflow,
   }) => {
     const [palettesById, setPalettesById] = useState<Map<string, SampledBoxPalette>>(
       () => new Map()
+    );
+
+    const unifiedBodyLineHeight = useMemo(
+      () =>
+        documentBodyLineHeight && documentBodyLineHeight > 0
+          ? documentBodyLineHeight
+          : computeUniformBodyLineHeight(blocks),
+      [documentBodyLineHeight, blocks]
+    );
+
+    const resolvedFontCss = useMemo(
+      () => resolveOverlayFontStack(overlayFontFamily),
+      [overlayFontFamily]
     );
 
     useEffect(() => {
@@ -602,6 +859,7 @@ export const PdfTranslationOverlay: React.FC<PdfTranslationOverlayProps> = React
     return (
       <div
         className={`fulltext-overlay-layer${peekingOriginal ? ' is-peeking' : ''}`}
+        style={{ ['--overlay-font-family' as string]: resolvedFontCss }}
       >
         {isTranslatingPage && blocks.length === 0 && (
           <div className="overlay-page-loading-pill">
@@ -616,8 +874,12 @@ export const PdfTranslationOverlay: React.FC<PdfTranslationOverlayProps> = React
             block={blk}
             palette={palettesById.get(blk.id) || fallbackPalette}
             pageDims={pageDims}
+            unifiedBodyLineHeight={unifiedBodyLineHeight}
+            fontScale={overlayFontScale}
+            clickMode={clickMode}
             isActive={activeBlockId === blk.id}
             onSelectSentence={onSelectSentence}
+            onHoverRects={onHoverRects}
             onHoverOverflow={onHoverOverflow}
           />
         ))}

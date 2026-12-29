@@ -8,7 +8,87 @@ import {
 export const BILIBILI_TRANSLATE_ENDPOINT =
   'https://index-translate.bilibili.com/v1/chat/completions';
 
-const FETCH_TIMEOUT_MS = 20_000;
+const FETCH_TIMEOUT_MS = 28_000;
+const BILIBILI_TIMEOUT_MS = 32_000;
+const OVERLAY_LONG_CHUNK_LIMIT = 1400;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableTranslateError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/abort|timeout|timed out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|fetch failed|network/i.test(msg)) {
+    return true;
+  }
+  const statusMatch = msg.match(/\((\d{3})\)|HTTP\s+(\d{3})/i);
+  if (statusMatch) {
+    const code = Number(statusMatch[1] || statusMatch[2]);
+    return code === 408 || code === 429 || (code >= 500 && code <= 599);
+  }
+  return false;
+}
+
+async function withBackoffRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 2
+): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxRetries || !isRetryableTranslateError(err)) {
+        throw err;
+      }
+      const delayMs = (attempt === 0 ? 650 : 1650) + Math.floor(Math.random() * 250);
+      await sleep(delayMs);
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Split overly long academic paragraphs at sentence boundaries so single LLM requests
+ * never time out on large multi-column/cross-page blocks.
+ */
+function splitLongAcademicParagraph(text: string, maxChars = OVERLAY_LONG_CHUNK_LIMIT): string[] {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxChars) return [cleaned];
+
+  const sentences = cleaned
+    .split(/(?<=[.!?。！？])\s+(?=[A-Z0-9"“(\[\u4e00-\u9fff])/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (sentences.length <= 1) {
+    // Fallback hard split near word boundaries
+    const out: string[] = [];
+    let rest = cleaned;
+    while (rest.length > maxChars) {
+      let cut = rest.lastIndexOf(' ', maxChars);
+      if (cut < Math.floor(maxChars * 0.5)) cut = maxChars;
+      out.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) out.push(rest);
+    return out;
+  }
+
+  const chunks: string[] = [];
+  let cur = '';
+  for (const s of sentences) {
+    if (cur && cur.length + 1 + s.length > maxChars) {
+      chunks.push(cur);
+      cur = s;
+    } else {
+      cur = cur ? `${cur} ${s}` : s;
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks;
+}
 
 async function fetchWithTimeout(
   url: string,
@@ -75,7 +155,7 @@ function buildAcademicPrompt(
     return `Translate this academic paper title into a crisp, accurate, publication-grade ${langName} title. Preserve well-known model names, acronyms, and gene/protein symbols. Output ONLY the translated title with no quotes, markdown, or trailing period.\n\nTitle:\n${text}`;
   }
   if (context === OVERLAY_CONTEXT_MARKER) {
-    return `Target language: ${langName} (for in-place PDF layout overlay; keep translation concise so it fits the original bounding box).\nTranslation instructions:\n${activePrompt}\n\nBlock:\n${text}`;
+    return `Target language: ${langName} (for in-place PDF layout overlay; omit bibliographic reference numbers such as superscript digits or [1,2]/[3-5] citations while strictly preserving all experimental numbers, P-values, CIs, units, and gene/protein symbols).\nTranslation instructions:\n${activePrompt}\n\nBlock:\n${text}`;
   }
   if (isShortTerm(text) && context?.trim()) {
     return `You are reading an academic paper. Translate ONLY the target word/term into concise, accurate ${langName} as used in the given context (give the most fitting contextual meaning, optionally 1-2 short synonyms separated by " / ", do NOT translate the whole context sentence).\n\nTarget term: ${text}\nContext sentence: ${context.trim().slice(0, 500)}`;
@@ -102,7 +182,7 @@ async function translateBilibiliIndex(
   const systemMsg = titleMode
     ? `You are a professional academic translator. Translate the user's academic paper title into a crisp, natural, publication-grade ${langName} title. Preserve standard acronyms, model names, and gene/protein symbols. Output ONLY the translated title with no quotes or trailing period.`
     : overlayMode
-      ? `${activePrompt}\n\n[排版约束] 目标语言：${langName}。用于 PDF 原地覆盖排版，请保持精炼准确，严禁附加任何解释或括号英文注释，仅输出译文。`
+      ? `${activePrompt}\n\n[排版约束] 目标语言：${langName}。用于 PDF 原地覆盖排版：请自然流畅地翻译，自动省去原文句末或词后的文献引用编号（如上标数字、方括号 [1,2] 或 [3-5]），但必须完整保留实验数据、统计值（如 P<0.001、95% CI）、单位与基因/蛋白符号；严禁附加解释或括号英文注释，仅输出译文。`
       : shortTermMode
         ? `You are a professional academic dictionary/translator. Translate ONLY the user's target word or short term into concise, accurate ${langName} based on its meaning in the provided sentence context. Output ONLY the concise translation of that word/term (e.g. "黏附；锚定"), NEVER translate the whole context sentence. Context: ${context!
             .trim()
@@ -113,53 +193,82 @@ async function translateBilibiliIndex(
               .slice(0, 700)}\n\n请仅翻译用户提供的目标句本身，严禁将上述参考句内容写入译文。`
           : `${activePrompt}\n\n目标语言：${langName}。仅输出译文。`;
 
-  const res = await fetchWithTimeout(
-    BILIBILI_TRANSLATE_ENDPOINT,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer none',
-        'User-Agent': 'PaperRead-MCP/1.4',
+  return withBackoffRetry(async () => {
+    const res = await fetchWithTimeout(
+      BILIBILI_TRANSLATE_ENDPOINT,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer none',
+          'User-Agent': 'PaperRead-MCP/1.4',
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.15,
+          messages: [
+            { role: 'system', content: systemMsg },
+            { role: 'user', content: text },
+          ],
+        }),
       },
-      body: JSON.stringify({
-        model,
-        temperature: 0.15,
-        messages: [
-          { role: 'system', content: systemMsg },
-          { role: 'user', content: text },
-        ],
-      }),
-    },
-    22_000
-  );
+      BILIBILI_TIMEOUT_MS
+    );
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`B站 Index-Translate error (${res.status}): ${errText.slice(0, 180)}`);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`B站 Index-Translate error (${res.status}): ${errText.slice(0, 180)}`);
+    }
+
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const raw = data.choices?.[0]?.message?.content;
+    const translation = raw ? cleanModelOutput(raw) : '';
+    if (!translation) {
+      throw new Error('B站 Index-Translate returned empty translation.');
+    }
+
+    const shortTag = model.includes('2B')
+      ? 'Index-2B'
+      : model.includes('9B')
+        ? 'Index-9B'
+        : 'Index-35B';
+
+    return {
+      translation,
+      providerUsed: shortTag,
+      sourceText: text,
+      targetLang: config.targetLang,
+    };
+  }, 2);
+}
+
+async function translateBilibiliWithGracefulFallback(
+  text: string,
+  config: TranslationConfig,
+  context?: string,
+  overrideModel?: BilibiliTranslateModel
+): Promise<TranslateResult> {
+  const primaryModel = overrideModel || config.bilibiliModel || 'Index-Translate-35B-A3B';
+  try {
+    return await translateBilibiliIndex(text, config, context, primaryModel);
+  } catch (primaryErr) {
+    // If 35B times out or hits upstream rate limits, gracefully step down to fast 9B
+    if (primaryModel === 'Index-Translate-35B-A3B') {
+      try {
+        return await translateBilibiliIndex(
+          text,
+          config,
+          context,
+          'Index-Translate-9B'
+        );
+      } catch {
+        throw primaryErr;
+      }
+    }
+    throw primaryErr;
   }
-
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const raw = data.choices?.[0]?.message?.content;
-  const translation = raw ? cleanModelOutput(raw) : '';
-  if (!translation) {
-    throw new Error('B站 Index-Translate returned empty translation.');
-  }
-
-  const shortTag = model.includes('2B')
-    ? 'Index-2B'
-    : model.includes('9B')
-      ? 'Index-9B'
-      : 'Index-35B';
-
-  return {
-    translation,
-    providerUsed: shortTag,
-    sourceText: text,
-    targetLang: config.targetLang,
-  };
 }
 
 async function translateOpenAI(
@@ -176,49 +285,51 @@ async function translateOpenAI(
     ? cleanBase
     : `${cleanBase}/chat/completions`;
 
-  const res = await fetchWithTimeout(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: model || 'gpt-4o-mini',
-      temperature: 0.2,
-      messages: [
-        {
-          role: 'system',
-          content:
-            'You are a precise biomedical and scientific academic translator. Follow the user instructions strictly and output only the translation.',
-        },
-        {
-          role: 'user',
-          content: buildAcademicPrompt(text, config, context),
-        },
-      ],
-    }),
-  });
+  return withBackoffRetry(async () => {
+    const res = await fetchWithTimeout(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: model || 'gpt-4o-mini',
+        temperature: 0.2,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a precise biomedical and scientific academic translator. Follow the user instructions strictly and output only the translation.',
+          },
+          {
+            role: 'user',
+            content: buildAcademicPrompt(text, config, context),
+          },
+        ],
+      }),
+    });
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`LLM API error (${res.status}): ${errText.slice(0, 200)}`);
-  }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`LLM API error (${res.status}): ${errText.slice(0, 200)}`);
+    }
 
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const raw = data.choices?.[0]?.message?.content;
-  const translation = raw ? cleanModelOutput(raw) : '';
-  if (!translation) {
-    throw new Error('LLM API returned empty translation.');
-  }
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const raw = data.choices?.[0]?.message?.content;
+    const translation = raw ? cleanModelOutput(raw) : '';
+    if (!translation) {
+      throw new Error('LLM API returned empty translation.');
+    }
 
-  return {
-    translation,
-    providerUsed: `llm:${model || 'openai'}`,
-    sourceText: text,
-    targetLang: config.targetLang,
-  };
+    return {
+      translation,
+      providerUsed: `llm:${model || 'openai'}`,
+      sourceText: text,
+      targetLang: config.targetLang,
+    };
+  }, 1);
 }
 
 async function translateOllama(
@@ -385,13 +496,15 @@ export async function translateText(
 
   const targetLang = config.targetLang || 'zh-CN';
 
-  // If caller explicitly clicked 2B/35B toggle in the reading bar, route directly to Bilibili Index-Translate
-  if (overrideBilibiliModel) {
-    return translateBilibiliIndex(cleaned, config, context, overrideBilibiliModel);
-  }
-
+  // Respect explicit provider setting first; only force Bilibili-direct when caller
+  // explicitly passed overrideBilibiliModel AND provider is not openai/ollama/free.
   if (config.provider === 'bilibili') {
-    return translateBilibiliIndex(cleaned, config, context);
+    return translateBilibiliWithGracefulFallback(
+      cleaned,
+      config,
+      context,
+      overrideBilibiliModel
+    );
   }
   if (config.provider === 'openai') {
     return translateOpenAI(cleaned, config, context);
@@ -404,13 +517,18 @@ export async function translateText(
   }
 
   // provider === 'auto':
-  // 1. User's explicit OpenAI API Key -> 2. Local Ollama -> 3. Bilibili Index-Translate (free default!) -> 4. Google/MyMemory fallback
+  // 1. User's explicit OpenAI API Key -> 2. Local Ollama -> 3. Bilibili Index-Translate (35B -> 9B) -> 4. Google/MyMemory fallback
   if (config.openai.apiKey) {
     try {
       return await translateOpenAI(cleaned, config, context);
     } catch {
       try {
-        return await translateBilibiliIndex(cleaned, config, context);
+        return await translateBilibiliWithGracefulFallback(
+          cleaned,
+          config,
+          context,
+          overrideBilibiliModel
+        );
       } catch {
         return translateFree(cleaned, targetLang);
       }
@@ -422,7 +540,12 @@ export async function translateText(
       return await translateOllama(cleaned, config, context);
     } catch {
       try {
-        return await translateBilibiliIndex(cleaned, config, context);
+        return await translateBilibiliWithGracefulFallback(
+          cleaned,
+          config,
+          context,
+          overrideBilibiliModel
+        );
       } catch {
         return translateFree(cleaned, targetLang);
       }
@@ -430,7 +553,12 @@ export async function translateText(
   }
 
   try {
-    return await translateBilibiliIndex(cleaned, config, context);
+    return await translateBilibiliWithGracefulFallback(
+      cleaned,
+      config,
+      context,
+      overrideBilibiliModel
+    );
   } catch {
     return translateFree(cleaned, targetLang);
   }
@@ -482,5 +610,29 @@ export async function translateOverlayText(
       targetLang,
     };
   }
-  return translateText(cleaned, config, OVERLAY_CONTEXT_MARKER, overrideBilibiliModel);
+
+  const chunks = splitLongAcademicParagraph(cleaned, OVERLAY_LONG_CHUNK_LIMIT);
+  if (chunks.length === 1) {
+    return translateText(cleaned, config, OVERLAY_CONTEXT_MARKER, overrideBilibiliModel);
+  }
+
+  const translatedParts: string[] = [];
+  let providerUsed = '';
+  for (const chunk of chunks) {
+    const partRes = await translateText(
+      chunk,
+      config,
+      OVERLAY_CONTEXT_MARKER,
+      overrideBilibiliModel
+    );
+    translatedParts.push(partRes.translation.trim());
+    if (!providerUsed) providerUsed = partRes.providerUsed;
+  }
+
+  return {
+    translation: translatedParts.filter(Boolean).join(''),
+    providerUsed: providerUsed || 'auto',
+    sourceText: cleaned,
+    targetLang,
+  };
 }

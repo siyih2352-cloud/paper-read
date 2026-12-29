@@ -73,6 +73,7 @@ import {
 } from './cache-manager.js';
 import { EasyScholarClient } from './easyscholar.js';
 import { generateAutoTagsForPaper } from './auto-tagger.js';
+import { installAcademicFont, listInstallableFonts } from './font-manager.js';
 import { PluginUpdater } from './updater.js';
 import { VaultEngine } from './vault.js';
 
@@ -508,7 +509,7 @@ export function createPaperReadServer(options?: {
 
   const server = new McpServer({
     name: 'paper-read',
-    version: '1.20.0',
+    version: '1.20.1',
   });
 
   // ---- UI Resource ----
@@ -1951,8 +1952,8 @@ export function createPaperReadServer(options?: {
         const failedPages = new Set<number>();
         const nowIso = new Date().toISOString();
 
-        // Bounded concurrency (3 workers) so upstream translation APIs are never flooded
-        const CONCURRENCY = 3;
+        // Bounded gentle concurrency (2 workers) so upstream free/LLM APIs are never flooded
+        const CONCURRENCY = 2;
         let nextIdx = 0;
 
         const processOne = async (item: (typeof args.items)[number]) => {
@@ -2013,9 +2014,16 @@ export function createPaperReadServer(options?: {
               updatedAt: nowIso,
             });
           } else {
-            const weights = item.slices.map((s) =>
-              Math.max(0.00005, Math.max(0.01, s.bbox.w) * Math.max(0.005, s.bbox.h))
-            );
+            // Weight each slice by its actual English source character count (falling back to bbox area)
+            // so cross-column/cross-page splits match real text distribution instead of pushing tail sentences into the next box.
+            const weights = item.slices.map((s) => {
+              const srcLen = normalizeOverlaySourceText(s.source_text).length;
+              if (srcLen >= 8) return srcLen;
+              return Math.max(
+                10,
+                Math.round(Math.max(0.01, s.bbox.w) * Math.max(0.005, s.bbox.h) * 4000)
+              );
+            });
             const parts = splitTranslationAcrossBoxes(translationText, weights);
             item.slices.forEach((sl, sIdx) => {
               const normSlice = normalizeOverlaySourceText(sl.source_text);
@@ -2116,6 +2124,50 @@ export function createPaperReadServer(options?: {
         await ensureScanned();
         const res = vault.clearPaperOverlay(args.paper_id, args.target_lang);
         return okResult('ok', res);
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_list_fonts',
+    {
+      title: 'List Installable Academic CJK Fonts',
+      description:
+        'List curated OFL open-source CJK academic fonts and whether each is installed in the local OS Fonts folder.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      try {
+        const fonts = listInstallableFonts();
+        return okResult('ok', { fonts });
+      } catch (err) {
+        return errResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'app_install_font',
+    {
+      title: 'Download and Install Academic CJK Font',
+      description:
+        'Download an OFL open-source academic CJK font (using optional GitHub proxy) and install it into the local OS Fonts folder for native CSP-safe rendering.',
+      inputSchema: {
+        font_id: z.enum(['lxgw', 'source-serif', 'source-sans']),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const proxy = configStore.get().update?.githubProxy || '';
+        const res = await installAcademicFont({
+          fontId: args.font_id,
+          githubProxy: proxy,
+        });
+        return okResult(`已安装字体「${res.font.labelZh}」至 ${res.installedPath}`, res);
       } catch (err) {
         return errResult(err instanceof Error ? err.message : String(err));
       }
@@ -2481,6 +2533,10 @@ export function createPaperReadServer(options?: {
         titleDisplayMode: z.enum(['original', 'translated', 'bilingual']).optional(),
         themePreset: z.enum(['default', 'claude', 'codex', 'linear']).optional(),
         pdfPaperTheme: z.enum(['auto', 'white', 'beige', 'green', 'dark']).optional(),
+        overlayFontFamily: z
+          .enum(['sans', 'serif', 'kaiti', 'fangsong', 'lxgw', 'source-serif', 'source-sans'])
+          .optional(),
+        overlayFontScale: z.number().min(0.75).max(1.3).optional(),
         lastOpenedPaperId: z.string().optional(),
         lastOpenedPage: z.number().int().min(1).optional(),
         translation: z

@@ -67,6 +67,28 @@ export type ThemePreset = 'default' | 'claude' | 'codex' | 'linear';
 
 export type PdfPaperTheme = 'auto' | 'white' | 'beige' | 'green' | 'dark';
 
+export type OverlayFontFamily =
+  | 'sans'
+  | 'serif'
+  | 'kaiti'
+  | 'fangsong'
+  | 'lxgw'
+  | 'source-serif'
+  | 'source-sans';
+
+export type InstallableFontId = 'lxgw' | 'source-serif' | 'source-sans';
+
+export interface InstallableFontInfo {
+  id: InstallableFontId;
+  labelZh: string;
+  subtitleZh: string;
+  familyCss: string;
+  filename: string;
+  sizeHint: string;
+  installed: boolean;
+  installPath?: string;
+}
+
 export interface UnifiedCacheOverview {
   translation: TranslationCacheStats;
   thumbnails: {
@@ -278,10 +300,10 @@ export type BilibiliTranslateModel =
 export const DEFAULT_MEDICAL_TRANSLATION_PROMPT = `你是一位资深临床医学与生物医学期刊审稿专家及学术译者。请将输入的英文学术内容翻译为准确、凝练、符合中华医学会与人民卫生出版社术语规范的中文学术书面语。
 核心要求：
 1. 医学与科研术语精准规范（如解剖、病理、免疫、影像、临床流行病学与分子生物学表达），行文自然流畅，杜绝生硬直译与翻译腔。
-2. 保留基因/蛋白符号（如 CMKLR1、IL-6、TNF-α、TP53）、国际通用临床/试验缩写（如 CAA、KD、IVIG、RCT、ROC、AUC、HR、OR）、统计学与数学表达（如 95% CI、IQR、P < 0.001、n = 42）及文内引用编号（如 [12]、[3-5]）的原始英文/符号形式。
+2. 保留基因/蛋白符号（如 CMKLR1、IL-6、TNF-α、TP53）、国际通用临床/试验缩写（如 CAA、KD、IVIG、RCT、ROC、AUC、HR、OR）及统计学与数学表达（如 95% CI、IQR、P < 0.001、n = 42）的原始英文/符号形式。
 3. 严禁添加解释、评论或多余的括号英文原文注释，仅输出译文本身。`;
 
-export const OVERLAY_EXTRACTOR_VERSION = 2;
+export const OVERLAY_EXTRACTOR_VERSION = 3;
 
 export interface TranslationConfig {
   provider: 'auto' | 'bilibili' | 'free' | 'openai' | 'ollama';
@@ -461,6 +483,8 @@ export interface PluginSettings {
   titleDisplayMode?: TitleDisplayMode;
   themePreset?: ThemePreset;
   pdfPaperTheme?: PdfPaperTheme;
+  overlayFontFamily?: OverlayFontFamily;
+  overlayFontScale?: number;
   autoTagOnImport?: boolean;
   lastOpenedPaperId?: string;
   lastOpenedPage?: number;

@@ -6,6 +6,7 @@ import type {
   BilibiliTranslateModel,
   CliEngineKind,
   LibraryViewMode,
+  OverlayFontFamily,
   PdfPaperTheme,
   PluginSettings,
   PublicPluginSettings,
@@ -54,6 +55,28 @@ function normalizePdfPaperTheme(val: unknown): PdfPaperTheme {
   return typeof val === 'string' && VALID_PDF_PAPER_THEMES.has(val as PdfPaperTheme)
     ? (val as PdfPaperTheme)
     : 'auto';
+}
+
+const VALID_OVERLAY_FONT_FAMILIES: ReadonlySet<OverlayFontFamily> = new Set([
+  'sans',
+  'serif',
+  'kaiti',
+  'fangsong',
+  'lxgw',
+  'source-serif',
+  'source-sans',
+]);
+
+function normalizeOverlayFontFamily(val: unknown): OverlayFontFamily {
+  return typeof val === 'string' &&
+    VALID_OVERLAY_FONT_FAMILIES.has(val as OverlayFontFamily)
+    ? (val as OverlayFontFamily)
+    : 'sans';
+}
+
+function normalizeOverlayFontScale(val: unknown): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 0.95;
+  return Number(Math.max(0.75, Math.min(1.3, val)).toFixed(2));
 }
 
 export const DEFAULT_VAULT_DIR = path.join(os.homedir(), 'PaperRead');
@@ -121,6 +144,8 @@ export function getDefaultSettings(): PluginSettings {
     titleDisplayMode: 'original',
     themePreset: 'default',
     pdfPaperTheme: 'auto',
+    overlayFontFamily: 'sans',
+    overlayFontScale: 0.95,
     autoTagOnImport: true,
   };
 }
@@ -267,6 +292,8 @@ export class ConfigStore {
           : 'original',
       themePreset: normalizeThemePreset(s.themePreset),
       pdfPaperTheme: normalizePdfPaperTheme(s.pdfPaperTheme),
+      overlayFontFamily: normalizeOverlayFontFamily(s.overlayFontFamily),
+      overlayFontScale: normalizeOverlayFontScale(s.overlayFontScale),
       autoTagOnImport: s.autoTagOnImport !== false,
       lastOpenedPaperId: s.lastOpenedPaperId,
       lastOpenedPage: s.lastOpenedPage,
@@ -331,6 +358,8 @@ export class ConfigStore {
     titleDisplayMode?: TitleDisplayMode;
     themePreset?: ThemePreset;
     pdfPaperTheme?: PdfPaperTheme;
+    overlayFontFamily?: OverlayFontFamily;
+    overlayFontScale?: number;
     autoTagOnImport?: boolean;
     lastOpenedPaperId?: string;
     lastOpenedPage?: number;
@@ -418,6 +447,14 @@ export class ConfigStore {
         patch.pdfPaperTheme !== undefined
           ? normalizePdfPaperTheme(patch.pdfPaperTheme)
           : normalizePdfPaperTheme(cur.pdfPaperTheme),
+      overlayFontFamily:
+        patch.overlayFontFamily !== undefined
+          ? normalizeOverlayFontFamily(patch.overlayFontFamily)
+          : normalizeOverlayFontFamily(cur.overlayFontFamily),
+      overlayFontScale:
+        patch.overlayFontScale !== undefined
+          ? normalizeOverlayFontScale(patch.overlayFontScale)
+          : normalizeOverlayFontScale(cur.overlayFontScale),
       autoTagOnImport:
         patch.autoTagOnImport !== undefined
           ? Boolean(patch.autoTagOnImport)

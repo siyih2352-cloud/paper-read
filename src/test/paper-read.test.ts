@@ -16,6 +16,7 @@ import {
   TranslationCache,
   buildTranslationCacheKey,
 } from '../server/translation-cache.js';
+import { translateOverlayText } from '../server/translator.js';
 import {
   clearUnifiedCache,
   getUnifiedCacheOverview,
@@ -76,10 +77,17 @@ import {
 } from '../shared/overlay-hash.js';
 import {
   buildLogicalOverlayUnits,
+  computeUniformBodyLineHeight,
   estimateInitialOverlayTypography,
   extractPageOverlaySlices,
+  stripInlineNumericCitations,
   type RawPageTextSpan,
 } from '../shared/overlay-layout.js';
+import {
+  installAcademicFont,
+  isValidFontBinary,
+  listInstallableFonts,
+} from '../server/font-manager.js';
 
 function createSampleTwoPagePdf(
   page1Content: string,
@@ -2480,7 +2488,7 @@ test('Full-text PDF overlay layout engine (OCR-only): frontmatter/backmatter fil
   });
   assert.ok(fitShort.lineHeight >= 1.38);
   assert.ok(fitDense.fontSizePx >= fitDense.minFontSizePx);
-  assert.ok(fitDense.fontSizePx < fitShort.fontSizePx);
+  assert.equal(fitDense.fontSizePx, fitShort.fontSizePx);
 
   // 6. Column-gutter detection on 1-column vs 3-column spans
   const fragmented1Col: RawPageTextSpan[] = [];
@@ -2973,6 +2981,197 @@ test('Unified Cache Manager & pdfPaperTheme persistence: LRU thumbnail eviction,
     assert.equal(clearedAll.overview.thumbnails.count, 0);
     assert.equal(clearedAll.overview.easyscholar.count, 0);
     tc.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Overlay translator resilience: automatic retry on transient HTTP 429 & long-paragraph sentence chunking', async () => {
+  let reqCount = 0;
+  let failedOnce = false;
+  const mockServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      reqCount++;
+      if (!failedOnce) {
+        failedOnce = true;
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'rate limited' }));
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const userMsg = body.messages?.find((m) => m.role === 'user')?.content || '';
+      const partTag = userMsg.includes('SECOND_HALF_MARKER') ? '后半段译文。' : '前半段译文。';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: partTag } }],
+        })
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = mockServer.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  try {
+    const cfg = {
+      provider: 'openai' as const,
+      targetLang: 'zh-CN',
+      bilibiliModel: 'Index-Translate-35B-A3B' as const,
+      openai: {
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'test-key',
+        model: 'mock-translator',
+      },
+      ollama: { baseUrl: 'http://127.0.0.1:11434', model: '' },
+    };
+
+    const s1 = 'Inflammatory airway remodeling progresses rapidly in severe asthma. '.repeat(22);
+    const s2 = 'SECOND_HALF_MARKER Clinical biomarker levels predict long-term response. '.repeat(10);
+    const longParagraph = `${s1}${s2}`;
+    assert.ok(longParagraph.length > 2000);
+
+    const out = await translateOverlayText(longParagraph, cfg, 'Index-Translate-35B-A3B');
+    assert.ok(out.translation.includes('前半段译文。'));
+    assert.ok(out.translation.includes('后半段译文。'));
+    // 1 initial 429 + 1 retry for chunk 1 + 1 call for chunk 2 = 3 requests
+    assert.equal(reqCount, 3);
+  } finally {
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+  }
+});
+
+test('Overlay typesetting: inline citation stripping, paragraph boundary repair, flush-left column snapping & enlarged font', () => {
+  // 1. Strip bibliographic numeric citations while keeping scientific data intact
+  const cleaned = stripInlineNumericCitations(
+    'Severe asthma drives airway remodeling [1, 2] and mucus plugging.12,13 Previous cohorts [3-5] showed P < 0.001 (95% CI [1.2-3.4]), IL-13 elevation (10⁶ cells/m²), and R² = 0.89¹⁴.'
+  );
+  assert.equal(cleaned.includes('[1, 2]'), false);
+  assert.equal(cleaned.includes('[3-5]'), false);
+  assert.equal(cleaned.includes('12,13'), false);
+  assert.equal(cleaned.includes('¹⁴'), false);
+  assert.ok(cleaned.includes('P < 0.001'));
+  assert.ok(cleaned.includes('95% CI [1.2-3.4]'));
+  assert.ok(cleaned.includes('IL-13'));
+  assert.ok(cleaned.includes('10⁶'));
+  assert.ok(cleaned.includes('m²'));
+  assert.ok(cleaned.includes('R² = 0.89'));
+
+  // 2. Intra-column boundary repair (spilled tail line moves back to prev paragraph) + flush-left alignment
+  const spans: RawPageTextSpan[] = [
+    { id: 1, text: 'Airway inflammation leads to persistent', x: 0.10, y: 0.10, w: 0.34, h: 0.013 },
+    { id: 2, text: 'mucus plugging and elevated', x: 0.08, y: 0.12, w: 0.36, h: 0.013 },
+    { id: 3, text: 'risk of severe exacerbations.', x: 0.08, y: 0.145, w: 0.30, h: 0.013 },
+    { id: 4, text: 'In contrast, early biologic therapy', x: 0.095, y: 0.17, w: 0.345, h: 0.013 },
+    { id: 5, text: 'significantly reduced hospitalization rates.', x: 0.08, y: 0.19, w: 0.36, h: 0.013 },
+  ];
+  const regions = [
+    {
+      id: 'r1',
+      page: 2,
+      order: 0,
+      kind: 'paragraph' as const,
+      rawLabel: 'text',
+      bbox: { x: 0.08, y: 0.095, w: 0.36, h: 0.042 },
+      content: 'Airway inflammation leads to persistent mucus plugging and elevated',
+    },
+    {
+      id: 'r2',
+      page: 2,
+      order: 1,
+      kind: 'paragraph' as const,
+      rawLabel: 'text',
+      bbox: { x: 0.08, y: 0.14, w: 0.36, h: 0.068 },
+      content: 'risk of severe exacerbations. In contrast, early biologic therapy significantly reduced hospitalization rates.',
+    },
+  ];
+
+  const extracted = extractPageOverlaySlices({
+    pageNum: 2,
+    spans,
+    paddleRegions: regions,
+  });
+  assert.equal(extracted.slices.length, 2);
+  assert.ok(extracted.slices[0].sourceText.endsWith('risk of severe exacerbations.'));
+  assert.ok(extracted.slices[1].sourceText.startsWith('In contrast, early biologic therapy'));
+  assert.equal(extracted.slices[0].bbox.x, extracted.slices[1].bbox.x);
+
+  // 3. Strictly uniform locked body font size across paragraphs + 10% extreme-overflow cap
+  const uniformH = computeUniformBodyLineHeight([
+    { kind: 'paragraph', avgLineHeight: 0.0128, sourceText: 'Short paragraph.' },
+    { kind: 'paragraph', avgLineHeight: 0.0132, sourceText: 'Longer body paragraph text here.'.repeat(5) },
+    { kind: 'heading', avgLineHeight: 0.022, sourceText: 'Section Heading' },
+  ]);
+  const fitShort = estimateInitialOverlayTypography({
+    bbox: { x: 0.08, y: 0.1, w: 0.4, h: 0.08 },
+    avgLineHeight: 0.012,
+    unifiedBodyLineHeight: uniformH,
+    fontScale: 0.95,
+    kind: 'paragraph',
+    translationLength: 35,
+    pageWidthPx: 900,
+    pageHeightPx: 1200,
+  });
+  const fitLong = estimateInitialOverlayTypography({
+    bbox: { x: 0.08, y: 0.2, w: 0.4, h: 0.22 },
+    avgLineHeight: 0.0145,
+    unifiedBodyLineHeight: uniformH,
+    fontScale: 0.95,
+    kind: 'paragraph',
+    translationLength: 210,
+    pageWidthPx: 900,
+    pageHeightPx: 1200,
+  });
+  assert.equal(fitShort.fontSizePx, fitLong.fontSizePx);
+  assert.equal(fitShort.minFontSizePx, Number((fitShort.fontSizePx * 0.9).toFixed(2)));
+  assert.ok(fitShort.lineHeight >= 1.32 && fitShort.lineHeight <= 1.45);
+});
+
+test('Academic font installer & overlay typography config persistence', async () => {
+  const { root, dataDir } = makeTempWorkspace();
+  try {
+    // 1. Config persistence & clamping
+    const cfg = new ConfigStore(dataDir);
+    assert.equal(cfg.getPublic().overlayFontFamily, 'sans');
+    assert.equal(cfg.getPublic().overlayFontScale, 0.95);
+    cfg.update({ overlayFontFamily: 'lxgw', overlayFontScale: 1.1 });
+    const reloaded = new ConfigStore(dataDir);
+    assert.equal(reloaded.getPublic().overlayFontFamily, 'lxgw');
+    assert.equal(reloaded.getPublic().overlayFontScale, 1.1);
+    reloaded.update({ overlayFontScale: 3.0 });
+    assert.equal(reloaded.getPublic().overlayFontScale, 1.3);
+
+    // 2. Magic-byte validation rejects HTML error pages & accepts valid TTF/OTF
+    assert.equal(isValidFontBinary(Buffer.from('<html>403 Forbidden</html>')), false);
+    const validTtf = Buffer.alloc(20_000, 0);
+    validTtf[0] = 0x00;
+    validTtf[1] = 0x01;
+    validTtf[2] = 0x00;
+    validTtf[3] = 0x00;
+    assert.equal(isValidFontBinary(validTtf), true);
+
+    // 3. Isolated font installation into temp userFontDir
+    const userFontDir = path.join(root, 'fonts');
+    assert.equal(
+      listInstallableFonts({ userFontDir }).every((f) => !f.installed),
+      true
+    );
+
+    const mockFetch = (async () =>
+      new Response(validTtf, { status: 200 })) as unknown as typeof fetch;
+
+    const installed = await installAcademicFont({
+      fontId: 'lxgw',
+      userFontDir,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(installed.font.installed, true);
+    assert.equal(fs.existsSync(installed.installedPath), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

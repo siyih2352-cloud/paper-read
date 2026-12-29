@@ -25,6 +25,7 @@ import type {
   LibraryViewMode,
   NoteDocument,
   NoteKind,
+  OverlayFontFamily,
   PaperChatQuote,
   PaperLayout,
   PaperMark,
@@ -219,6 +220,31 @@ export const App: React.FC = () => {
       );
       bridge
         .callTool('app_update_settings', { pdfPaperTheme: nextPaperTheme })
+        .catch(() => {});
+    },
+    [bridge]
+  );
+
+  const handleOverlayFontFamilyChange = useCallback(
+    (nextFamily: OverlayFontFamily) => {
+      setSettings((prev) =>
+        prev ? { ...prev, overlayFontFamily: nextFamily } : prev
+      );
+      bridge
+        .callTool('app_update_settings', { overlayFontFamily: nextFamily })
+        .catch(() => {});
+    },
+    [bridge]
+  );
+
+  const handleOverlayFontScaleChange = useCallback(
+    (nextScale: number) => {
+      const clamped = Number(Math.max(0.75, Math.min(1.3, nextScale)).toFixed(2));
+      setSettings((prev) =>
+        prev ? { ...prev, overlayFontScale: clamped } : prev
+      );
+      bridge
+        .callTool('app_update_settings', { overlayFontScale: clamped })
         .catch(() => {});
     },
     [bridge]
@@ -1261,6 +1287,10 @@ export const App: React.FC = () => {
               }`}
               pdfPaperTheme={settings?.pdfPaperTheme || 'auto'}
               onPdfPaperThemeChange={handlePdfPaperThemeChange}
+              overlayFontFamily={settings?.overlayFontFamily || 'sans'}
+              overlayFontScale={settings?.overlayFontScale ?? 0.95}
+              onOverlayFontFamilyChange={handleOverlayFontFamilyChange}
+              onOverlayFontScaleChange={handleOverlayFontScaleChange}
               translationFontSize={settings?.translationFontSize ?? 14}
               hidden={!showSplit && narrowTab !== 'pdf'}
               bridge={bridge}
@@ -1517,6 +1547,8 @@ export const App: React.FC = () => {
           onClose={() => setShowSettings(false)}
           onThemePresetChange={handleThemePresetChange}
           onPdfPaperThemeChange={handlePdfPaperThemeChange}
+          onOverlayFontFamilyChange={handleOverlayFontFamilyChange}
+          onOverlayFontScaleChange={handleOverlayFontScaleChange}
           onTitleDisplayModeChange={handleTitleDisplayModeChange}
           onUiFontSizeChange={handleUiFontSizeChange}
           onTranslationFontSizeChange={handleTranslationFontSizeChange}

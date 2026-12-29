@@ -5,6 +5,24 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.20.1] - 2026-12-29
+
+### 新增 / Added
+- **默认开启「自适应页面」铺满宽度与离屏双缓冲零白屏渲染 / Default-ON Auto-Fit Page Width & Offscreen Double-Buffered Rendering**：打开论文、拖拽调整窗口大小或切换单栏/双栏/目录时自动以 60fps GPU 实时铺满可用宽度，并在后台离屏 `<canvas>` 绘制完成后 1 帧无感替换，同时缓存每页 `getTextContent()`，彻底消除窗口缩放时的白屏闪烁与掉帧；手动双指捏合或点击 `+/-` 缩放自动切出自适应，工具栏一键恢复（`Cmd+0`）。
+- **合并 `Aa` 排版与背景面板 + 开源学术字体一键安装器 / Unified `Aa` Typography & Background Popover + One-Click Academic Font Installer**：阅读器工具栏升级为 `Aa` 排版与背景弹窗（与「设置 → 外观」双向同步），支持一处调节阅读纸面背景、全文译字号（`75%–130%` 实时调节）与全文译字体（内置系统黑体/学术宋体/书卷楷体/公文仿宋）；新增跨平台 `font-manager.ts`，保持插件本体 5.5 MB 轻量，按需一键下载安装 **霞鹜文楷 Lite / 思源宋体 / 思源黑体**（自动复用 GitHub 代理与 TTF/OTF 魔数校验）至本机系统字体目录。
+- **全文译工具栏失败段一键补译 / Toolbar One-Click Retry for Failed Overlay Paragraphs**：若偶发个别段落翻译失败，正文保持干净不绘警示框，仅在工具栏「全文译」旁显示「`N` 段失败 · 点此重译」按钮，点击精准补译缺失段落，不重复翻译已成功段落。
+
+### 优化 / Changed
+- **全篇正文严格锁定统一字号 / Strict Document-Wide Uniform Body Font Size**：基于全篇正文加权中位行高 × 用户倍率（默认 `95%`）锁定全篇所有正文段字号，标题按固定比例派生（`H1 1.22x / H2 1.12x / H3 1.04x`），题注 `0.90x`，杜绝同一页正文大小不一；仅对极少数溢出 `> 20%` 的密集段先压行距至 `1.16`、最多微缩 `10%`。
+- **全文译行内引用清理、统一顶格与段落尾句归位 / Inline Citation Stripping, Flush-Left Column Snapping & Boundary Repair**：提取与提示词双层去除上标引用数字、`[1,2]`/`[3-5]` 与句末黏连文献编号，严格保留 `P < 0.001`、`95% CI [1.2-3.4]`、`IL-13`、`10⁶`、`m²`、`R²` 等科研统计与单位；新增按栏独占文本行归属、同栏掉落尾句自动回移、按源字符比例精准切分跨栏/跨页译文，以及同栏统一顶格左对齐（升级 `OVERLAY_EXTRACTOR_VERSION = 3`）。
+- **全文译模式联动与零延迟均匀灰块悬停 / Overlay ClickMode Alignment & Zero-Delay Flat Gray Highlight**：移除译文段落默认整段 hover 框选，严格跟随顶部「按词（`Intl.Segmenter` 中文分词 + 英文术语）/ 按句 / 按段 / 关」联动；英文与中文选句/选词均采用 0ms `requestAnimationFrame` 即时响应的父层统一透明度合成灰块 + 行间垂直缝隙裁切，彻底消除灰色重叠条纹。
+
+### 修复 / Fixed
+- **修复全文译偶发段落失败与绕过兜底链问题 / Fix Overlay Fallback Bypass, Burst Rate Limits & Long-Paragraph Timeouts**：修复前端传参绕过 `auto` 兜底链的问题；加入 429/5xx/超时指数退避重试、`35B → 9B → 免费兜底` 降级、超 1,400 字符长段落按句自动分片，以及客户端单路 + 服务端并发 2 的温和限流。
+- **修复选句偶发错位与跨栏串扰 / Fix Sentence/Word Hit-Testing Mis-Selection**：为英文 PDF 与中文译文块的 `caretRangeFromPoint` 增加严格鼠标坐标距离校验与行内几何兜底，修复行缝处吸附到别行或译文块退化误选首句的问题，并把高亮框严格约束在当前段落内。
+
+---
+
 ## [1.20.0] - 2026-12-29
 
 ### 新增 / Added

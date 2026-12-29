@@ -2,9 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as pdfjsLib from 'pdfjs-dist';
 import * as pdfjsWorker from 'pdfjs-dist/build/pdf.worker.mjs';
 import {
+  AlertCircle,
   ArrowUpRight,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Download,
   ExternalLink,
   Eye,
   FilePlus2,
@@ -12,7 +15,6 @@ import {
   ListTree,
   Loader2,
   Maximize2,
-  Palette,
   Paperclip,
   Pin,
   PinOff,
@@ -31,7 +33,10 @@ import {
   OVERLAY_EXTRACTOR_VERSION,
   type BilibiliTranslateModel,
   type HighlightColor,
+  type InstallableFontId,
+  type InstallableFontInfo,
   type MarkRect,
+  type OverlayFontFamily,
   type PaperChatQuote,
   type PaperLayout,
   type PaperMark,
@@ -72,6 +77,9 @@ import {
   extractSinglePageOverlay,
   type PageOverlayExtractionResult,
 } from '../lib/overlayExtractor';
+import { computeUniformBodyLineHeight } from '../../shared/overlay-layout';
+
+type LogicalOverlayUnit = ReturnType<typeof buildLogicalOverlayUnits>[number];
 import {
   buildVisualRefTargetsFromLayout,
   computePageMarginRefAnchors,
@@ -85,6 +93,29 @@ import {
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 3.0;
 const L1_CACHE_MAX_ENTRIES = 200;
+
+// Cache PDF.js getTextContent() per (doc, pageNum) so resizes/zooms never re-parse streams
+const pageTextContentCache = new WeakMap<
+  pdfjsLib.PDFDocumentProxy,
+  Map<number, Promise<unknown>>
+>();
+
+function getCachedPageTextContent(
+  pdfDoc: pdfjsLib.PDFDocumentProxy,
+  page: pdfjsLib.PDFPageProxy,
+  pageNum: number
+): Promise<unknown> {
+  let docMap = pageTextContentCache.get(pdfDoc);
+  if (!docMap) {
+    docMap = new Map();
+    pageTextContentCache.set(pdfDoc, docMap);
+  }
+  const hit = docMap.get(pageNum);
+  if (hit) return hit;
+  const job = page.getTextContent();
+  docMap.set(pageNum, job);
+  return job;
+}
 
 class LruCache<K, V> {
   private readonly map = new Map<K, V>();
@@ -126,11 +157,22 @@ const PDF_PAPER_THEME_OPTIONS: Array<{
   swatch: string;
   hint: string;
 }> = [
-  { id: 'auto', label: '跟随主题', swatch: 'linear-gradient(135deg,#fff 50%,#1c1f26 50%)', hint: '自动同步当前明暗主题' },
-  { id: 'white', label: '纯净白', swatch: '#ffffff', hint: '原版白纸高对比' },
+  { id: 'auto', label: '跟随', swatch: 'linear-gradient(135deg,#fff 50%,#1c1f26 50%)', hint: '自动同步当前明暗主题' },
+  { id: 'white', label: '纯白', swatch: '#ffffff', hint: '原版白纸高对比' },
   { id: 'beige', label: '羊皮米', swatch: '#f5efe0', hint: '柔和暖米纸张护眼' },
   { id: 'green', label: '护眼绿', swatch: '#e6f2e8', hint: '清新淡绿久读不累' },
   { id: 'dark', label: '暗夜', swatch: '#1c1f26', hint: '深灰底柔白字，插图自动保真' },
+];
+
+const SYSTEM_OVERLAY_FONTS: Array<{
+  id: OverlayFontFamily;
+  label: string;
+  sampleFont: string;
+}> = [
+  { id: 'sans', label: '系统黑体', sampleFont: "'PingFang SC', 'Microsoft YaHei', sans-serif" },
+  { id: 'serif', label: '学术宋体', sampleFont: "'Songti SC', 'SimSun', serif" },
+  { id: 'kaiti', label: '书卷楷体', sampleFont: "'Kaiti SC', 'KaiTi', serif" },
+  { id: 'fangsong', label: '公文仿宋', sampleFont: "'STFangsong', 'FangSong', serif" },
 ];
 
 function detectHostDarkMode(): boolean {
@@ -218,6 +260,10 @@ interface PdfReaderProps {
   translationSettingsKey?: string;
   pdfPaperTheme?: PdfPaperTheme;
   onPdfPaperThemeChange?: (nextTheme: PdfPaperTheme) => void;
+  overlayFontFamily?: OverlayFontFamily;
+  overlayFontScale?: number;
+  onOverlayFontFamilyChange?: (nextFamily: OverlayFontFamily) => void;
+  onOverlayFontScaleChange?: (nextScale: number) => void;
   translationFontSize?: number;
   hidden?: boolean;
   bridge: PaperReadHostBridge;
@@ -291,6 +337,9 @@ interface PdfPageCardProps {
   peekingOriginal?: boolean;
   activeOverlayBlockId?: string;
   paperTheme?: ResolvedPaperTheme;
+  documentBodyLineHeight?: number;
+  overlayFontFamily?: OverlayFontFamily;
+  overlayFontScale?: number;
   onSelectMark?: (mark: PaperMark) => void;
   onSelectOverlaySentence?: (selection: OverlaySentenceSelection) => void;
   onHoverOverlayOverflow?: (payload: OverflowHoverPayload | null) => void;
@@ -363,6 +412,9 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
     peekingOriginal = false,
     activeOverlayBlockId,
     paperTheme = 'white',
+    documentBodyLineHeight,
+    overlayFontFamily = 'sans',
+    overlayFontScale = 0.95,
     onSelectMark,
     onSelectOverlaySentence,
     onHoverOverlayOverflow,
@@ -389,6 +441,27 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       w: Math.round(595 * scale),
       h: Math.round(842 * scale),
     });
+    const baseDimsRef = useRef<{ w: number; h: number } | null>(null);
+    const renderedScaleRef = useRef<number>(0);
+
+    // Keep container & canvas CSS dimensions immediately synced on scale change so
+    // the previous rendered frame stretches smoothly with ZERO white flash.
+    useEffect(() => {
+      if (!baseDimsRef.current) return;
+      const w = Math.round(baseDimsRef.current.w * scale);
+      const h = Math.round(baseDimsRef.current.h * scale);
+      setDims({ w, h });
+      const canvas = canvasRef.current;
+      if (canvas && canvas.width > 0) {
+        canvas.style.width = `${w}px`;
+        canvas.style.height = `${h}px`;
+      }
+      const fgCanvas = figureProtectCanvasRef.current;
+      if (fgCanvas && fgCanvas.width > 0) {
+        fgCanvas.style.width = `${w}px`;
+        fgCanvas.style.height = `${h}px`;
+      }
+    }, [scale]);
 
     const showRegionOverlays = clickMode !== 'off';
 
@@ -431,8 +504,13 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
       async function render() {
         const page = await pdfDoc.getPage(pageNum);
         if (cancelled) return;
+        const baseVp = page.getViewport({ scale: 1 });
+        baseDimsRef.current = { w: baseVp.width, h: baseVp.height };
+
         const viewport = page.getViewport({ scale });
-        setDims({ w: Math.round(viewport.width), h: Math.round(viewport.height) });
+        const targetW = Math.round(viewport.width);
+        const targetH = Math.round(viewport.height);
+        setDims({ w: targetW, h: targetH });
 
         const canvas = canvasRef.current;
         const textLayerDiv = textLayerRef.current;
@@ -442,34 +520,52 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
           if (canvas.width !== 0) {
             canvas.width = 0;
             canvas.height = 0;
+            renderedScaleRef.current = 0;
             textLayerDiv.innerHTML = '';
           }
           return;
         }
 
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        canvas.width = Math.floor(viewport.width * dpr);
-        canvas.height = Math.floor(viewport.height * dpr);
-        canvas.style.width = `${viewport.width}px`;
-        canvas.style.height = `${viewport.height}px`;
+        const pixelW = Math.floor(viewport.width * dpr);
+        const pixelH = Math.floor(viewport.height * dpr);
 
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        // Stretch existing visible frame smoothly while rendering crisp new frame offscreen
+        if (canvas.width > 0) {
+          canvas.style.width = `${viewport.width}px`;
+          canvas.style.height = `${viewport.height}px`;
+        }
 
-        renderTask = page.render({ canvas, canvasContext: ctx, viewport });
+        // Double-buffered offscreen canvas prevents blank white flicker during resize/zoom
+        const offscreen = document.createElement('canvas');
+        offscreen.width = pixelW;
+        offscreen.height = pixelH;
+        const offCtx = offscreen.getContext('2d');
+        if (!offCtx) return;
+        offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        renderTask = page.render({ canvas: offscreen, canvasContext: offCtx, viewport });
         try {
           await renderTask.promise;
         } catch {
           return;
         }
         if (cancelled) return;
+
+        // Atomic 1-frame blit onto visible canvas (zero blank frame)
+        canvas.width = pixelW;
+        canvas.height = pixelH;
+        canvas.style.width = `${viewport.width}px`;
+        canvas.style.height = `${viewport.height}px`;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(offscreen, 0, 0);
+        }
+        renderedScaleRef.current = scale;
         setCanvasReadyVersion((v) => v + 1);
 
-        textLayerDiv.innerHTML = '';
-        textLayerDiv.style.setProperty('--total-scale-factor', String(viewport.scale));
-        textLayerDiv.style.setProperty('--scale-factor', String(viewport.scale));
-        const textContent = await page.getTextContent();
+        const textContent = await getCachedPageTextContent(pdfDoc, page, pageNum);
         if (cancelled) return;
 
         const TextLayerCtor = (
@@ -483,17 +579,24 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
         ).TextLayer;
 
         if (TextLayerCtor) {
+          const frag = document.createElement('div');
+          frag.style.setProperty('--total-scale-factor', String(viewport.scale));
+          frag.style.setProperty('--scale-factor', String(viewport.scale));
           const tl = new TextLayerCtor({
             textContentSource: textContent,
-            container: textLayerDiv,
+            container: frag,
             viewport,
           });
           textLayerInstance = tl;
           try {
             await tl.render();
           } catch {
-            // ignore cancellation
+            return;
           }
+          if (cancelled) return;
+          textLayerDiv.style.setProperty('--total-scale-factor', String(viewport.scale));
+          textLayerDiv.style.setProperty('--scale-factor', String(viewport.scale));
+          textLayerDiv.replaceChildren(...Array.from(frag.childNodes));
         }
       }
 
@@ -774,11 +877,16 @@ const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
             isTranslatingPage={isTranslatingOverlayPage}
             peekingOriginal={peekingOriginal}
             paperTheme={paperTheme}
+            clickMode={clickMode}
+            documentBodyLineHeight={documentBodyLineHeight}
+            overlayFontFamily={overlayFontFamily}
+            overlayFontScale={overlayFontScale}
             canvasRef={canvasRef}
             canvasReadyVersion={canvasReadyVersion}
             pageDims={dims}
             activeBlockId={activeOverlayBlockId}
             onSelectSentence={onSelectOverlaySentence}
+            onHoverRects={setHoverPreviewRects}
             onHoverOverflow={onHoverOverlayOverflow}
           />
         )}
@@ -980,6 +1088,10 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   translationSettingsKey = '',
   pdfPaperTheme = 'auto',
   onPdfPaperThemeChange,
+  overlayFontFamily = 'sans',
+  overlayFontScale = 0.95,
+  onOverlayFontFamilyChange,
+  onOverlayFontScaleChange,
   translationFontSize = 14,
   hidden = false,
   bridge,
@@ -1032,7 +1144,41 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [dockPinned, setDockPinned] = useState(false);
   const [hostIsDark, setHostIsDark] = useState<boolean>(() => detectHostDarkMode());
   const [showPaperThemeMenu, setShowPaperThemeMenu] = useState(false);
+  const [installableFonts, setInstallableFonts] = useState<InstallableFontInfo[]>([]);
+  const [installingFontId, setInstallingFontId] = useState<InstallableFontId | null>(null);
   const paperThemeMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showPaperThemeMenu) return;
+    bridge
+      .callTool<{ fonts: InstallableFontInfo[] }>('app_list_fonts', {})
+      .then((res) => {
+        if (Array.isArray(res?.fonts)) setInstallableFonts(res.fonts);
+      })
+      .catch(() => {});
+  }, [showPaperThemeMenu, bridge]);
+
+  const handleInstallAcademicFont = useCallback(
+    async (fontId: InstallableFontId) => {
+      if (installingFontId) return;
+      setInstallingFontId(fontId);
+      try {
+        const res = await bridge.callTool<{
+          installedPath: string;
+          font: InstallableFontInfo;
+          fonts: InstallableFontInfo[];
+        }>('app_install_font', { font_id: fontId });
+        if (Array.isArray(res?.fonts)) setInstallableFonts(res.fonts);
+        onOverlayFontFamilyChange?.(fontId);
+        onToast(`已安装字体「${res?.font?.labelZh || fontId}」到系统字体目录，切换生效`);
+      } catch (err) {
+        onToast(`字体安装失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setInstallingFontId(null);
+      }
+    },
+    [installingFontId, bridge, onOverlayFontFamilyChange, onToast]
+  );
 
   const resolvedPaperTheme: ResolvedPaperTheme =
     pdfPaperTheme === 'auto' ? (hostIsDark ? 'dark' : 'white') : pdfPaperTheme;
@@ -1073,6 +1219,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const [scale, setScale] = useState(1.15);
+  const [autoFitWidth, setAutoFitWidth] = useState(true);
+  const firstPageBaseWidthRef = useRef<number>(595);
+  const resizeFitTimerRef = useRef<number | null>(null);
   const [displayScalePct, setDisplayScalePct] = useState(115);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageInput, setPageInput] = useState('1');
@@ -1157,6 +1306,16 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [overlayBlocksByPage, setOverlayBlocksByPage] = useState<
     Map<number, PaperOverlayBlock[]>
   >(() => new Map());
+
+  // Compute ONE single uniform body line height across the entire paper so every page & paragraph matches
+  const documentBodyLineHeight = useMemo(() => {
+    const allBlocks: PaperOverlayBlock[] = [];
+    for (const list of overlayBlocksByPage.values()) {
+      for (const b of list) allBlocks.push(b);
+    }
+    if (allBlocks.length === 0) return undefined;
+    return computeUniformBodyLineHeight(allBlocks);
+  }, [overlayBlocksByPage]);
   const [overlayTranslatedPages, setOverlayTranslatedPages] = useState<Set<number>>(
     () => new Set()
   );
@@ -1164,6 +1323,10 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     () => new Set()
   );
   const [overlayRunning, setOverlayRunning] = useState(false);
+  const [overlayFailedUnits, setOverlayFailedUnits] = useState<
+    Map<string, LogicalOverlayUnit>
+  >(() => new Map());
+  const [retryingFailedOverlay, setRetryingFailedOverlay] = useState(false);
   const [peekingKeyHeld, setPeekingKeyHeld] = useState(false);
   const [peekingBtnHeld, setPeekingBtnHeld] = useState(false);
   const peekingOriginal = peekingKeyHeld || peekingBtnHeld;
@@ -1204,6 +1367,86 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  // Auto-Fit Width ResizeObserver: smoothly GPU-scales during window/pane resize drag,
+  // then commits a crisp offscreen-buffered redraw after 120ms settle with ZERO flicker.
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container || !pdfDoc || !autoFitWidth || hidden) return;
+
+    const computeFitScale = (clientW: number): number => {
+      const baseW = firstPageBaseWidthRef.current || 595;
+      const avail = Math.max(240, clientW - 28);
+      return Number(
+        Math.max(MIN_SCALE, Math.min(MAX_SCALE, avail / baseW)).toFixed(3)
+      );
+    };
+
+    const syncWidth = (clientW: number, immediate: boolean) => {
+      if (clientW <= 60) return;
+      const targetScale = computeFitScale(clientW);
+      if (Math.abs(targetScale - committedScaleRef.current) < 0.012) {
+        if (stackRef.current) stackRef.current.style.transform = '';
+        return;
+      }
+
+      if (immediate) {
+        if (resizeFitTimerRef.current) {
+          window.clearTimeout(resizeFitTimerRef.current);
+          resizeFitTimerRef.current = null;
+        }
+        if (stackRef.current) stackRef.current.style.transform = '';
+        setScale(targetScale);
+        return;
+      }
+
+      // Live 60fps GPU preview while dragging split-pane or window edge
+      if (stackRef.current) {
+        const ratio = targetScale / committedScaleRef.current;
+        stackRef.current.style.transformOrigin = 'top center';
+        stackRef.current.style.transform = `scale(${ratio})`;
+      }
+      setDisplayScalePct(Math.round(targetScale * 100));
+
+      if (resizeFitTimerRef.current) {
+        window.clearTimeout(resizeFitTimerRef.current);
+      }
+      resizeFitTimerRef.current = window.setTimeout(() => {
+        resizeFitTimerRef.current = null;
+        const latestW = scrollRef.current?.clientWidth || clientW;
+        const finalScale = computeFitScale(latestW);
+        if (stackRef.current) {
+          stackRef.current.style.transform = '';
+          stackRef.current.style.transformOrigin = '';
+        }
+        if (Math.abs(finalScale - committedScaleRef.current) >= 0.008) {
+          setScale(finalScale);
+        }
+      }, 120);
+    };
+
+    // Fit immediately when autoFitWidth is turned on or returning from hidden tab
+    syncWidth(container.clientWidth, true);
+
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width;
+      if (typeof w === 'number' && w > 60) {
+        syncWidth(w, false);
+      }
+    });
+    ro.observe(container);
+    return () => {
+      ro.disconnect();
+      if (resizeFitTimerRef.current) {
+        window.clearTimeout(resizeFitTimerRef.current);
+        resizeFitTimerRef.current = null;
+      }
+      if (stackRef.current) {
+        stackRef.current.style.transform = '';
+        stackRef.current.style.transformOrigin = '';
+      }
+    };
+  }, [pdfDoc, autoFitWidth, hidden]);
 
   // Extract multi-level Table of Contents (H1 / H2 / H3) from PDF outline, font hierarchy, and layout headings
   useEffect(() => {
@@ -1369,6 +1612,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       }
 
       pendingScaleRef.current = clamped;
+      setAutoFitWidth(false);
       const ratio = clamped / baseScale;
       stack.style.transform = `scale(${ratio})`;
       setDisplayScalePct(Math.round(clamped * 100));
@@ -1514,13 +1758,15 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       if (e.metaKey || e.ctrlKey) {
         if (e.key === '=' || e.key === '+') {
           e.preventDefault();
+          setAutoFitWidth(false);
           setScale((s) => Math.min(MAX_SCALE, Number((s + 0.15).toFixed(2))));
         } else if (e.key === '-') {
           e.preventDefault();
+          setAutoFitWidth(false);
           setScale((s) => Math.max(MIN_SCALE, Number((s - 0.15).toFixed(2))));
         } else if (e.key === '0') {
           e.preventDefault();
-          setScale(1.15);
+          setAutoFitWidth(true);
         } else if (e.key.toLowerCase() === 'f') {
           e.preventDefault();
           setShowFind(true);
@@ -1583,6 +1829,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       setOverlayTranslatedPages(new Set());
       setOverlayActivePages(new Set());
       setOverlayRunning(false);
+      setOverlayFailedUnits(new Map());
+      setRetryingFailedOverlay(false);
       setActiveOverlayBlockId(undefined);
       setOverflowHover(null);
       setOverlayPopover(null);
@@ -1674,9 +1922,13 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
         const firstPage = await loadedDoc.getPage(1);
         const vp = firstPage.getViewport({ scale: 1 });
+        firstPageBaseWidthRef.current = vp.width || 595;
         const containerW = scrollRef.current?.clientWidth || 640;
-        const ideal = Math.max(0.7, Math.min(1.6, (containerW - 36) / vp.width));
-        setScale(Number(ideal.toFixed(2)));
+        const ideal = Math.max(
+          MIN_SCALE,
+          Math.min(MAX_SCALE, (containerW - 28) / firstPageBaseWidthRef.current)
+        );
+        setScale(Number(ideal.toFixed(3)));
         setPdfDoc(loadedDoc);
         onPdfDocChangeRef.current?.(loadedDoc);
         setCurrentPage(1);
@@ -2039,6 +2291,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       overlayRunTokenRef.current++;
       setOverlayRunning(false);
       setOverlayActivePages(new Set());
+      setOverlayFailedUnits(new Map());
       setOverflowHover(null);
       return;
     }
@@ -2155,8 +2408,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         setHasSavedOverlay(true);
       };
 
-      const BATCH_SIZE = 7;
-      const WORKER_COUNT = 2;
+      const BATCH_SIZE = 5;
+      const WORKER_COUNT = 1;
 
       const workerLoop = async () => {
         while (overlayRunTokenRef.current === token) {
@@ -2247,6 +2500,22 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                     })),
                   })),
                 });
+              } catch (batchErr) {
+                pageHadError = true;
+                setOverlayFailedUnits((prev) => {
+                  const next = new Map(prev);
+                  for (const u of chunk) next.set(u.logicalId, u);
+                  return next;
+                });
+                if (!firstErrorNotified && overlayRunTokenRef.current === token) {
+                  firstErrorNotified = true;
+                  onToast(
+                    `部分段落翻译失败，可点击顶部「重译」按钮补译：${
+                      batchErr instanceof Error ? batchErr.message : String(batchErr)
+                    }`
+                  );
+                }
+                continue;
               } finally {
                 for (const id of chunkSliceIds) {
                   inFlightSliceIds.delete(id);
@@ -2255,11 +2524,30 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
               if (overlayRunTokenRef.current !== token) break;
               mergeIncomingBlocks(batchRes.blocks || []);
+
+              const failedIds = new Set((batchRes.errors || []).map((e) => e.logicalId));
+              setOverlayFailedUnits((prev) => {
+                let changed = false;
+                const next = new Map(prev);
+                for (const u of chunk) {
+                  if (failedIds.has(u.logicalId)) {
+                    next.set(u.logicalId, u);
+                    changed = true;
+                  } else if (next.has(u.logicalId)) {
+                    next.delete(u.logicalId);
+                    changed = true;
+                  }
+                }
+                return changed ? next : prev;
+              });
+
               if (batchRes.errors && batchRes.errors.length > 0) {
                 pageHadError = true;
                 if (!firstErrorNotified) {
                   firstErrorNotified = true;
-                  onToast(`部分段落翻译暂未完成：${batchRes.errors[0].error}`);
+                  onToast(
+                    `有段落翻译暂未成功（可点工具栏补译）：${batchRes.errors[0].error}`
+                  );
                 }
               }
             }
@@ -2300,6 +2588,103 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       overlayRunTokenRef.current++;
     };
   }, [overlayEnabled, pdfDoc, layout, paper.paperId, bridge, onToast]);
+
+  const handleRetryFailedOverlayUnits = useCallback(async () => {
+    if (!pdfDoc || !overlayEnabled || !isParsed || retryingFailedOverlay) return;
+    const targets = Array.from(overlayFailedUnits.values());
+    if (targets.length === 0) return;
+
+    setRetryingFailedOverlay(true);
+    const remainingFailed = new Map<string, LogicalOverlayUnit>(overlayFailedUnits);
+    let recoveredCount = 0;
+
+    try {
+      const BATCH_SIZE = 4;
+      for (let start = 0; start < targets.length; start += BATCH_SIZE) {
+        const chunk = targets.slice(start, start + BATCH_SIZE);
+        try {
+          const res = await bridge.callTool<{
+            blocks: PaperOverlayBlock[];
+            errors?: Array<{ logicalId: string; error: string }>;
+          }>('app_translate_overlay_batch', {
+            paper_id: paper.paperId,
+            layout_source: 'paddle',
+            total_pages: pdfDoc.numPages,
+            bilibili_model: bilibiliModel,
+            force_refresh: true,
+            items: chunk.map((u) => ({
+              logical_id: u.logicalId,
+              text: u.text,
+              kind: u.kind,
+              heading_level: u.headingLevel,
+              is_bold: u.isBold,
+              slices: u.slices.map((s) => ({
+                id: s.id,
+                page: s.page,
+                order: s.order,
+                heading_level: s.headingLevel,
+                is_bold: s.isBold,
+                bbox: s.bbox,
+                avg_line_height: s.avgLineHeight,
+                source_text: s.sourceText,
+                region_id: s.regionId,
+              })),
+            })),
+          });
+
+          const incoming = res.blocks || [];
+          if (incoming.length > 0) {
+            setOverlayBlocksByPage((prev) => {
+              const next = new Map(prev);
+              for (const blk of incoming) {
+                const list = [...(next.get(blk.page) || [])];
+                const idx = list.findIndex((x) => x.id === blk.id);
+                if (idx >= 0) list[idx] = blk;
+                else list.push(blk);
+                list.sort(
+                  (a, b) => (a.order ?? 0) - (b.order ?? 0) || a.bbox.y - b.bbox.y
+                );
+                next.set(blk.page, list);
+              }
+              return next;
+            });
+            setHasSavedOverlay(true);
+          }
+
+          const stillErrIds = new Set((res.errors || []).map((e) => e.logicalId));
+          for (const u of chunk) {
+            if (!stillErrIds.has(u.logicalId)) {
+              remainingFailed.delete(u.logicalId);
+              recoveredCount++;
+            }
+          }
+          setOverlayFailedUnits(new Map(remainingFailed));
+        } catch {
+          // keep chunk in remainingFailed
+        }
+      }
+
+      if (remainingFailed.size === 0) {
+        onToast(`已补译全部 ${recoveredCount} 个失败段落`);
+      } else if (recoveredCount > 0) {
+        onToast(`已补译 ${recoveredCount} 段，仍有 ${remainingFailed.size} 段失败，可再次重试`);
+      } else {
+        onToast(`仍有 ${remainingFailed.size} 段翻译失败，请检查网络或切换翻译引擎后重试`);
+      }
+    } finally {
+      setRetryingFailedOverlay(false);
+    }
+  }, [
+    pdfDoc,
+    overlayEnabled,
+    isParsed,
+    retryingFailedOverlay,
+    overlayFailedUnits,
+    bridge,
+    paper.paperId,
+    bilibiliModel,
+    onToast,
+  ]);
 
   const handleRetranslateCurrentOverlayPage = useCallback(async () => {
     if (!pdfDoc || !overlayEnabled || !isParsed) return;
@@ -2381,6 +2766,18 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         return next;
       });
       setOverlayTranslatedPages((prev) => new Set(prev).add(pageNum));
+      setOverlayFailedUnits((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Map(prev);
+        let changed = false;
+        for (const [lid, u] of next.entries()) {
+          if (u.slices.some((s) => s.page === pageNum)) {
+            next.delete(lid);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
       setHasSavedOverlay(true);
       onToast(`已重新翻译第 ${pageNum} 页`);
     } catch (err) {
@@ -2894,15 +3291,21 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     }
   };
 
-  const fitWidth = async () => {
+  const toggleAutoFitWidth = async () => {
+    if (autoFitWidth) {
+      setAutoFitWidth(false);
+      return;
+    }
+    setAutoFitWidth(true);
     if (!pdfDoc || !scrollRef.current) return;
     const p = await pdfDoc.getPage(currentPage);
     const vp = p.getViewport({ scale: 1 });
+    firstPageBaseWidthRef.current = vp.width || firstPageBaseWidthRef.current;
     const next = Math.max(
       MIN_SCALE,
-      Math.min(MAX_SCALE, (scrollRef.current.clientWidth - 36) / vp.width)
+      Math.min(MAX_SCALE, (scrollRef.current.clientWidth - 28) / firstPageBaseWidthRef.current)
     );
-    setScale(Number(next.toFixed(2)));
+    setScale(Number(next.toFixed(3)));
   };
 
   const handleStartResizeDock = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -3081,6 +3484,26 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                       className={overlayActivePages.has(currentPage) ? 'spin' : ''}
                     />
                   </button>
+                  {overlayFailedUnits.size > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm overlay-retry-failed-btn"
+                      disabled={retryingFailedOverlay}
+                      onClick={handleRetryFailedOverlayUnits}
+                      title="仅重新翻译未成功的段落（不重复翻译已成功段落）"
+                    >
+                      {retryingFailedOverlay ? (
+                        <Loader2 size={12} className="spin" />
+                      ) : (
+                        <AlertCircle size={12} />
+                      )}
+                      <span>
+                        {retryingFailedOverlay
+                          ? '补译中…'
+                          : `${overlayFailedUnits.size} 段失败 · 点此重译`}
+                      </span>
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -3147,26 +3570,32 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
           <button
             className="btn btn-ghost btn-icon btn-sm"
-            onClick={() =>
-              setScale((s) => Math.max(MIN_SCALE, Number((s - 0.15).toFixed(2))))
-            }
+            onClick={() => {
+              setAutoFitWidth(false);
+              setScale((s) => Math.max(MIN_SCALE, Number((s - 0.15).toFixed(2))));
+            }}
             title="缩小（支持触摸板双指捏合）"
           >
             <ZoomOut size={14} />
           </button>
           <button
-            className="btn btn-ghost btn-sm"
-            onClick={fitWidth}
-            title="适应宽度（支持触摸板捏合与 Cmd+/-/0）"
-            style={{ minWidth: 46 }}
+            className={`btn btn-sm ${autoFitWidth ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={toggleAutoFitWidth}
+            title={
+              autoFitWidth
+                ? '已开启自适应铺满页面（跟随窗口与单/双栏自动缩放；点击关闭）'
+                : '开启自适应铺满页面（Cmd+0）'
+            }
+            style={{ minWidth: 56 }}
           >
-            {displayScalePct}%
+            自适应 {displayScalePct}%
           </button>
           <button
             className="btn btn-ghost btn-icon btn-sm"
-            onClick={() =>
-              setScale((s) => Math.min(MAX_SCALE, Number((s + 0.15).toFixed(2))))
-            }
+            onClick={() => {
+              setAutoFitWidth(false);
+              setScale((s) => Math.min(MAX_SCALE, Number((s + 0.15).toFixed(2))));
+            }}
             title="放大（支持触摸板双指捏合）"
           >
             <ZoomIn size={14} />
@@ -3185,9 +3614,11 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               type="button"
               className={`btn btn-sm ${showPaperThemeMenu ? 'btn-primary' : 'btn-ghost'}`}
               onClick={() => setShowPaperThemeMenu((v) => !v)}
-              title="切换论文阅读纸张背景（跟随主题 / 白 / 羊皮米 / 护眼绿 / 暗夜）"
+              title="阅读排版与纸面背景（背景色 / 全文译字体与字号 / 安装开源学术字体）"
             >
-              <Palette size={13} />
+              <span style={{ fontWeight: 700, fontSize: 12, letterSpacing: '-0.02em' }}>
+                Aa
+              </span>
               <span
                 className="paper-theme-swatch-dot"
                 style={{
@@ -3198,28 +3629,157 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               />
             </button>
             {showPaperThemeMenu && (
-              <div className="paper-theme-popover">
+              <div className="paper-theme-popover typography-popover">
                 <div className="paper-theme-popover-title">阅读背景</div>
-                {PDF_PAPER_THEME_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    className={`paper-theme-option${pdfPaperTheme === opt.id ? ' active' : ''}`}
-                    onClick={() => {
-                      onPdfPaperThemeChange?.(opt.id);
-                      setShowPaperThemeMenu(false);
-                    }}
-                  >
-                    <span
-                      className="paper-theme-option-swatch"
-                      style={{ background: opt.swatch }}
-                    />
-                    <span className="paper-theme-option-text">
-                      <span className="paper-theme-option-label">{opt.label}</span>
-                      <span className="paper-theme-option-hint">{opt.hint}</span>
+                <div className="paper-theme-swatch-row">
+                  {PDF_PAPER_THEME_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`paper-theme-swatch-pill${
+                        pdfPaperTheme === opt.id ? ' active' : ''
+                      }`}
+                      title={opt.hint}
+                      onClick={() => onPdfPaperThemeChange?.(opt.id)}
+                    >
+                      <span
+                        className="paper-theme-option-swatch"
+                        style={{ background: opt.swatch }}
+                      />
+                      <span>{opt.label}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="typography-popover-divider" />
+
+                <div className="typography-size-row">
+                  <span className="paper-theme-popover-title" style={{ padding: 0 }}>
+                    全文译字号
+                  </span>
+                  <div className="font-size-stepper">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={overlayFontScale <= 0.75}
+                      onClick={() =>
+                        onOverlayFontScaleChange?.(
+                          Number(Math.max(0.75, overlayFontScale - 0.05).toFixed(2))
+                        )
+                      }
+                      title="缩小译文字号"
+                    >
+                      A-
+                    </button>
+                    <span className="font-size-stepper-val">
+                      {Math.round(overlayFontScale * 100)}%
                     </span>
-                  </button>
-                ))}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={overlayFontScale >= 1.3}
+                      onClick={() =>
+                        onOverlayFontScaleChange?.(
+                          Number(Math.min(1.3, overlayFontScale + 0.05).toFixed(2))
+                        )
+                      }
+                      title="放大译文字号"
+                    >
+                      A+
+                    </button>
+                    {Math.abs(overlayFontScale - 0.95) > 0.005 && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ fontSize: 10.5 }}
+                        onClick={() => onOverlayFontScaleChange?.(0.95)}
+                      >
+                        重置
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="typography-popover-divider" />
+
+                <div className="paper-theme-popover-title">全文译字体（系统内置）</div>
+                <div className="typography-font-grid">
+                  {SYSTEM_OVERLAY_FONTS.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className={`typography-font-chip${
+                        overlayFontFamily === f.id ? ' active' : ''
+                      }`}
+                      style={{ fontFamily: f.sampleFont }}
+                      onClick={() => onOverlayFontFamilyChange?.(f.id)}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                {installableFonts.length > 0 && (
+                  <>
+                    <div
+                      className="paper-theme-popover-title"
+                      style={{ marginTop: 6 }}
+                    >
+                      精选开源学术字体（一键安装至系统）
+                    </div>
+                    <div className="typography-install-list">
+                      {installableFonts.map((f) => {
+                        const isSelected = overlayFontFamily === f.id;
+                        const isInstalling = installingFontId === f.id;
+                        return (
+                          <div
+                            key={f.id}
+                            className={`typography-install-row${
+                              isSelected ? ' active' : ''
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              className="typography-install-select"
+                              style={{ fontFamily: f.familyCss }}
+                              onClick={() => onOverlayFontFamilyChange?.(f.id)}
+                              title={f.subtitleZh}
+                            >
+                              <span className="typography-install-name">
+                                {f.labelZh}
+                                {f.installed && (
+                                  <Check
+                                    size={11}
+                                    style={{ color: 'var(--success)' }}
+                                  />
+                                )}
+                              </span>
+                              <span className="typography-install-sub">
+                                {f.installed ? '已安装本机' : f.sizeHint}
+                              </span>
+                            </button>
+                            {!f.installed && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={Boolean(installingFontId)}
+                                onClick={() => void handleInstallAcademicFont(f.id)}
+                                title={`下载并安装 ${f.labelZh} 到本机字体目录`}
+                              >
+                                {isInstalling ? (
+                                  <Loader2 size={11} className="spin" />
+                                ) : (
+                                  <Download size={11} />
+                                )}
+                                {isInstalling ? '安装中' : '安装'}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -3563,6 +4123,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   peekingOriginal={peekingOriginal}
                   activeOverlayBlockId={activeOverlayBlockId}
                   paperTheme={resolvedPaperTheme}
+                  documentBodyLineHeight={documentBodyLineHeight}
+                  overlayFontFamily={overlayFontFamily}
+                  overlayFontScale={overlayFontScale}
                   onSelectMark={handleClickExistingMark}
                   onSelectOverlaySentence={handleSelectOverlaySentence}
                   onHoverOverlayOverflow={setOverflowHover}

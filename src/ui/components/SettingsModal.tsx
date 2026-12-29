@@ -23,7 +23,10 @@ import {
   type BilibiliTranslateModel,
   type CliEngineKind,
   type CliInstallJobStatus,
+  type InstallableFontId,
+  type InstallableFontInfo,
   type JournalMetrics,
+  type OverlayFontFamily,
   type PdfPaperTheme,
   type PublicPluginSettings,
   type ThemePreset,
@@ -48,6 +51,8 @@ interface SettingsModalProps {
   onSaved: (next: PublicPluginSettings, engineSummary?: AiEngineSummary) => void;
   onThemePresetChange?: (preset: ThemePreset) => void;
   onPdfPaperThemeChange?: (paperTheme: PdfPaperTheme) => void;
+  onOverlayFontFamilyChange?: (family: OverlayFontFamily) => void;
+  onOverlayFontScaleChange?: (scale: number) => void;
   onTitleDisplayModeChange?: (mode: TitleDisplayMode) => void;
   onUiFontSizeChange?: (size: number) => void;
   onTranslationFontSizeChange?: (size: number) => void;
@@ -86,6 +91,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSaved,
   onThemePresetChange,
   onPdfPaperThemeChange,
+  onOverlayFontFamilyChange,
+  onOverlayFontScaleChange,
   onTitleDisplayModeChange,
   onUiFontSizeChange,
   onTranslationFontSizeChange,
@@ -105,6 +112,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [pdfPaperTheme, setPdfPaperTheme] = useState<PdfPaperTheme>(
     settings.pdfPaperTheme || 'auto'
   );
+  const [overlayFontFamily, setOverlayFontFamily] = useState<OverlayFontFamily>(
+    settings.overlayFontFamily || 'sans'
+  );
+  const [overlayFontScale, setOverlayFontScale] = useState<number>(
+    settings.overlayFontScale ?? 0.95
+  );
+  const [installableFonts, setInstallableFonts] = useState<InstallableFontInfo[]>([]);
+  const [installingFontId, setInstallingFontId] = useState<InstallableFontId | null>(null);
+  const [fontInstallFeedback, setFontInstallFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeTab !== 'appearance') return;
+    bridge
+      .callTool<{ fonts: InstallableFontInfo[] }>('app_list_fonts', {})
+      .then((res) => {
+        if (Array.isArray(res?.fonts)) setInstallableFonts(res.fonts);
+      })
+      .catch(() => {});
+  }, [activeTab, bridge]);
+
+  const handleInstallFontInSettings = async (fontId: InstallableFontId) => {
+    if (installingFontId) return;
+    setInstallingFontId(fontId);
+    setFontInstallFeedback(null);
+    try {
+      const res = await bridge.callTool<{
+        installedPath: string;
+        font: InstallableFontInfo;
+        fonts: InstallableFontInfo[];
+      }>('app_install_font', { font_id: fontId });
+      if (Array.isArray(res?.fonts)) setInstallableFonts(res.fonts);
+      setOverlayFontFamily(fontId);
+      onOverlayFontFamilyChange?.(fontId);
+      setFontInstallFeedback(
+        `已安装「${res?.font?.labelZh || fontId}」至 ${res?.installedPath || '系统字体目录'}`
+      );
+    } catch (err) {
+      setFontInstallFeedback(
+        `安装失败：${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setInstallingFontId(null);
+    }
+  };
   const [titleDisplayMode, setTitleDisplayMode] = useState<TitleDisplayMode>(
     settings.titleDisplayMode || 'original'
   );
@@ -581,6 +632,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         autoTagOnImport,
         themePreset,
         pdfPaperTheme,
+        overlayFontFamily,
+        overlayFontScale,
         titleDisplayMode,
         uiFontSize,
         translationFontSize,
@@ -1097,6 +1150,134 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ))}
                     </div>
                   </div>
+
+                  <div className="settings-switch-row">
+                    <span>全文译正文统一字号倍率</span>
+                    <div className="font-size-stepper">
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={overlayFontScale <= 0.75}
+                        onClick={() => {
+                          const next = Number(
+                            Math.max(0.75, overlayFontScale - 0.05).toFixed(2)
+                          );
+                          setOverlayFontScale(next);
+                          onOverlayFontScaleChange?.(next);
+                        }}
+                      >
+                        A-
+                      </button>
+                      <span className="font-size-stepper-val">
+                        {Math.round(overlayFontScale * 100)}%
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={overlayFontScale >= 1.3}
+                        onClick={() => {
+                          const next = Number(
+                            Math.min(1.3, overlayFontScale + 0.05).toFixed(2)
+                          );
+                          setOverlayFontScale(next);
+                          onOverlayFontScaleChange?.(next);
+                        }}
+                      >
+                        A+
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="settings-switch-row">
+                    <span>全文译阅读字体</span>
+                    <select
+                      className="select"
+                      style={{ width: 'auto', minWidth: 165 }}
+                      value={overlayFontFamily}
+                      onChange={(e) => {
+                        const next = e.target.value as OverlayFontFamily;
+                        setOverlayFontFamily(next);
+                        onOverlayFontFamilyChange?.(next);
+                      }}
+                    >
+                      <option value="sans">系统黑体（苹方 / 微软雅黑）</option>
+                      <option value="serif">学术宋体（Songti / SimSun）</option>
+                      <option value="kaiti">书卷楷体（Kaiti / KaiTi）</option>
+                      <option value="fangsong">公文仿宋（STFangsong）</option>
+                      <option value="lxgw">霞鹜文楷 Lite（开源推荐）</option>
+                      <option value="source-serif">思源宋体 SC（开源期刊）</option>
+                      <option value="source-sans">思源黑体 SC（开源无衬线）</option>
+                    </select>
+                  </div>
+
+                  {installableFonts.length > 0 && (
+                    <div className="settings-font-installer-box">
+                      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                        一键安装精选开源学术字体（下载至本机系统字体目录，自动复用 GitHub 代理）
+                      </div>
+                      <div className="cache-overview-list" style={{ marginTop: 4 }}>
+                        {installableFonts.map((f) => (
+                          <div key={f.id} className="cache-bucket-row">
+                            <div className="cache-bucket-info">
+                              <span
+                                className="cache-bucket-title"
+                                style={{ fontFamily: f.familyCss }}
+                              >
+                                {f.labelZh}
+                              </span>
+                              <span className="cache-bucket-meta">
+                                {f.subtitleZh} · {f.installed ? '已安装本机' : f.sizeHint}
+                              </span>
+                            </div>
+                            {f.installed ? (
+                              <button
+                                type="button"
+                                className={`btn btn-sm ${
+                                  overlayFontFamily === f.id ? 'btn-primary' : 'btn-ghost'
+                                }`}
+                                onClick={() => {
+                                  setOverlayFontFamily(f.id);
+                                  onOverlayFontFamilyChange?.(f.id);
+                                }}
+                              >
+                                {overlayFontFamily === f.id ? '使用中' : '选用'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                disabled={Boolean(installingFontId)}
+                                onClick={() => void handleInstallFontInSettings(f.id)}
+                              >
+                                {installingFontId === f.id ? (
+                                  <>
+                                    <Loader2 size={12} className="spin" /> 安装中…
+                                  </>
+                                ) : (
+                                  <>
+                                    <Download size={12} /> 安装
+                                  </>
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                      {fontInstallFeedback && (
+                        <div
+                          style={{
+                            marginTop: 6,
+                            fontSize: 11.5,
+                            color: fontInstallFeedback.startsWith('安装失败')
+                              ? 'var(--danger)'
+                              : 'var(--success)',
+                          }}
+                        >
+                          {fontInstallFeedback}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="settings-switch-row">
                     <span>底部精读译文字号</span>

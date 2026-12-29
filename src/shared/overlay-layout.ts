@@ -1,6 +1,7 @@
 import type {
   MarkRect,
   OverlayBlockKind,
+  OverlayFontFamily,
   PaperRegion,
 } from './types.js';
 import {
@@ -155,6 +156,101 @@ export function joinOverlayContinuedText(a: string, b: string): string {
   return `${left} ${right}`;
 }
 
+const PURE_SUPERSCRIPT_CITE_TEXT_RE =
+  /^[\[\(\s]*\d{1,3}(?:\s*[-–—,;\s]\s*\d{1,3})*[\]\)\s]*$/;
+
+const SCIENTIFIC_EXPONENT_PRECEDER_RE =
+  /(?:10|×|\bx|\b[eE]|\^|[−\-+±=<>≤≥/]|m|cm|mm|km|μm|nm|kg|mg|μg|mol|mmol|g|L|mL|μL|s|ms|K|°|R|r|χ|t|F|z|O|H|N|C|Ca|Mg|Na|Cl|Fe|Zn|CO|SO|NO|PO|NH|CH)\s*$/;
+
+/**
+ * Strip inline numeric bibliographic citations (`[1]`, `[1,2]`, `[3-5]`, Unicode superscripts,
+ * and flattened trailing superscript digits like `...asthma.12,13 `) while strictly preserving
+ * experimental values, P-values, CIs, units (`m²`, `10⁶`), and gene/protein symbols (`IL-13`).
+ */
+export function stripInlineNumericCitations(text: string): string {
+  if (!text) return '';
+  let out = text;
+
+  // 1. Bracketed numeric citations like [1], [1, 2], [3-5], [1, 4–7, 12]
+  // Preserve statistical intervals like `95% CI [1.2-3.4]` or `IQR [10-20]`
+  out = out.replace(
+    /(?<![=<>≤≥±\d])\s*\[\s*\d{1,3}(?:\s*[-–—,;\s]\s*\d{1,3})*\s*\](?=\s*[,.;:!?）\)\s]|$)/g,
+    (match, offset: number, full: string) => {
+      const before = full.slice(Math.max(0, offset - 18), offset);
+      if (/\b(?:CI|IQR|range|SD|SE|95%|90%|99%)\s*$/i.test(before)) {
+        return match;
+      }
+      return '';
+    }
+  );
+
+  // 2. Unicode superscript numeric citations (¹²³, ¹,², ¹–³), preserving unit/stat exponents (m², cm³, R², χ², 10⁶)
+  out = out.replace(
+    /([.,;:!?)"'”’\]a-zA-Z\d])\s*([¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–—]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*)/g,
+    (match, prevChar: string, sup: string, offset: number, full: string) => {
+      const before = full.slice(Math.max(0, offset - 8), offset + 1);
+      if (SCIENTIFIC_EXPONENT_PRECEDER_RE.test(before)) {
+        return match;
+      }
+      // Preserve powers like `2³` or `10⁶` (preceded by standalone integer), strip after decimals like `0.89¹⁴`
+      if (/\d/.test(prevChar) && !/\.\d+$/.test(before)) {
+        return match;
+      }
+      return prevChar;
+    }
+  );
+
+  // 3. Flattened PDF superscript digits glued right after sentence/clause punctuation
+  // Negative lookbehind `(?<!\d)` strictly protects decimal numbers like `0.001` or `1.2`!
+  out = out.replace(
+    /(?<!\d)([.!?;:)"'”’])(\d{1,3}(?:\s*[-–—,]\s*\d{1,3})*)(?=\s+(?:[A-Z\u4e00-\u9fff"“‘'(\[]|and\b|or\b|but\b|which\b|that\b|where\b|while\b|however\b|although\b)|$)/g,
+    '$1'
+  );
+  out = out.replace(
+    /(?<!\d)(,)(\d{1,3}(?:\s*[-–—,]\s*\d{1,3})*)(?=\s+(?:[a-zA-Z\u4e00-\u9fff"“‘'(\[]))/g,
+    '$1'
+  );
+
+  return out
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function isSuperscriptCitationSpan(
+  sp: RawPageTextSpan,
+  line: { items: RawPageTextSpan[]; centerY: number; avgH: number }
+): boolean {
+  const txt = sp.text.trim();
+  if (!txt || !PURE_SUPERSCRIPT_CITE_TEXT_RE.test(txt)) return false;
+
+  // Must sit vertically above baseline center (superscript position, NOT subscript like H2O / IL-13)
+  const spCy = sp.y + sp.h / 2;
+  const isElevated =
+    spCy < line.centerY - line.avgH * 0.08 ||
+    sp.y + sp.h <= line.centerY + line.avgH * 0.22;
+  if (!isElevated) return false;
+
+  // Check immediately preceding span on the same line to avoid stripping 10^6, R^2, m^2, etc.
+  let prevSpan: RawPageTextSpan | null = null;
+  let bestGap = Infinity;
+  for (const it of line.items) {
+    if (it.x + it.w <= sp.x + 0.008) {
+      const gap = sp.x - (it.x + it.w);
+      if (gap >= -0.01 && gap < bestGap) {
+        bestGap = gap;
+        prevSpan = it;
+      }
+    }
+  }
+  if (!prevSpan) return false;
+  const prevText = prevSpan.text.trimEnd();
+  if (!prevText) return false;
+  if (SCIENTIFIC_EXPONENT_PRECEDER_RE.test(prevText)) return false;
+
+  // Confirm preceded by sentence/clause punctuation or a word (typical citation anchor)
+  return /[.,;:!?)"'”’\]a-zA-Z%]$/.test(prevText);
+}
 function stripTrailingCitations(text: string): string {
   return text
     .trim()
@@ -317,6 +413,8 @@ export function clusterOverlayLines(
 
   interface MutableLine {
     items: RawPageTextSpan[];
+    x1: number;
+    x2: number;
     y1: number;
     y2: number;
     centerY: number;
@@ -324,18 +422,28 @@ export function clusterOverlayLines(
     weight: number;
   }
 
+  const maxInlineGap = Math.max(0.045, medH * 3.8);
   const rawLines: MutableLine[] = [];
   for (const item of sortedPrimary) {
     const itemCy = item.y + item.h / 2;
     let bestLine: MutableLine | null = null;
     let bestDiff = Infinity;
 
-    for (let li = rawLines.length - 1; li >= Math.max(0, rawLines.length - 6); li--) {
+    for (let li = rawLines.length - 1; li >= Math.max(0, rawLines.length - 8); li--) {
       const line = rawLines[li];
       const refH = Math.max(medH, Math.min(line.avgH, item.h));
       const diff = Math.abs(itemCy - line.centerY);
       const overlap = Math.min(item.y + item.h, line.y2) - Math.max(item.y, line.y1);
       const minH = Math.max(0.002, Math.min(item.h, line.y2 - line.y1));
+
+      // Never merge two spans across a column-gutter horizontal gap!
+      const horizGap =
+        item.x >= line.x2
+          ? item.x - line.x2
+          : line.x1 >= item.x + item.w
+            ? line.x1 - (item.x + item.w)
+            : 0;
+      if (horizGap > maxInlineGap) continue;
 
       if (
         (diff <= Math.max(0.0038, refH * 0.48) || overlap >= minH * 0.45) &&
@@ -354,12 +462,16 @@ export function clusterOverlayLines(
       bestLine.avgH =
         (bestLine.avgH * bestLine.weight + item.h * w) / (bestLine.weight + w);
       bestLine.weight += w;
+      bestLine.x1 = Math.min(bestLine.x1, item.x);
+      bestLine.x2 = Math.max(bestLine.x2, item.x + item.w);
       bestLine.y1 = Math.min(bestLine.y1, item.y);
       bestLine.y2 = Math.max(bestLine.y2, item.y + item.h);
     } else {
       const w = Math.max(1, item.text.trim().length);
       rawLines.push({
         items: [item],
+        x1: item.x,
+        x2: item.x + item.w,
         y1: item.y,
         y2: item.y + item.h,
         centerY: itemCy,
@@ -401,10 +513,15 @@ export function clusterOverlayLines(
     }
 
     if (bestLine && bestScore < 2.2) {
-      bestLine.items.push(sp);
+      // Drop pure bibliographic superscript citation spans (e.g. `1,2`, `12-15`) cleanly before joining
+      if (!isSuperscriptCitationSpan(sp, bestLine)) {
+        bestLine.items.push(sp);
+      }
     } else {
       rawLines.push({
         items: [sp],
+        x1: sp.x,
+        x2: sp.x + sp.w,
         y1: sp.y,
         y2: sp.y + sp.h,
         centerY: spCy,
@@ -838,57 +955,149 @@ export function extractPageOverlaySlices(params: {
   const paddleVisualRegions = paddleRegions.filter(
     (r) => r.kind === 'figure' || r.kind === 'table' || r.kind === 'formula'
   );
-  const slices: ExtractedOverlaySlice[] = [];
-  const slicesByRegionId = new Map<string, ExtractedOverlaySlice>();
+
+  // Exclusive visual-line assignment: cluster all non-visual page lines ONCE and assign
+  // each line to at most ONE best-matching PaddleOCR text region so border lines are
+  // never duplicated or stolen between consecutive paragraphs.
+  const nonVisualSpans = spans.filter((sp) => {
+    const cx = sp.x + sp.w / 2;
+    const cy = sp.y + sp.h / 2;
+    for (const vr of paddleVisualRegions) {
+      if (
+        cx >= vr.bbox.x &&
+        cx <= vr.bbox.x + vr.bbox.w &&
+        cy >= vr.bbox.y &&
+        cy <= vr.bbox.y + vr.bbox.h
+      ) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  // Cluster lines PER COLUMN (and a separate bucket for cross-column wide spans)
+  // so left-column & right-column lines at identical Y NEVER fuse across column gutters!
+  const spansByBucket = new Map<number, RawPageTextSpan[]>();
+  const spansAcrossCut = (sp: RawPageTextSpan): boolean => {
+    for (let i = 0; i < columns.length - 1; i++) {
+      if (spanCrossesCut(sp, columns[i].x2)) return true;
+    }
+    return false;
+  };
+  for (const sp of nonVisualSpans) {
+    const bucket =
+      columns.length > 1 && spansAcrossCut(sp)
+        ? -1
+        : findColumnIdx(sp.x + sp.w / 2, columns);
+    const list = spansByBucket.get(bucket) || [];
+    list.push(sp);
+    spansByBucket.set(bucket, list);
+  }
+
+  const allPageLines: OverlayVisualLine[] = [];
+  for (const bucketSpans of spansByBucket.values()) {
+    const lines = clusterOverlayLines(bucketSpans, medH).filter(
+      (l) => !isRunningHeaderOrFooterLine(l, medH)
+    );
+    allPageLines.push(...lines);
+  }
+  const linesByRegionId = new Map<string, OverlayVisualLine[]>();
+
+  for (const line of allPageLines) {
+    const lcx = (line.x1 + line.x2) / 2;
+    const lcy = line.centerY;
+    const lCol = findColumnIdx(lcx, columns);
+    const lineW = Math.max(0.004, line.x2 - line.x1);
+    const lineH = Math.max(0.004, line.y2 - line.y1);
+
+    let bestRegion: PaperRegion | null = null;
+    let bestScore = 0;
+
+    for (const r of paddleTextRegions) {
+      const spansCols = regionSpansCols(r, columns);
+      const rCol = findColumnIdx(r.bbox.x + r.bbox.w / 2, columns);
+      if (columns.length > 1 && !spansCols && lCol !== rCol) continue;
+
+      const padX = 0.006;
+      const padY = 0.005;
+      const ix =
+        Math.min(line.x2, r.bbox.x + r.bbox.w + padX) -
+        Math.max(line.x1, r.bbox.x - padX);
+      const iy =
+        Math.min(line.y2, r.bbox.y + r.bbox.h + padY) -
+        Math.max(line.y1, r.bbox.y - padY);
+      if (ix <= 0 || iy <= 0) continue;
+
+      const hRatio = ix / lineW;
+      const vRatio = iy / lineH;
+      if (hRatio < 0.35 || vRatio < 0.35) continue;
+
+      // Prefer region whose vertical band directly contains line centerY
+      const centerBonus = lcy >= r.bbox.y && lcy <= r.bbox.y + r.bbox.h ? 0.5 : 0;
+      const score = hRatio * vRatio + centerBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        bestRegion = r;
+      }
+    }
+
+    if (bestRegion) {
+      const arr = linesByRegionId.get(bestRegion.id) || [];
+      arr.push(line);
+      linesByRegionId.set(bestRegion.id, arr);
+    }
+  }
+
+  interface DraftSliceEntry {
+    region: PaperRegion;
+    slice: ExtractedOverlaySlice;
+    lines: OverlayVisualLine[];
+    colIdx: number;
+    spansCols: boolean;
+  }
+
+  const draftEntries: DraftSliceEntry[] = [];
   let passedFrontmatter = pageNum > 1;
 
   for (const r of paddleTextRegions) {
     const spansCols = regionSpansCols(r, columns);
     const rCol = findColumnIdx(r.bbox.x + r.bbox.w / 2, columns);
 
-    const matchedSpans = spans.filter((sp) => {
-      const cx = sp.x + sp.w / 2;
-      const cy = sp.y + sp.h / 2;
-      if (columns.length > 1 && !spansCols && findColumnIdx(cx, columns) !== rCol) {
-        return false;
-      }
-      for (const vr of paddleVisualRegions) {
-        if (
-          cx >= vr.bbox.x &&
-          cx <= vr.bbox.x + vr.bbox.w &&
-          cy >= vr.bbox.y &&
-          cy <= vr.bbox.y + vr.bbox.h &&
-          r.kind !== 'caption'
-        ) {
+    let rLines = (linesByRegionId.get(r.id) || []).sort((a, b) => a.centerY - b.centerY);
+
+    // Captions sometimes overlap visual figure/table bboxes slightly; allow caption fallback spans
+    if (rLines.length === 0 && r.kind === 'caption') {
+      const capSpans = spans.filter((sp) => {
+        const cx = sp.x + sp.w / 2;
+        const cy = sp.y + sp.h / 2;
+        if (columns.length > 1 && !spansCols && findColumnIdx(cx, columns) !== rCol) {
           return false;
         }
+        return (
+          cx >= r.bbox.x - 0.005 &&
+          cx <= r.bbox.x + r.bbox.w + 0.005 &&
+          cy >= r.bbox.y - 0.006 &&
+          cy <= r.bbox.y + r.bbox.h + 0.006
+        );
+      });
+      if (capSpans.length > 0) {
+        rLines = clusterOverlayLines(capSpans, medH).filter(
+          (l) => !isRunningHeaderOrFooterLine(l, medH)
+        );
       }
-      const padX = 0.005;
-      const padY = 0.006;
-      return (
-        cx >= r.bbox.x - padX &&
-        cx <= r.bbox.x + r.bbox.w + padX &&
-        cy >= r.bbox.y - padY &&
-        cy <= r.bbox.y + r.bbox.h + padY
-      );
-    });
+    }
 
     let sourceText = '';
     let bbox: MarkRect = { ...r.bbox };
     let avgLineHeight = medH;
     let isBold = r.kind === 'heading';
 
-    if (matchedSpans.length > 0) {
-      const rLines = clusterOverlayLines(matchedSpans, medH).filter(
-        (l) => !isRunningHeaderOrFooterLine(l, medH)
-      );
-      if (rLines.length > 0) {
-        sourceText = joinBlockLinesText(rLines);
-        bbox = unionLinesBbox(rLines);
-        avgLineHeight = rLines.reduce((acc, l) => acc + l.avgH, 0) / rLines.length;
-        const boldCount = rLines.filter((l) => l.isBold).length;
-        isBold = r.kind === 'heading' || boldCount / rLines.length >= 0.7;
-      }
+    if (rLines.length > 0) {
+      sourceText = joinBlockLinesText(rLines);
+      bbox = unionLinesBbox(rLines);
+      avgLineHeight = rLines.reduce((acc, l) => acc + l.avgH, 0) / rLines.length;
+      const boldCount = rLines.filter((l) => l.isBold).length;
+      isBold = r.kind === 'heading' || boldCount / rLines.length >= 0.7;
     }
     if (!sourceText) {
       sourceText = cleanPaddleRegionMarkdown(r.content);
@@ -937,6 +1146,12 @@ export function extractPageOverlaySlices(params: {
         : r.kind === 'caption'
           ? 'caption'
           : 'paragraph';
+
+    if (kind === 'paragraph' || kind === 'caption') {
+      sourceText = stripInlineNumericCitations(sourceText);
+    }
+    if (!sourceText || sourceText.length < 2) continue;
+
     const headingLevel = classifyHeadingLevel({
       text: sourceText,
       avgH: avgLineHeight,
@@ -946,9 +1161,9 @@ export function extractPageOverlaySlices(params: {
     });
 
     const slice: ExtractedOverlaySlice = {
-      id: `p${pageNum}-ov-${slices.length + 1}`,
+      id: `p${pageNum}-ov-${draftEntries.length + 1}`,
       page: pageNum,
-      order: slices.length,
+      order: draftEntries.length,
       kind,
       headingLevel,
       isBold: isBold || undefined,
@@ -958,8 +1173,122 @@ export function extractPageOverlaySlices(params: {
       sourceHash: hashOverlaySourceText(sourceText),
       regionId: r.id,
     };
-    slices.push(slice);
-    slicesByRegionId.set(r.id, slice);
+    draftEntries.push({
+      region: r,
+      slice,
+      lines: rLines,
+      colIdx: rCol,
+      spansCols,
+    });
+  }
+
+  // Intra-column paragraph boundary repair:
+  // If PaddleOCR accidentally pushed the trailing continuation line(s) of paragraph N
+  // onto the top of paragraph N+1, move those orphaned lines cleanly back onto paragraph N.
+  for (let i = 0; i < draftEntries.length - 1; i++) {
+    const prev = draftEntries[i];
+    const cur = draftEntries[i + 1];
+    const isMultiColSpan = columns.length > 1 && (prev.spansCols || cur.spansCols);
+    if (
+      prev.slice.kind !== 'paragraph' ||
+      cur.slice.kind !== 'paragraph' ||
+      isMultiColSpan ||
+      prev.colIdx !== cur.colIdx
+    ) {
+      continue;
+    }
+    if (Math.abs(prev.slice.bbox.x - cur.slice.bbox.x) > 0.14) continue;
+    if (prev.lines.length === 0 || cur.lines.length < 2) continue;
+
+    const verticalGap = cur.slice.bbox.y - (prev.slice.bbox.y + prev.slice.bbox.h);
+    if (verticalGap < -0.01 || verticalGap > medH * 2.8) continue;
+
+    if (!looksLikeOverlayContinuation(prev.slice.sourceText, cur.slice.sourceText)) {
+      continue;
+    }
+
+    // Find if the orphaned continuation ends within the first 1-3 lines of `cur`
+    let splitLineIdx = -1;
+    for (let li = 0; li < Math.min(3, cur.lines.length - 1); li++) {
+      const candidateLine = cur.lines[li].text.trim();
+      const nextLine = cur.lines[li + 1].text.trim();
+      if (
+        /[.!?。！？]["'”’\)\]]*$/.test(stripTrailingCitations(candidateLine)) &&
+        /^[A-Z0-9"“‘'(\[\u4e00-\u9fff]/.test(nextLine)
+      ) {
+        splitLineIdx = li;
+        break;
+      }
+    }
+
+    if (splitLineIdx >= 0) {
+      const movedLines = cur.lines.splice(0, splitLineIdx + 1);
+      prev.lines.push(...movedLines);
+
+      prev.slice.sourceText = stripInlineNumericCitations(joinBlockLinesText(prev.lines));
+      prev.slice.bbox = unionLinesBbox(prev.lines);
+      prev.slice.sourceHash = hashOverlaySourceText(prev.slice.sourceText);
+
+      cur.slice.sourceText = stripInlineNumericCitations(joinBlockLinesText(cur.lines));
+      cur.slice.bbox = unionLinesBbox(cur.lines);
+      cur.slice.sourceHash = hashOverlaySourceText(cur.slice.sourceText);
+    }
+  }
+
+  // Unified flush-left column alignment: snap all single-column body paragraphs in the same
+  // column to a single clean left/right rail (eliminating ragged OCR x-jitter and uneven indents).
+  const bodyByCol = new Map<number, DraftSliceEntry[]>();
+  for (const e of draftEntries) {
+    const isMultiColSpan = columns.length > 1 && e.spansCols;
+    if (e.slice.kind === 'paragraph' && !isMultiColSpan) {
+      const list = bodyByCol.get(e.colIdx) || [];
+      list.push(e);
+      bodyByCol.set(e.colIdx, list);
+    }
+  }
+
+  const overlapsVisual = (box: MarkRect): boolean =>
+    paddleVisualRegions.some((vr) => {
+      const ix = Math.min(box.x + box.w, vr.bbox.x + vr.bbox.w) - Math.max(box.x, vr.bbox.x);
+      const iy = Math.min(box.y + box.h, vr.bbox.y + vr.bbox.h) - Math.max(box.y, vr.bbox.y);
+      return ix > 0.004 && iy > 0.004;
+    });
+
+  for (const [, colEntries] of bodyByCol.entries()) {
+    if (colEntries.length < 2) continue;
+    const lefts = colEntries.map((e) => e.slice.bbox.x).sort((a, b) => a - b);
+    const rights = colEntries
+      .map((e) => e.slice.bbox.x + e.slice.bbox.w)
+      .sort((a, b) => a - b);
+    const canonicalLeft = lefts[Math.floor(lefts.length * 0.15)];
+    const canonicalRight = rights[Math.min(rights.length - 1, Math.floor(rights.length * 0.85))];
+    const canonicalWidth = canonicalRight - canonicalLeft;
+    if (canonicalWidth < 0.18) continue;
+
+    for (const e of colEntries) {
+      const curBox = e.slice.bbox;
+      // Only snap paragraphs that sit within typical indent/OCR jitter range of the column rail
+      const leftDiff = curBox.x - canonicalLeft;
+      if (leftDiff >= -0.012 && leftDiff <= 0.045) {
+        const nextRight = Math.max(curBox.x + curBox.w, canonicalRight);
+        const snapped: MarkRect = {
+          x: canonicalLeft,
+          y: curBox.y,
+          w: Math.min(1 - canonicalLeft, Math.max(curBox.w, nextRight - canonicalLeft)),
+          h: curBox.h,
+        };
+        if (!overlapsVisual(snapped)) {
+          e.slice.bbox = snapped;
+        }
+      }
+    }
+  }
+
+  const slices: ExtractedOverlaySlice[] = [];
+  const slicesByRegionId = new Map<string, ExtractedOverlaySlice>();
+  for (const e of draftEntries) {
+    slices.push(e.slice);
+    slicesByRegionId.set(e.region.id, e.slice);
   }
 
   for (const r of paddleTextRegions) {
@@ -971,6 +1300,26 @@ export function extractPageOverlaySlices(params: {
         curSlice.continuedToId = nextSlice.id;
         nextSlice.continuedFromId = curSlice.id;
       }
+    }
+  }
+
+  // Also link consecutive same-column paragraphs that still end mid-sentence after line repair
+  for (let i = 0; i < draftEntries.length - 1; i++) {
+    const prev = draftEntries[i];
+    const cur = draftEntries[i + 1];
+    const isMultiColSpan = columns.length > 1 && (prev.spansCols || cur.spansCols);
+    if (
+      prev.slice.kind === 'paragraph' &&
+      cur.slice.kind === 'paragraph' &&
+      !isMultiColSpan &&
+      prev.colIdx === cur.colIdx &&
+      Math.abs(prev.slice.bbox.x - cur.slice.bbox.x) <= 0.14 &&
+      !prev.slice.continuedToId &&
+      !cur.slice.continuedFromId &&
+      looksLikeOverlayContinuation(prev.slice.sourceText, cur.slice.sourceText)
+    ) {
+      prev.slice.continuedToId = cur.slice.id;
+      cur.slice.continuedFromId = prev.slice.id;
     }
   }
 
@@ -1079,9 +1428,60 @@ export interface OverlayTypographyFit {
   minFontSizePx: number;
 }
 
+export const OVERLAY_FONT_STACKS: Record<OverlayFontFamily, string> = {
+  sans: "'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif",
+  serif: "'Songti SC', 'STSong', 'Noto Serif CJK SC', 'SimSun', Georgia, serif",
+  kaiti: "'Kaiti SC', 'STKaiti', 'KaiTi', 'LXGW WenKai Lite', 'LXGW WenKai', serif",
+  fangsong: "'STFangsong', 'FangSong', 'Songti SC', 'SimSun', serif",
+  lxgw: "'LXGW WenKai Lite', 'LXGW WenKai', 'Kaiti SC', 'STKaiti', 'KaiTi', serif",
+  'source-serif':
+    "'Source Han Serif SC', 'Noto Serif CJK SC', 'Songti SC', 'STSong', 'SimSun', serif",
+  'source-sans':
+    "'Source Han Sans SC', 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', sans-serif",
+};
+
+export function resolveOverlayFontStack(family?: OverlayFontFamily): string {
+  return (family && OVERLAY_FONT_STACKS[family]) || OVERLAY_FONT_STACKS.sans;
+}
+
+/**
+ * Compute ONE unified document/page median body line height across all paragraph blocks
+ * so every body paragraph renders at the exact same font size with zero per-block drift.
+ */
+export function computeUniformBodyLineHeight(
+  blocks: Array<{
+    kind: OverlayBlockKind;
+    avgLineHeight?: number;
+    sourceText?: string;
+    translation?: string;
+  }>
+): number {
+  const entries: Array<{ h: number; w: number }> = [];
+  let totalW = 0;
+  for (const b of blocks) {
+    if (b.kind !== 'paragraph') continue;
+    const h = b.avgLineHeight;
+    if (typeof h !== 'number' || !Number.isFinite(h) || h <= 0.004 || h >= 0.04) continue;
+    const w = Math.max(10, (b.sourceText || b.translation || '').length);
+    entries.push({ h, w });
+    totalW += w;
+  }
+  if (entries.length === 0) return 0.013;
+  entries.sort((a, b) => a.h - b.h);
+  const half = totalW / 2;
+  let acc = 0;
+  for (const e of entries) {
+    acc += e.w;
+    if (acc >= half) return Math.max(0.0085, Math.min(0.022, e.h));
+  }
+  return Math.max(0.0085, Math.min(0.022, entries[Math.floor(entries.length / 2)].h));
+}
+
 export function estimateInitialOverlayTypography(params: {
   bbox: MarkRect;
   avgLineHeight?: number;
+  unifiedBodyLineHeight?: number;
+  fontScale?: number;
   kind: OverlayBlockKind;
   headingLevel?: 1 | 2 | 3;
   translationLength: number;
@@ -1089,82 +1489,47 @@ export function estimateInitialOverlayTypography(params: {
   pageHeightPx: number;
 }): OverlayTypographyFit {
   const {
-    bbox,
     avgLineHeight,
+    unifiedBodyLineHeight,
+    fontScale = 0.95,
     kind,
     headingLevel,
-    translationLength,
-    pageWidthPx,
     pageHeightPx,
   } = params;
 
-  const boxW = Math.max(24, bbox.w * pageWidthPx);
-  const boxH = Math.max(12, bbox.h * pageHeightPx);
+  const clampedScale = Math.max(0.75, Math.min(1.3, fontScale));
+  const refBodyNormH =
+    unifiedBodyLineHeight && unifiedBodyLineHeight > 0
+      ? unifiedBodyLineHeight
+      : avgLineHeight && avgLineHeight > 0
+        ? avgLineHeight
+        : 0.013;
 
-  const rawLinePx =
-    avgLineHeight && avgLineHeight > 0
-      ? avgLineHeight * pageHeightPx
-      : kind === 'heading'
-        ? headingLevel === 1
-          ? 16.5
-          : 14.5
-        : kind === 'caption'
-          ? 11.2
-          : 13;
-
-  const scaleFactor =
-    kind === 'heading'
-      ? headingLevel === 1
-        ? 0.94
-        : headingLevel === 2
-          ? 0.9
-          : 0.87
-      : kind === 'caption'
-        ? 0.83
-        : 0.86;
-
-  const baseFontPx = Math.max(
-    kind === 'heading' ? 10.5 : 9.5,
-    Math.min(kind === 'heading' ? 24 : 18, rawLinePx * scaleFactor)
+  // Strictly lock ONE identical body font size across all paragraphs on the page/document
+  const bodyFontPx = Math.max(
+    10.5,
+    Math.min(22, refBodyNormH * pageHeightPx * clampedScale)
   );
-  const minFontSizePx = Math.max(9.0, Number((baseFontPx * 0.82).toFixed(2)));
 
-  const charsPerLine = Math.max(4, Math.floor(boxW / Math.max(9, baseFontPx * 1.03)));
-  const estLines = Math.max(1, Math.ceil(Math.max(1, translationLength) / charsPerLine));
+  let targetFontPx = bodyFontPx;
+  let initialLineHeight = 1.38;
 
-  if (kind === 'heading' && estLines === 1) {
-    const fitted = Math.min(baseFontPx, boxH * 0.86);
-    return {
-      fontSizePx: Number(Math.max(minFontSizePx, fitted).toFixed(2)),
-      lineHeight: 1.24,
-      minFontSizePx,
-    };
+  if (kind === 'heading') {
+    const mult = headingLevel === 1 ? 1.22 : headingLevel === 2 ? 1.12 : 1.04;
+    targetFontPx = Math.min(28, bodyFontPx * mult);
+    initialLineHeight = 1.26;
+  } else if (kind === 'caption') {
+    targetFontPx = Math.max(9.5, bodyFontPx * 0.9);
+    initialLineHeight = 1.32;
   }
 
-  const availPerLine = boxH / estLines;
-  const ratio = availPerLine / baseFontPx;
+  // Strictly cap extreme-overflow shrink to at most 10% so visual uniformity never breaks
+  const fontSizePx = Number(targetFontPx.toFixed(2));
+  const minFontSizePx = Number(Math.max(9.0, fontSizePx * 0.9).toFixed(2));
 
-  if (ratio >= 1.45) {
-    return {
-      fontSizePx: Number(baseFontPx.toFixed(2)),
-      lineHeight: Number(Math.min(1.64, Math.max(1.38, ratio * 0.9)).toFixed(2)),
-      minFontSizePx,
-    };
-  }
-
-  if (ratio >= 1.24) {
-    return {
-      fontSizePx: Number(baseFontPx.toFixed(2)),
-      lineHeight: Number(Math.max(1.24, ratio * 0.96).toFixed(2)),
-      minFontSizePx,
-    };
-  }
-
-  const neededFont = boxH / (estLines * 1.25);
-  const clampedFont = Math.max(minFontSizePx, Math.min(baseFontPx, neededFont));
   return {
-    fontSizePx: Number(clampedFont.toFixed(2)),
-    lineHeight: 1.24,
+    fontSizePx,
+    lineHeight: initialLineHeight,
     minFontSizePx,
   };
 }

@@ -5,6 +5,27 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.22.0] - 2026-12-31
+
+### 新增 / Added
+- **零配置开箱划选高亮与免费查词/单句翻译解锁 / Zero-Config Native Drag Selection, Double-Click Word Lookup & Sentence Reading**：解除未运行百度云 PaddleOCR 解析时对 PDF.js 原生文字层的交互拦截；新拖入的本地 PDF 无需配置任何云端 Key 即可直接鼠标拖选四色高亮、双击语境查词或使用 `按词 / 按句` 单击免费翻译，仅将四视图全文覆盖译、跨栏整段续接与页边图表跳转作为 PaddleOCR 可选增强能力，并对未含 DOI/arXiv 的本地初稿首次发起云端解析/全文译时给出一次性隐私知情提示。
+- **全文译配置指纹校验与一键「重译整篇」 / Overlay Settings Fingerprint & One-Click Retranslate Entire Paper**：`source/overlay.<lang>.json` 纳入翻译模型、自定义医学提示词哈希与引用编号保留开关指纹（`settingsFingerprint`），修改配置后打开已译论文自动跳过过期缓存重译，并在阅读器工具栏新增「重译整篇」按钮一键清除本篇持久化译文；统一缓存管理清理译文缓存时同步清理全库 `overlay.*.json`。
+- **中英双视图高亮坐标对齐与跨平台 Node 启动器 / Bilingual Highlight Coordinate Mapping (`overlayRects`) & Cross-Platform Node Launcher**：译文视图下对中文句子添加高亮或摘录笔记时自动反向映射英文原句与 `.textLayer` 坐标并持久化 `overlayRects`，消除批注面板双倍重复中文及切回原文视图后的荧光笔错位；新增跨平台 `bin/paper-read-server.mjs` 启动器、Windows `.cmd` 子进程封装与用户字体注册表写入、Unix 负 PID 进程组整树回收（`killProcessTree`）以及单字体并发下载去重锁。
+
+### 优化 / Changed
+- **前端 7 组重复功能入口全面收敛 / Streamlined UI Entrypoints Across Library, Reader & Settings**：
+  - 表图与批注卡片统一为单一「问 AI」按钮直达右侧 `AI 随读问答`；文库多选浮动栏收敛为 `问工作台 / 运行科研技能 / 挂载上下文` 三项主动作；
+  - 抽离共用 `useAcademicFonts` hook，将「底部精读字号」并入阅读器 `Aa` 排版菜单，精简「设置 → 外观」仅保留全局主题、界面字号、标题语言与开源学术字体管理；
+  - 移除设置翻译页底部重复缓存卡、文库左侧树底部常驻字号行、知识笔记页第二个重复「新建笔记」按钮、宽屏顶栏重复「新建文件夹」按钮及阅读器已有 PDF 时易误触的顶栏替换上传图标；开启「复用翻译页 API 配置」时自动折叠 AI 引擎高级配置中的第二套 OpenAI / Ollama 输入框。
+- **模块化拆分与历史死代码/孤立样式清理 / Modular Decoupling & Dead Code / Orphaned CSS Purge**：移除 5 个废弃 `APP_ONLY` 接口，清理 79 个历史孤立 CSS 类并拆分为 `src/ui/styles/{base,library,reader,workbench,modals}.css`（Vite 单文件内联打包）；将 `PdfReader.tsx` 拆出 `PdfPageCard`、`ReaderTypographyPopover`、`SentenceTranslationDock` 子组件，将 `src/server/index.ts` 按领域拆出 `tools/{context,public-vault-tools,ai-workbench-tools}.ts`，并为上传临时分块（150 MiB 上限流式落盘）与后台任务表补齐 `.unref()` 定时回收和容量上限。
+
+### 修复 / Fixed
+- **自动更新强制 SHA-256 门禁、配置原子写与损坏自动恢复 / Fail-Closed Update Checksum Gate, Atomic `config.json` & `.bak` Auto-Recovery**：自动更新在 `SHA256SUMS.txt` 拉取或校验失败时严格中止（Fail-Closed），本地 `install-plugin.mjs` 写入 `.dev-install` 防止后台自覆盖；`config.json` 升级为 `.tmp + chmod 0600 + renameSync` 原子落盘并维护 `.bak` 自动恢复，高频翻页进度剥离至独立 `reading-state.json`。
+- **修复文件夹移动/合并丢失 AI 对话、笔记切页丢草稿与 HTML XSS 注入风险 / Fix Lost Chat Threads on Move/Merge, Unsaved Note Draft Loss & Markdown HTML Sanitization**：新增零依赖 HTML 白名单净化器 `html-sanitize.ts`（拦截脚本与事件注入，完整保留 MathML、跳页、双链、插图与 `<bos>/<eos>` 标记）；移动论文、重命名文件夹、查重合并与回收站操作同步迁移/合并 `.paperread/chats/` 并加单篇串行写锁；`NotesPanel` 在切标签/卸载/外部追加摘录前强制落盘未保存草稿，并修复富文本修改 `<figcaption>` 图注不保存的问题。
+- **修复 AI 工作台气泡/跳页失灵、对照模式双指缩放失效、表图入笔记缺图、EasyScholar 缓存统计为 0 及 US Letter 坐标偏移 / Fix Workbench CSS/Jump Links, Compare Pinch-Zoom, Region Image Notes, EasyScholar Cache & US Letter Offset**：对齐 `AiWorkbenchView` 与 `PaperChatPanel` 全部样式类名并统一页码/双链点击委托；修复设置保存踢回首页、取消不回滚、元数据弹窗提前落盘与新填翻译 API Key 直接点测试漏存的问题；修复对照模式切换后触摸板双指捏合缩放失灵与图表跳转无脉冲返回锚点；修复表图插入笔记漏写 `paperread://region` 图片链接；修复统一缓存管理误读 `easyscholar-cache.json` 导致期刊缓存恒为 0、替换 PDF 未清理旧版面/旧译文、异步解析漏传 PDF 真实宽高导致美版 Letter 期刊垂直偏移 8%，以及 `source` 子分类文件夹导致文献隐身的问题。
+
+---
+
 ## [1.21.0] - 2026-12-29
 
 ### 新增 / Added

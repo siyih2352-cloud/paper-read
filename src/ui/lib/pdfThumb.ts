@@ -66,6 +66,7 @@ async function renderOneThumbnail(
       totalBytes: number;
       chunkSize: number;
       totalChunks: number;
+      pdfSha256?: string;
     }>('app_read_pdf_info', { paper_id: paperId });
 
     // Skip abnormally massive PDFs (> 45 MB) for automatic cover thumbs
@@ -73,7 +74,11 @@ async function renderOneThumbnail(
       return null;
     }
 
-    const cacheKey = buildPdfCacheKey({ paperId, pdfSizeBytes: info.totalBytes });
+    const cacheKey = buildPdfCacheKey({
+      paperId,
+      pdfSha256: info.pdfSha256,
+      pdfSizeBytes: info.totalBytes,
+    });
     let merged = getCachedPdfBytes(cacheKey);
     if (!merged) {
       const chunks: Uint8Array[] = new Array(info.totalChunks);
@@ -246,7 +251,7 @@ export function usePaperThumbnails(
             let added = 0;
             for (const [id, url] of Object.entries(map)) {
               if (url) {
-                thumbCache.set(id, url);
+                setBoundedThumbCache(id, url);
                 added++;
               }
             }

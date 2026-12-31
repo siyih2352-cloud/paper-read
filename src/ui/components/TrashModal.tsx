@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Loader2, RotateCcw, Trash2, X } from 'lucide-react';
+import { AlertCircle, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import type { TrashItem } from '../../shared/types';
 import type { PaperReadHostBridge } from '../lib/mcp';
 
@@ -18,23 +18,28 @@ export const TrashModal: React.FC<TrashModalProps> = ({
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmEmpty, setConfirmEmpty] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const loadTrash = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await bridge.callTool<{ items: TrashItem[] }>('list_trash', {});
       setItems(res.items || []);
+    } catch (err) {
+      setError(`读取回收站失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoading(false);
     }
   }, [bridge]);
 
   useEffect(() => {
-    loadTrash();
+    void loadTrash();
   }, [loadTrash]);
 
   const handleRestore = async (item: TrashItem) => {
     setBusyId(item.trashId);
+    setError(null);
     try {
       const res = await bridge.callTool<{ restoredId: string; title: string }>(
         'restore_trash_item',
@@ -42,6 +47,8 @@ export const TrashModal: React.FC<TrashModalProps> = ({
       );
       await loadTrash();
       onChanged(`已恢复「${res.title}」到 ${res.restoredId}`);
+    } catch (err) {
+      setError(`恢复失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusyId(null);
     }
@@ -49,10 +56,13 @@ export const TrashModal: React.FC<TrashModalProps> = ({
 
   const handlePurgeOne = async (item: TrashItem) => {
     setBusyId(item.trashId);
+    setError(null);
     try {
       await bridge.callTool('app_purge_trash', { trash_id: item.trashId });
       await loadTrash();
       onChanged(`已彻底删除「${item.title}」`);
+    } catch (err) {
+      setError(`彻底删除失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusyId(null);
     }
@@ -60,11 +70,14 @@ export const TrashModal: React.FC<TrashModalProps> = ({
 
   const handleEmptyAll = async () => {
     setBusyId('__all__');
+    setError(null);
     try {
       const res = await bridge.callTool<{ purgedCount: number }>('app_purge_trash', {});
       setConfirmEmpty(false);
       await loadTrash();
       onChanged(`已清空回收站（共彻底移除 ${res.purgedCount} 项）`);
+    } catch (err) {
+      setError(`清空回收站失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusyId(null);
     }
@@ -84,6 +97,12 @@ export const TrashModal: React.FC<TrashModalProps> = ({
         </div>
 
         <div className="modal-body">
+          {error && (
+            <div className="skill-validation-err" style={{ marginBottom: 4 }}>
+              <AlertCircle size={13} style={{ flexShrink: 0 }} />
+              <span>{error}</span>
+            </div>
+          )}
           {loading ? (
             <div className="empty-state">
               <Loader2 size={20} className="spin" />

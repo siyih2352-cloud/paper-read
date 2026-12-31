@@ -21,6 +21,7 @@ function copyRecursive(src, dst) {
   if (st.isDirectory()) {
     fs.mkdirSync(dst, { recursive: true });
     for (const entry of fs.readdirSync(src)) {
+      if (entry === '.DS_Store') continue;
       copyRecursive(path.join(src, entry), path.join(dst, entry));
     }
   } else {
@@ -106,10 +107,12 @@ try {
   };
   pruneNonRuntimeFiles(nmDst);
 
-  // 5. Ensure launcher is executable
-  const launcher = path.join(stageRoot, 'bin', 'paper-read-server');
-  if (fs.existsSync(launcher)) {
-    fs.chmodSync(launcher, 0o755);
+  // 5. Ensure launchers are executable
+  for (const binName of ['paper-read-server', 'paper-read-server.mjs']) {
+    const launcher = path.join(stageRoot, 'bin', binName);
+    if (fs.existsSync(launcher)) {
+      fs.chmodSync(launcher, 0o755);
+    }
   }
 
   // 5b. Isolated self-contained runtime smoke test (runs inside os.tmpdir() with zero fallback to repo node_modules)
@@ -117,6 +120,7 @@ try {
     'plugin.json',
     'mcp_config.json',
     'package.json',
+    'bin/paper-read-server.mjs',
     'dist/server/index.js',
     'dist/ui/index.html',
     'node_modules/zod/package.json',
@@ -128,20 +132,30 @@ try {
       throw new Error(`Release bundle integrity check failed — missing ${rel}`);
     }
   }
-  execFileSync(
-    process.execPath,
-    [
-      '-e',
+  const smokeVault = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-read-smoke-vault-'));
+  const smokeData = fs.mkdtempSync(path.join(os.tmpdir(), 'paper-read-smoke-data-'));
+  try {
+    execFileSync(
+      process.execPath,
       [
-        "const { z } = await import('zod');",
-        "if (typeof z?.string !== 'function') throw new Error('zod import failed');",
-        "await import('@modelcontextprotocol/sdk/server/mcp.js');",
-        "await import('./dist/server/pdf-extract.js');",
-        "await import('./dist/server/index.js');",
-      ].join(' '),
-    ],
-    { cwd: stageRoot, stdio: 'pipe' }
-  );
+        '-e',
+        [
+          "const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');",
+          "const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');",
+          `const transport = new StdioClientTransport({ command: process.execPath, args: ['./bin/paper-read-server.mjs', '--data-dir=${smokeData.replace(/\\/g, '\\\\')}', '--vault=${smokeVault.replace(/\\/g, '\\\\')}'], stderr: 'pipe' });`,
+          "const client = new Client({ name: 'release-smoke', version: '1.0.0' });",
+          "await client.connect(transport);",
+          "const tools = await client.listTools();",
+          "if (!tools.tools || tools.tools.length < 20) throw new Error('MCP listTools smoke check failed');",
+          "await client.close();",
+        ].join(' '),
+      ],
+      { cwd: stageRoot, stdio: 'pipe' }
+    );
+  } finally {
+    fs.rmSync(smokeVault, { recursive: true, force: true });
+    fs.rmSync(smokeData, { recursive: true, force: true });
+  }
 
   // 6. Create tarball & SHA256SUMS.txt
   fs.rmSync(outDir, { recursive: true, force: true });

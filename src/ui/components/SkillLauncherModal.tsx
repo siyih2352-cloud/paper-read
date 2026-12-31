@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -124,6 +124,7 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
   const [interviewError, setInterviewError] = useState<string | null>(null);
   const [runningJobId, setRunningJobId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const interviewReqIdRef = useRef(0);
 
   const [showPaperPicker, setShowPaperPicker] = useState(false);
   const [paperSearch, setPaperSearch] = useState('');
@@ -293,14 +294,17 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
           await handleCopyPrompt();
           return;
         }
+        const directivePill = {
+          label: `技能 · ${skill.shortLabelZh}`,
+          description: userInput.trim()
+            ? `${skill.titleZh} · ${userInput.trim().replace(/\s+/g, ' ').slice(0, 36)}`
+            : skill.titleZh,
+          text: promptText,
+        };
         if (selectedPapers.length === 0) {
-          await bridge.attachContextPill({
-            label: `技能 · ${skill.shortLabelZh}`,
-            description: skill.titleZh,
-            text: promptText,
-          });
+          await bridge.attachContextPill(directivePill);
         } else {
-          const items = selectedPapers.map((p) => ({
+          const paperItems = selectedPapers.map((p) => ({
             label: (p.titleZh || p.title).slice(0, 28),
             description: `${p.paperId}${p.year ? ` (${p.year})` : ''}`,
             text: [
@@ -316,13 +320,13 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
               .join('\n'),
           }));
           await bridge.attachContextPills(
-            items,
-            `PaperRead · ${selectedPapers.length} 篇论文`
+            [directivePill, ...paperItems],
+            `PaperRead · ${skill.shortLabelZh} (${selectedPapers.length} 篇)`
           );
         }
         onToast(
           selectedPapers.length > 0
-            ? `已将 ${selectedPapers.length} 篇论文挂载到对话上下文，可直接输入问题`
+            ? `已挂载「${skill.titleZh}」指令与 ${selectedPapers.length} 篇论文到对话上下文`
             : `已将「${skill.titleZh}」挂载到对话上下文`
         );
         onClose();
@@ -339,7 +343,11 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
           }`
         );
       } else {
-        onToast(`已在当前对话启动「${skill.titleZh}」，Agent 将先读原文再向你追问对齐`);
+        onToast(
+          skill.grillEnabled === false
+            ? `已在当前对话启动「${skill.titleZh}」（直出模式）`
+            : `已在当前对话启动「${skill.titleZh}」，Agent 将先读原文再向你追问对齐`
+        );
       }
       onClose();
     } catch (err) {
@@ -355,6 +363,7 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
       onOpenAiEngineSettings();
       return;
     }
+    const reqId = ++interviewReqIdRef.current;
     setInterviewError(null);
     setPhase('preparing_interview');
     try {
@@ -366,6 +375,7 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
         paper_ids: selectedIds,
         user_input: userInput.trim() || undefined,
       });
+      if (interviewReqIdRef.current !== reqId) return;
       const qs = res.questions || [];
       setInterviewQuestions(qs);
       const defaults: Record<string, string[]> = {};
@@ -376,6 +386,7 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
       setInterviewCustoms({});
       setPhase('interview');
     } catch (err) {
+      if (interviewReqIdRef.current !== reqId) return;
       setInterviewError(err instanceof Error ? err.message : String(err));
       setPhase('configure');
     }
@@ -387,6 +398,8 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
       onOpenAiEngineSettings();
       return;
     }
+    // Cancel/ignore any still-in-flight interview preparation request so it never snaps UI back to 'interview'
+    interviewReqIdRef.current++;
     setInterviewError(null);
     setBusy(true);
     try {
@@ -480,7 +493,10 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => setPhase('configure')}
+                onClick={() => {
+                  interviewReqIdRef.current++;
+                  setPhase('configure');
+                }}
               >
                 返回
               </button>
@@ -1061,12 +1077,36 @@ export const SkillLauncherModal: React.FC<SkillLauncherModalProps> = ({
                     <>
                       <MessageSquarePlus size={13} /> 新开对话执行
                     </>
+                  ) : skill.grillEnabled === false ? (
+                    <>
+                      <Zap size={13} /> 发送并直接执行
+                    </>
                   ) : (
                     <>
                       <Send size={13} /> 发送并开始追问
                     </>
                   )}
                 </button>
+              ) : skill.grillEnabled === false ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy || Boolean(validationError) || !engineReady}
+                    onClick={handleStartDynamicInterview}
+                    title="可选：先由 AI 生成 2–3 道追问题对齐细节后再生成笔记"
+                  >
+                    <Sparkles size={12} /> 先 AI 追问
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busy || Boolean(validationError) || !engineReady}
+                    onClick={() => handleLaunchBuiltinJob(false)}
+                  >
+                    <Zap size={13} /> 直接生成笔记
+                  </button>
+                </>
               ) : (
                 <>
                   <button

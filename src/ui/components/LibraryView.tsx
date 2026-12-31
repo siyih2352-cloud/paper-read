@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpDown,
@@ -66,13 +66,11 @@ interface LibraryViewProps {
   isWide: boolean;
   titleDisplayMode: TitleDisplayMode;
   libraryViewMode: LibraryViewMode;
-  uiFontSize: number;
   translatingTitleIds: Set<string>;
   bridge: PaperReadHostBridge;
   caps: HostCapabilitiesSummary;
   onTitleDisplayModeChange: (mode: TitleDisplayMode) => void;
   onLibraryViewModeChange: (mode: LibraryViewMode) => void;
-  onUiFontSizeChange: (size: number) => void;
   onOpenPaper: (paperId: string, page?: number, markId?: string) => void;
   onOpenVaultNote: (notePath: string) => void;
   onOpenImport: () => void;
@@ -201,13 +199,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   isWide,
   titleDisplayMode,
   libraryViewMode,
-  uiFontSize,
   translatingTitleIds,
   bridge,
   caps,
   onTitleDisplayModeChange,
   onLibraryViewModeChange,
-  onUiFontSizeChange,
   onOpenPaper,
   onOpenVaultNote,
   onOpenImport,
@@ -261,6 +257,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   // Drag-and-drop papers into folders state
   const [draggingPaperIds, setDraggingPaperIds] = useState<string[]>([]);
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+  const [workbenchSyncNonce, setWorkbenchSyncNonce] = useState(0);
+  const [showFloatingSkillMenu, setShowFloatingSkillMenu] = useState(false);
+  const floatingSkillMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showFloatingSkillMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (floatingSkillMenuRef.current?.contains(e.target as Node)) return;
+      setShowFloatingSkillMenu(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [showFloatingSkillMenu]);
 
   const availableSkills = useMemo<CustomSkillRecord[]>(() => {
     if (skills && skills.length > 0) return skills;
@@ -968,31 +977,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </span>
             </button>
 
-            <div className="sidebar-font-row" title="调节界面字体大小（不影响 PDF 原文清晰度）">
-              <span className="sidebar-font-label">字号</span>
-              <div className="sidebar-font-controls">
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  disabled={uiFontSize <= 12}
-                  onClick={() => onUiFontSizeChange(uiFontSize - 1)}
-                  title="缩小界面字号"
-                >
-                  A-
-                </button>
-                <span className="sidebar-font-val">{uiFontSize}px</span>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  disabled={uiFontSize >= 18}
-                  onClick={() => onUiFontSizeChange(uiFontSize + 1)}
-                  title="放大界面字号"
-                >
-                  A+
-                </button>
-              </div>
-            </div>
-
             <div className="sidebar-vault-foot" title={vaultPath}>
               <div>Vault: {vaultPath}</div>
               {agenteroCatalogDetected && (
@@ -1030,7 +1014,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             >
               <Plus size={15} /> 导入论文
             </button>
-            {section === 'papers' && (
+            {section === 'papers' && !isWide && (
               <button
                 type="button"
                 className="btn"
@@ -1425,12 +1409,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           ) : section === 'skills' ? (
             <AiWorkbenchView
               papers={papers}
+              notes={notes}
               skills={availableSkills}
               initialSelectedPaperIds={Array.from(selectedPaperIds)}
+              selectionSyncNonce={workbenchSyncNonce}
               aiEngineSummary={aiEngineSummary}
               bridge={bridge}
               caps={caps}
               onOpenPaper={onOpenPaper}
+              onOpenVaultNote={onOpenVaultNote}
               onLaunchSkill={onLaunchSkill}
               onCreateSkill={onCreateSkill}
               onEditSkill={onEditSkill}
@@ -1454,13 +1441,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <span style={{ fontWeight: 600 }}>
                   知识库笔记 (notes/) · 共 {filteredNotes.length} 篇
                 </span>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setCreatingNote((v) => !v)}
-                >
-                  <Plus size={14} /> 新建笔记
-                </button>
               </div>
 
               <div className="note-kind-filter-strip">
@@ -2216,76 +2196,100 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </button>
             </div>
             <div className="selection-action-buttons">
-              {selectedPapers.length === 1 ? (
-                <>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => onLaunchSkill('paper-deep-read', selectedPapers)}
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setShowFloatingSkillMenu(false);
+                  setFtsHits(null);
+                  setWorkbenchSyncNonce((n) => n + 1);
+                  setSection('skills');
+                }}
+                title="带着选中的论文进入 AI 研究工作台自由对话"
+              >
+                <Wand2 size={12} /> 问工作台
+              </button>
+
+              <div ref={floatingSkillMenuRef} style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm${showFloatingSkillMenu ? ' btn-primary' : ''}`}
+                  onClick={() => setShowFloatingSkillMenu((v) => !v)}
+                  title="选择并对选中论文运行结构化科研技能"
+                >
+                  <Sparkles size={12} /> 运行科研技能 <ChevronDown size={11} />
+                </button>
+
+                {showFloatingSkillMenu && (
+                  <div
+                    className="composer-skill-popover"
+                    style={{
+                      left: 'auto',
+                      right: 0,
+                      bottom: 'calc(100% + 8px)',
+                      width: 280,
+                    }}
                   >
-                    <Sparkles size={12} /> 精读讲义
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onLaunchSkill('paper-critique', selectedPapers)}
-                  >
-                    批判审稿
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onLaunchSkill('paper-qa', selectedPapers)}
-                  >
-                    原文问答
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => onLaunchSkill('idea-evaluator', selectedPapers)}
-                  >
-                    更多技能
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => onLaunchSkill('paper-compare', selectedPapers)}
-                  >
-                    <Sparkles size={12} /> 多篇对比
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onLaunchSkill('literature-survey', selectedPapers)}
-                  >
-                    深度综述
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onLaunchSkill('academic-writing', selectedPapers)}
-                  >
-                    Related Work
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onLaunchSkill('paper-qa', selectedPapers)}
-                  >
-                    多篇问答
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => onLaunchSkill('idea-evaluator', selectedPapers)}
-                  >
-                    更多
-                  </button>
-                </>
-              )}
+                    <div className="composer-skill-popover-head">
+                      <span>对已选 {selectedPapers.length} 篇论文运行技能</span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon btn-sm"
+                        style={{ width: 20, height: 20 }}
+                        onClick={() => setShowFloatingSkillMenu(false)}
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                    <div className="composer-skill-popover-list">
+                      {availableSkills
+                        .filter((sk) => {
+                          const n = selectedPapers.length;
+                          if (n === 1) return sk.minPapers <= 1;
+                          return sk.maxPapers === undefined || sk.maxPapers >= n || sk.minPapers >= 2;
+                        })
+                        .map((sk) => {
+                          const kindMeta = NOTE_KIND_META[sk.noteKind || 'general'];
+                          return (
+                            <button
+                              key={sk.id}
+                              type="button"
+                              className="composer-skill-item"
+                              onClick={() => {
+                                setShowFloatingSkillMenu(false);
+                                onLaunchSkill(sk.id, selectedPapers);
+                              }}
+                            >
+                              <span
+                                className={`badge ${kindMeta.badgeClass}`}
+                                style={{ flexShrink: 0 }}
+                              >
+                                {kindMeta.labelZh}
+                              </span>
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ fontWeight: 600, fontSize: 12 }}>
+                                  {sk.titleZh}
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    color: 'var(--text-3)',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {sk.subtitleZh}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {caps.canUpdateContext && (
                 <button
                   type="button"

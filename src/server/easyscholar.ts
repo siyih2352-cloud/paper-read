@@ -149,12 +149,13 @@ interface RankCacheRow {
 }
 
 export class EasyScholarClient {
+  private readonly dbPath: string;
   private readonly db: DatabaseSync;
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
-    const dbPath = path.join(dataDir, 'easyscholar-cache.sqlite');
-    this.db = new DatabaseSync(dbPath);
+    this.dbPath = path.join(dataDir, 'easyscholar-cache.sqlite');
+    this.db = new DatabaseSync(this.dbPath);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -262,6 +263,45 @@ export class EasyScholarClient {
       return { metrics, cached: false };
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  getCacheStats(): { count: number; bytes: number } {
+    try {
+      const row = this.db
+        .prepare('SELECT COUNT(*) AS c FROM journal_rank_cache')
+        .get() as { c: number } | undefined;
+      const count = row?.c ?? 0;
+      if (count === 0) return { count: 0, bytes: 0 };
+      let bytes = 0;
+      for (const suffix of ['', '-wal', '-shm']) {
+        const p = `${this.dbPath}${suffix}`;
+        if (fs.existsSync(p)) {
+          try {
+            bytes += fs.statSync(p).size;
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return { count, bytes };
+    } catch {
+      return { count: 0, bytes: 0 };
+    }
+  }
+
+  clearCache(): { clearedCount: number } {
+    try {
+      const before = this.getCacheStats().count;
+      this.db.exec('DELETE FROM journal_rank_cache;');
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        // non-fatal
+      }
+      return { clearedCount: before };
+    } catch {
+      return { clearedCount: 0 };
     }
   }
 

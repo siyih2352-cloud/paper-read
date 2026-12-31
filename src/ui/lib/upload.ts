@@ -2,6 +2,7 @@ import type { DuplicateResolutionMode, ImportResult } from '../../shared/types';
 import type { PaperReadHostBridge } from './mcp';
 
 const UPLOAD_CHUNK_BYTES = 360_000;
+const MAX_UPLOAD_PDF_BYTES = 150 * 1024 * 1024; // 150 MiB safety cap
 
 function uint8ArrayToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -32,6 +33,10 @@ export async function uploadPdfChunked(
   const bytes = new Uint8Array(arrayBuf);
   if (bytes.byteLength < 64) {
     throw new Error('所选 PDF 文件为空或已损坏（少于 64 字节）。');
+  }
+  if (bytes.byteLength > MAX_UPLOAD_PDF_BYTES) {
+    const mb = (bytes.byteLength / (1024 * 1024)).toFixed(1);
+    throw new Error(`PDF 文件过大（${mb} MB，单文件上限 150 MB），请压缩或拆分后再导入。`);
   }
 
   const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / UPLOAD_CHUNK_BYTES));

@@ -25,11 +25,28 @@ export function buildPdfCacheKey(params: {
 }
 
 export function getCachedPdfBytes(key: string): Uint8Array | null {
-  const hit = pdfBufferMap.get(key);
+  let hitKey = key;
+  let hit = pdfBufferMap.get(key);
+  if (!hit) {
+    // Fallback match by paperId + byte size if one caller lacked pdfSha256
+    const sepIdx = key.indexOf('::');
+    const lastColon = key.lastIndexOf(':');
+    if (sepIdx > 0 && lastColon > sepIdx) {
+      const paperPrefix = key.slice(0, sepIdx + 2);
+      const sizeSuffix = key.slice(lastColon);
+      for (const [k, v] of pdfBufferMap.entries()) {
+        if (k.startsWith(paperPrefix) && k.endsWith(sizeSuffix)) {
+          hitKey = k;
+          hit = v;
+          break;
+        }
+      }
+    }
+  }
   if (!hit) return null;
   // Refresh LRU recency
-  pdfBufferMap.delete(key);
-  pdfBufferMap.set(key, hit);
+  pdfBufferMap.delete(hitKey);
+  pdfBufferMap.set(hitKey, hit);
   // Isolated copy so pdfjs-dist v5 never detaches cached buffer
   return hit.bytes.slice();
 }

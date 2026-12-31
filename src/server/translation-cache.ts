@@ -50,6 +50,36 @@ export function resolveEffectiveModelKey(
   return `${baseKey}:p_${promptHash}`;
 }
 
+export function buildOverlaySettingsFingerprint(
+  config: TranslationConfig,
+  preserveCitations: boolean,
+  overrideBilibiliModel?: BilibiliTranslateModel
+): string {
+  return `overlay:${preserveCitations ? 'cites:' : ''}${resolveEffectiveModelKey(
+    config,
+    overrideBilibiliModel
+  )}`;
+}
+
+/**
+ * Determine whether a persisted `overlay.<lang>.json` matches the active translation
+ * model, medical/custom prompt, and citation preservation setting.
+ * Legacy overlay files without `settingsFingerprint` remain valid ONLY when using
+ * default prompt and default `preserveCitations = false`.
+ */
+export function doesOverlayFingerprintMatch(params: {
+  storedFingerprint?: string;
+  expectedFingerprint: string;
+  config: TranslationConfig;
+  preserveCitations: boolean;
+}): boolean {
+  if (params.storedFingerprint) {
+    return params.storedFingerprint === params.expectedFingerprint;
+  }
+  const hasCustomPrompt = Boolean((params.config.customPrompt || '').trim());
+  return !hasCustomPrompt && !params.preserveCitations;
+}
+
 export function buildTranslationCacheKey(params: {
   text: string;
   targetLang: string;

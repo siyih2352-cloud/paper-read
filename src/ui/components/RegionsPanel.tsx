@@ -6,11 +6,9 @@ import {
   Loader2,
   MapPin,
   MessageSquare,
-  MessageSquarePlus,
   RefreshCw,
   ScanText,
   Sigma,
-  Sparkles,
   Table2,
   X,
   ZoomIn,
@@ -268,6 +266,12 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
     lines.push(`### ${title} [p.${r.page}](paperread://jump?page=${r.page})`);
     if (r.imageRelPath) {
       lines.push(`![${title}](./${r.imageRelPath})`);
+    } else if (r.kind === 'figure' || r.kind === 'table' || r.kind === 'formula') {
+      lines.push(
+        `![${title}](paperread://region?paper=${encodeURIComponent(
+          paper.paperId
+        )}&id=${encodeURIComponent(r.id)})`
+      );
     }
     if (r.caption) {
       lines.push(`> ${r.caption}`);
@@ -279,14 +283,11 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
     onToast(`已将 ${title} 插入 NOTES.md`);
   };
 
-  const handleAskRegion = async (
-    r: PaperRegion,
-    mode: 'current' | 'new' | 'local' = 'current'
-  ) => {
+  const handleAskRegion = async (r: PaperRegion) => {
     const title = r.label || `${r.kind} (p.${r.page})`;
     const body = [r.caption, r.content].filter(Boolean).join('\n\n').slice(0, 1800);
-    if (mode === 'local' || !caps.canSendMessage) {
-      onAskPaperChat?.(
+    if (onAskPaperChat) {
+      onAskPaperChat(
         `请详细解读 ${title} 的核心数据、实验结论与方法含义`,
         {
           page: r.page,
@@ -297,18 +298,15 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
       );
       return;
     }
+    if (!caps.canSendMessage) return;
     try {
       await bridge.sendMessageToChat(
         `请结合论文《${paper.title}》（\`${paper.paperId}#p${r.page}\`，区域 \`${r.id}\`）详细解读 **${title}** 的核心数据、实验结论与方法含义：\n\n${
           body || '(请参考该页图表区域)'
         }`,
-        { target: mode }
+        { target: 'current' }
       );
-      onToast(
-        mode === 'new'
-          ? `已在新会话发送 ${title} 给反重力`
-          : `已将 ${title} 发送到反重力对话`
-      );
+      onToast(`已将 ${title} 发送到反重力对话`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err));
     }
@@ -468,33 +466,14 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
                       >
                         <FilePlus2 size={13} />
                       </button>
-                      {caps.canSendMessage ? (
-                        <>
-                          <button
-                            className="btn btn-ghost btn-icon btn-sm"
-                            onClick={() => handleAskRegion(r, 'current')}
-                            title="发给当前反重力对话解读"
-                          >
-                            <MessageSquare size={13} />
-                          </button>
-                          <button
-                            className="btn btn-ghost btn-icon btn-sm"
-                            onClick={() => handleAskRegion(r, 'new')}
-                            title="在新会话发给反重力解读"
-                          >
-                            <MessageSquarePlus size={13} />
-                          </button>
-                        </>
-                      ) : (
-                        onAskPaperChat && (
-                          <button
-                            className="btn btn-ghost btn-icon btn-sm"
-                            onClick={() => handleAskRegion(r, 'local')}
-                            title="在 AI 随读问答中解读此表图"
-                          >
-                            <Sparkles size={13} />
-                          </button>
-                        )
+                      {(onAskPaperChat || caps.canSendMessage) && (
+                        <button
+                          className="btn btn-ghost btn-icon btn-sm"
+                          onClick={() => void handleAskRegion(r)}
+                          title="问 AI（带入 AI 随读问答解读此表图）"
+                        >
+                          <MessageSquare size={13} />
+                        </button>
                       )}
                     </div>
                   </div>
@@ -564,42 +543,17 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
                 >
                   <FilePlus2 size={12} /> 插入笔记
                 </button>
-                {caps.canSendMessage ? (
-                  <>
-                    <button
-                      className="btn btn-primary btn-sm"
-                      onClick={() => {
-                        const target = lightboxRegion;
-                        setLightboxRegion(null);
-                        void handleAskRegion(target, 'current');
-                      }}
-                    >
-                      <MessageSquare size={12} /> 问反重力
-                    </button>
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => {
-                        const target = lightboxRegion;
-                        setLightboxRegion(null);
-                        void handleAskRegion(target, 'new');
-                      }}
-                    >
-                      <MessageSquarePlus size={12} /> 新会话
-                    </button>
-                  </>
-                ) : (
-                  onAskPaperChat && (
-                    <button
-                      className="btn btn-primary btn-sm"
-                      onClick={() => {
-                        const target = lightboxRegion;
-                        setLightboxRegion(null);
-                        void handleAskRegion(target, 'local');
-                      }}
-                    >
-                      <Sparkles size={12} /> AI 解读
-                    </button>
-                  )
+                {(onAskPaperChat || caps.canSendMessage) && (
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      const target = lightboxRegion;
+                      setLightboxRegion(null);
+                      void handleAskRegion(target);
+                    }}
+                  >
+                    <MessageSquare size={12} /> 问 AI
+                  </button>
                 )}
                 <button
                   className="btn btn-ghost btn-icon btn-sm"

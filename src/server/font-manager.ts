@@ -6,7 +6,17 @@ import type {
   InstallableFontId,
   InstallableFontInfo,
 } from '../shared/types.js';
+import { writeFileAtomicSync } from './fs-atomic.js';
 import { applyGithubProxy } from './updater.js';
+
+const inFlightFontInstalls = new Map<
+  string,
+  Promise<{
+    installedPath: string;
+    font: InstallableFontInfo;
+    fonts: InstallableFontInfo[];
+  }>
+>();
 
 interface FontCatalogEntry {
   id: InstallableFontId;
@@ -154,64 +164,93 @@ export async function installAcademicFont(params: {
   }
 
   const targetDir = params.userFontDir || resolveUserFontDir();
-  fs.mkdirSync(targetDir, { recursive: true });
-  const targetPath = path.join(targetDir, entry.filename);
+  const lockKey = `${path.resolve(targetDir)}::${entry.id}`;
+  const pending = inFlightFontInstalls.get(lockKey);
+  if (pending) return pending;
 
-  const already = findInstalledFontPath(entry, getFontSearchDirs(params.userFontDir));
-  if (already) {
+  const task = (async () => {
+    fs.mkdirSync(targetDir, { recursive: true });
+    const targetPath = path.join(targetDir, entry.filename);
+
+    const already = findInstalledFontPath(entry, getFontSearchDirs(params.userFontDir));
+    if (already) {
+      const fonts = listInstallableFonts({ userFontDir: params.userFontDir });
+      const font = fonts.find((f) => f.id === entry.id)!;
+      return { installedPath: already, font, fonts };
+    }
+
+    const url = applyGithubProxy(entry.downloadUrl, params.githubProxy);
+    const fetcher = params.fetchImpl || fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90_000);
+    let buf: Buffer;
+    try {
+      const res = await fetcher(url, {
+        headers: { 'User-Agent': 'PaperRead-FontInstaller/1.20' },
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error(
+          `字体下载失败 (HTTP ${res.status})，可在「设置 → 常规」配置 GitHub 代理后重试`
+        );
+      }
+      buf = Buffer.from(await res.arrayBuffer());
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!isValidFontBinary(buf)) {
+      throw new Error(
+        '下载到的文件不是有效的 TTF/OTF 字体（可能被网络代理拦截），请检查代理设置后重试。'
+      );
+    }
+
+    writeFileAtomicSync(targetPath, buf);
+
+    // Register per-user font in Windows registry so Chromium/WebView recognizes it without reboot
+    if (process.platform === 'win32' && !params.userFontDir) {
+      try {
+        const formatTag = entry.filename.toLowerCase().endsWith('.otf')
+          ? 'OpenType'
+          : 'TrueType';
+        const regName = `${entry.labelZh} (${formatTag})`;
+        execFileSync(
+          'reg',
+          [
+            'add',
+            'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts',
+            '/v',
+            regName,
+            '/t',
+            'REG_SZ',
+            '/d',
+            targetPath,
+            '/f',
+          ],
+          { stdio: 'ignore', timeout: 6000, windowsHide: true }
+        );
+      } catch {
+        // non-fatal on restricted Windows accounts
+      }
+    }
+
+    // Refresh Linux fontconfig cache quietly if present
+    if (process.platform === 'linux' && !params.userFontDir) {
+      try {
+        execFileSync('fc-cache', ['-f', targetDir], { stdio: 'ignore', timeout: 8000 });
+      } catch {
+        // non-fatal
+      }
+    }
+
     const fonts = listInstallableFonts({ userFontDir: params.userFontDir });
     const font = fonts.find((f) => f.id === entry.id)!;
-    return { installedPath: already, font, fonts };
-  }
+    return { installedPath: targetPath, font, fonts };
+  })().finally(() => {
+    inFlightFontInstalls.delete(lockKey);
+  });
 
-  const url = applyGithubProxy(entry.downloadUrl, params.githubProxy);
-  const fetcher = params.fetchImpl || fetch;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90_000);
-  let buf: Buffer;
-  try {
-    const res = await fetcher(url, {
-      headers: { 'User-Agent': 'PaperRead-FontInstaller/1.20' },
-      redirect: 'follow',
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      throw new Error(`字体下载失败 (HTTP ${res.status})，可在「设置 → 常规」配置 GitHub 代理后重试`);
-    }
-    buf = Buffer.from(await res.arrayBuffer());
-  } finally {
-    clearTimeout(timer);
-  }
-
-  if (!isValidFontBinary(buf)) {
-    throw new Error(
-      '下载到的文件不是有效的 TTF/OTF 字体（可能被网络代理拦截），请检查代理设置后重试。'
-    );
-  }
-
-  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
-  try {
-    fs.writeFileSync(tmpPath, buf);
-    fs.renameSync(tmpPath, targetPath);
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore
-    }
-    throw err;
-  }
-
-  // Refresh Linux fontconfig cache quietly if present
-  if (process.platform === 'linux' && !params.userFontDir) {
-    try {
-      execFileSync('fc-cache', ['-f', targetDir], { stdio: 'ignore', timeout: 8000 });
-    } catch {
-      // non-fatal
-    }
-  }
-
-  const fonts = listInstallableFonts({ userFontDir: params.userFontDir });
-  const font = fonts.find((f) => f.id === entry.id)!;
-  return { installedPath: targetPath, font, fonts };
+  inFlightFontInstalls.set(lockKey, task);
+  return task;
 }

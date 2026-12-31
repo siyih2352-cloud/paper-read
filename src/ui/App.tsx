@@ -60,6 +60,8 @@ import { MetadataModal } from './components/MetadataModal';
 import { SkillLauncherModal } from './components/SkillLauncherModal';
 import { SkillEditorModal } from './components/SkillEditorModal';
 
+const cloudParsePrivacyNotifiedPapers = new Set<string>();
+
 export const App: React.FC = () => {
   const bridge = useMemo(() => new PaperReadHostBridge(), []);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -448,6 +450,16 @@ export const App: React.FC = () => {
     if (Array.isArray(payload.skills)) {
       setSkills(payload.skills);
     }
+    if (Array.isArray(payload.activeSkillJobs)) {
+      // Mark already-finished jobs at bootstrap time as seen so reopening side pane
+      // restores live progress pills without re-popping old completion toasts
+      for (const j of payload.activeSkillJobs) {
+        if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
+          handledDoneJobsRef.current.add(j.jobId);
+        }
+      }
+      setSkillJobs(payload.activeSkillJobs);
+    }
     setBooting(false);
   }, []);
 
@@ -591,13 +603,16 @@ export const App: React.FC = () => {
       return;
     }
 
+    const targetPaperId = activePaperId;
     const timer = window.setInterval(async () => {
       try {
         const res = await bridge.callTool<{
           jobStatus: ParseJobStatus;
           layout?: PaperLayout | null;
-        }>('app_poll_parse_paper', { paper_id: activePaperId });
-        setParseJob(res.jobStatus);
+        }>('app_poll_parse_paper', { paper_id: targetPaperId });
+        setParseJob((prev) =>
+          prev && prev.paperId !== targetPaperId ? prev : res.jobStatus
+        );
         if (res.jobStatus.status === 'done' && res.layout) {
           setLayout(res.layout);
           refreshBootstrap(true);
@@ -622,6 +637,20 @@ export const App: React.FC = () => {
         showToast('请先在「百度版面解析」标签页填入 AI Studio Access Token');
         return;
       }
+      const targetPaper = papers.find((p) => p.paperId === activePaperId);
+      let showedPrivacyNotice = false;
+      if (
+        targetPaper &&
+        !targetPaper.doi?.trim() &&
+        !targetPaper.arxivId?.trim() &&
+        !cloudParsePrivacyNotifiedPapers.has(targetPaper.paperId)
+      ) {
+        cloudParsePrivacyNotifiedPapers.add(targetPaper.paperId);
+        showedPrivacyNotice = true;
+        showToast(
+          '提示：版面解析会将未含 DOI/arXiv 的本地 PDF 上传至百度 AI Studio；涉密初稿建议直接使用本地划选 + Ollama 离线翻译'
+        );
+      }
       setParseJob({
         paperId: activePaperId,
         status: 'submitting',
@@ -636,7 +665,7 @@ export const App: React.FC = () => {
         if (res.layout) {
           setLayout(res.layout);
         }
-        if (res.jobStatus.message) {
+        if (res.jobStatus.message && (!showedPrivacyNotice || res.jobStatus.status === 'done')) {
           showToast(res.jobStatus.message);
         }
       } catch (err) {
@@ -649,7 +678,7 @@ export const App: React.FC = () => {
         showToast(`启动解析失败：${msg}`);
       }
     },
-    [activePaperId, settings, bridge, showToast]
+    [activePaperId, papers, settings, bridge, showToast]
   );
 
   useEffect(() => {
@@ -917,9 +946,19 @@ export const App: React.FC = () => {
     [bridge, showToast]
   );
 
+  const notesFlushRef = useRef<(() => Promise<void>) | null>(null);
+
   const handleInsertToNotes = useCallback(
     async (markdownSnippet: string) => {
       if (!activePaperId) return;
+      // Flush any in-progress unsaved edits in NotesPanel BEFORE appending to NOTES.md on disk
+      if (notesFlushRef.current) {
+        try {
+          await notesFlushRef.current();
+        } catch {
+          // Best-effort flush; proceed with append
+        }
+      }
       await bridge.callTool('update_note', {
         paper_id: activePaperId,
         mode: 'append',
@@ -1245,13 +1284,11 @@ export const App: React.FC = () => {
             isWide={width >= 720}
             titleDisplayMode={titleDisplayMode}
             libraryViewMode={libraryViewMode}
-            uiFontSize={uiFontSize}
             translatingTitleIds={translatingTitleIds}
             bridge={bridge}
             caps={caps}
             onTitleDisplayModeChange={handleTitleDisplayModeChange}
             onLibraryViewModeChange={handleLibraryViewModeChange}
-            onUiFontSizeChange={handleUiFontSizeChange}
             onOpenPaper={openPaper}
             onOpenVaultNote={openVaultNote}
             onOpenImport={() => setShowImport(true)}
@@ -1308,6 +1345,7 @@ export const App: React.FC = () => {
               bilibiliModel={
                 settings?.translation?.bilibiliModel || 'Index-Translate-35B-A3B'
               }
+              translationProvider={settings?.translation?.provider || 'bilibili_index'}
               translationSettingsKey={`${settings?.translation?.provider || ''}|${
                 settings?.translation?.bilibiliModel || ''
               }|${settings?.translation?.openai?.model || ''}|${
@@ -1329,21 +1367,7 @@ export const App: React.FC = () => {
               jumpRequest={jumpRequest}
               onJumpHandled={handleJumpHandled}
               onPdfDocChange={setPdfDoc}
-              onBilibiliModelChange={(nextModel) => {
-                setSettings((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        translation: { ...prev.translation, bilibiliModel: nextModel },
-                      }
-                    : prev
-                );
-              }}
-              onTranslationFontSizeChange={(nextSize) => {
-                setSettings((prev) =>
-                  prev ? { ...prev, translationFontSize: nextSize } : prev
-                );
-              }}
+              onTranslationFontSizeChange={handleTranslationFontSizeChange}
               onPageChange={handleReaderPageChange}
               onMarksChanged={() => {
                 loadMarks(activePaper.paperId);
@@ -1454,6 +1478,9 @@ export const App: React.FC = () => {
                         );
                       }}
                       onNotesChanged={() => refreshBootstrap(true)}
+                      onRegisterFlush={(fn) => {
+                        notesFlushRef.current = fn;
+                      }}
                       onToast={showToast}
                     />
                   ) : (showSplit ? splitRightTab : narrowTab) === 'regions' ? (
@@ -1480,6 +1507,8 @@ export const App: React.FC = () => {
                   ) : (showSplit ? splitRightTab : narrowTab) === 'chat' ? (
                     <PaperChatPanel
                       paper={activePaper}
+                      allPapers={papers}
+                      allNotes={notes}
                       currentPage={activeReaderPage}
                       activeQuote={activeReaderQuote}
                       focusNonce={chatFocusNonce}
@@ -1491,13 +1520,16 @@ export const App: React.FC = () => {
                       caps={caps}
                       onLaunchSkill={handleLaunchSkill}
                       onClearActiveQuote={() => setActiveReaderQuote(null)}
-                      onJumpToPage={(page) => {
+                      onJumpToPage={(page, markId) => {
                         if (!showSplit) setNarrowTab('pdf');
                         setJumpRequest({
                           page,
+                          highlightId: markId,
                           nonce: `${Date.now()}-${Math.random()}`,
                         });
                       }}
+                      onOpenPaper={(pid, page, markId) => openPaper(pid, page, markId)}
+                      onOpenVaultNote={openVaultNote}
                       onInsertToNotes={handleInsertToNotes}
                       onSavedQaNote={async (notePath) => {
                         await refreshBootstrap(true);
@@ -1577,24 +1609,25 @@ export const App: React.FC = () => {
           bridge={bridge}
           onClose={() => setShowSettings(false)}
           onThemePresetChange={handleThemePresetChange}
-          onPdfPaperThemeChange={handlePdfPaperThemeChange}
           onOverlayFontFamilyChange={handleOverlayFontFamilyChange}
-          onOverlayFontScaleChange={handleOverlayFontScaleChange}
-          onOverlayPreserveCitationsChange={handleOverlayPreserveCitationsChange}
           onTitleDisplayModeChange={handleTitleDisplayModeChange}
           onUiFontSizeChange={handleUiFontSizeChange}
-          onTranslationFontSizeChange={handleTranslationFontSizeChange}
           onUpdateStatusChange={(st) => {
             setUpdateStatus(st);
             if (st.state === 'updated_pending_reload') setDismissedUpdateBanner(false);
           }}
           onSaved={async (next, nextEngineSummary) => {
+            const vaultChanged = next.vaultPath !== settings.vaultPath;
             setSettings(next);
             if (nextEngineSummary) setAiEngineSummary(nextEngineSummary);
             applyThemePreset(next.themePreset);
             setShowSettings(false);
-            await refreshBootstrap(false);
-            showToast(`设置已保存（Vault: ${next.vaultPath}）`);
+            await refreshBootstrap(!vaultChanged);
+            showToast(
+              vaultChanged
+                ? `已切换文献库（Vault: ${next.vaultPath}）`
+                : '设置已保存'
+            );
           }}
         />
       )}

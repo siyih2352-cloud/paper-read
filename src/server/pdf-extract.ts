@@ -421,6 +421,40 @@ export async function extractPdfFromPath(pdfPath: string): Promise<ExtractedPdfR
   return extractPdfFromBuffer(buf);
 }
 
+/**
+ * Lightweight (~2-4ms) PDF page dimension inspector used during PaddleOCR layout
+ * normalization so US Letter (`612x792`) and custom journal page sizes never drift
+ * vertically due to an A4 (`1.414`) aspect fallback.
+ */
+export async function extractPdfPageDimensions(
+  pdfPath: string
+): Promise<Array<{ width: number; height: number }>> {
+  const buf = fs.readFileSync(pdfPath);
+  if (!buf || buf.byteLength < 64) return [];
+  const pdfjs = await getPdfJs();
+  const data = new Uint8Array(buf.byteLength);
+  data.set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+  const loadingTask = pdfjs.getDocument({
+    data,
+    useSystemFonts: true,
+    disableFontFace: true,
+    verbosity: 0,
+  });
+  const doc = await loadingTask.promise;
+  try {
+    const dims: Array<{ width: number; height: number }> = [];
+    for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
+      const page = await doc.getPage(pageNum);
+      const vp = page.getViewport({ scale: 1 });
+      dims.push({ width: vp.width, height: vp.height });
+      page.cleanup();
+    }
+    return dims;
+  } finally {
+    await doc.destroy();
+  }
+}
+
 export async function extractPdfFromBuffer(
   buf: Buffer | Uint8Array
 ): Promise<ExtractedPdfResult> {

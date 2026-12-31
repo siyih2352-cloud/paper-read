@@ -19,6 +19,7 @@ import {
   type ResearchSkillSpec,
 } from '../shared/skills.js';
 import { runAiCompletion } from './ai-engine.js';
+import { writeFileAtomicSync } from './fs-atomic.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -605,7 +606,7 @@ export class SkillStore {
     const skillDir = path.join(this.getSkillsDir(), spec.id);
     fs.mkdirSync(skillDir, { recursive: true });
     const targetFile = this.getSkillFilePath(spec.id);
-    fs.writeFileSync(targetFile, `${spec.rawMarkdown.trim()}\n`, 'utf8');
+    writeFileAtomicSync(targetFile, `${spec.rawMarkdown.trim()}\n`);
 
     const saved: CustomSkillRecord = {
       ...spec,

@@ -26,7 +26,7 @@ export interface RawPageTextSpan {
   fontFamily?: string;
 }
 
-export interface OverlayVisualLine {
+interface OverlayVisualLine {
   items: RawPageTextSpan[];
   x1: number;
   y1: number;
@@ -43,7 +43,7 @@ export interface OverlayVisualLine {
   isItalic: boolean;
 }
 
-export interface OverlayColumnInterval {
+interface OverlayColumnInterval {
   x1: number;
   x2: number;
 }
@@ -127,22 +127,16 @@ const ITALIC_FONT_NAME_RE =
 const COMMON_PROSE_WORDS_RE =
   /\b(?:the|and|of|in|to|with|for|were|was|is|are|that|from|by|as|at|on|this|these|patients|study|group|results|showed|associated|compared|between|using|after|during|levels|increased|decreased|significant|significantly|analysis|data|model|method|observed|indicate|suggest|however|moreover|therefore|although|while|which|have|has|had|been|can|may)\b/gi;
 
-export function isBoldFontName(fontName?: string, fontFamily?: string): boolean {
+function isBoldFontName(fontName?: string, fontFamily?: string): boolean {
   if (fontName && BOLD_FONT_NAME_RE.test(fontName)) return true;
   if (fontFamily && BOLD_FONT_NAME_RE.test(fontFamily)) return true;
   return false;
 }
 
-export function isItalicFontName(fontName?: string, fontFamily?: string): boolean {
+function isItalicFontName(fontName?: string, fontFamily?: string): boolean {
   if (fontName && ITALIC_FONT_NAME_RE.test(fontName)) return true;
   if (fontFamily && ITALIC_FONT_NAME_RE.test(fontFamily)) return true;
   return false;
-}
-
-export function isReferencesSectionHeading(text: string): boolean {
-  const clean = text.replace(/^#+\s*/, '').replace(/\s+/g, ' ').trim();
-  if (clean.length > 48) return false;
-  return REFERENCES_HEADING_RE.test(clean);
 }
 
 export function isBackmatterSectionHeading(text: string): boolean {
@@ -168,7 +162,7 @@ export function isCaptionText(text: string): boolean {
   return CAPTION_START_RE.test(clean);
 }
 
-export function joinOverlayContinuedText(a: string, b: string): string {
+function joinOverlayContinuedText(a: string, b: string): string {
   const left = a.trimEnd();
   const right = b.trimStart();
   if (!left) return right;
@@ -290,7 +284,7 @@ function stripTrailingCitations(text: string): string {
     .trim();
 }
 
-export function looksLikeOverlayContinuation(prevRaw: string, nextRaw: string): boolean {
+function looksLikeOverlayContinuation(prevRaw: string, nextRaw: string): boolean {
   const prev = prevRaw.trim();
   const next = nextRaw.trim();
   if (prev.length < 20 || next.length < 12) return false;
@@ -321,7 +315,7 @@ export function looksLikeOverlayContinuation(prevRaw: string, nextRaw: string): 
   return false;
 }
 
-export function estimateMedianHeight(spans: RawPageTextSpan[]): number {
+function estimateMedianHeight(spans: RawPageTextSpan[]): number {
   if (spans.length === 0) return 0.013;
   const entries: Array<{ h: number; w: number }> = [];
   let totalW = 0;
@@ -437,7 +431,7 @@ function finalizeLine(items: RawPageTextSpan[], medH: number): OverlayVisualLine
  * Two-pass visual line clustering that attaches superscripts/subscripts to their
  * host line instead of creating spurious micro-lines.
  */
-export function clusterOverlayLines(
+function clusterOverlayLines(
   spans: RawPageTextSpan[],
   providedMedH?: number,
   preserveCitations = false
@@ -597,7 +591,7 @@ function spanCrossesCut(s: RawPageTextSpan, cut: number): boolean {
  * Detect 1, 2, or 3 page columns from PDF text spans to guard PaddleOCR regions
  * against bleeding across column gutters.
  */
-export function detectOverlayColumnsFromSpans(
+function detectOverlayColumnsFromSpans(
   spans: RawPageTextSpan[]
 ): OverlayColumnInterval[] {
   const rawBodySpans = spans.filter(
@@ -1573,13 +1567,13 @@ export function buildLogicalOverlayUnits(
   return units;
 }
 
-export interface OverlayTypographyFit {
+interface OverlayTypographyFit {
   fontSizePx: number;
   lineHeight: number;
   minFontSizePx: number;
 }
 
-export const OVERLAY_FONT_STACKS: Record<OverlayFontFamily, string> = {
+const OVERLAY_FONT_STACKS: Record<OverlayFontFamily, string> = {
   serif:
     "ui-serif, 'Times New Roman', Times, 'Source Han Serif SC', 'Noto Serif CJK SC', 'Songti SC', 'STSong', 'SimSun', Georgia, serif",
   sans: "'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif",

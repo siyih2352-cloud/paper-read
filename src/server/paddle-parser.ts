@@ -7,6 +7,7 @@ import type {
   ParserConfig,
   RegionKind,
 } from '../shared/types.js';
+import { writeFileAtomicSync } from './fs-atomic.js';
 
 export const BAIDU_PADDLE_JOBS_URL = 'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs';
 
@@ -406,13 +407,13 @@ async function saveRegionImage(
       if (!res.ok) return false;
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.byteLength < 64) return false;
-      fs.writeFileSync(destAbsPath, buf);
+      writeFileAtomicSync(destAbsPath, buf);
       return true;
     }
     const b64 = source.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
     const buf = Buffer.from(b64, 'base64');
     if (buf.byteLength < 64) return false;
-    fs.writeFileSync(destAbsPath, buf);
+    writeFileAtomicSync(destAbsPath, buf);
     return true;
   } catch {
     return false;
@@ -923,10 +924,12 @@ export async function buildAndSaveLayoutFromPaddleJsonl(params: {
     let pageW = Number(pageResult.prunedResult?.width || 0);
     let pageH = Number(pageResult.prunedResult?.height || 0);
     if (pageW <= 0 || pageH <= 0) {
+      let minX = Infinity;
       let maxX = 0;
       let maxY = 0;
       for (const b of blocks) {
         if (Array.isArray(b.block_bbox) && b.block_bbox.length >= 4) {
+          if (b.block_bbox[0] > 0 && b.block_bbox[0] < minX) minX = b.block_bbox[0];
           if (b.block_bbox[2] > maxX) maxX = b.block_bbox[2];
           if (b.block_bbox[3] > maxY) maxY = b.block_bbox[3];
         }
@@ -934,9 +937,45 @@ export async function buildAndSaveLayoutFromPaddleJsonl(params: {
       const pdfDim = params.pageDimensions?.[pageNum - 1];
       if (pdfDim && pdfDim.width > 0 && pdfDim.height > 0 && maxX > 0) {
         const aspect = pdfDim.height / pdfDim.width;
-        // Pad ~5% margins if exact image size wasn't reported
-        pageW = Math.max(maxX * 1.06, pdfDim.width);
-        pageH = Math.max(maxY * 1.06, pageW * aspect);
+        const symmetricW =
+          Number.isFinite(minX) && minX > 0 && minX < maxX * 0.28
+            ? minX + maxX
+            : maxX * 1.06;
+        // Check if estimated raster width snaps closely to a standard DPI render of pdfDim.width
+        const candidateScales = [
+          1,
+          96 / 72,
+          100 / 72,
+          120 / 72,
+          144 / 72,
+          150 / 72,
+          180 / 72,
+          200 / 72,
+          216 / 72,
+          288 / 72,
+          300 / 72,
+          1000 / pdfDim.width,
+        ];
+        const rawScale = symmetricW / pdfDim.width;
+        let snappedScale: number | null = null;
+        let bestErr = 0.028;
+        for (const s of candidateScales) {
+          const candW = pdfDim.width * s;
+          const candH = pdfDim.height * s;
+          if (candW < maxX || candH < maxY) continue;
+          const relErr = Math.abs(s - rawScale) / s;
+          if (relErr < bestErr) {
+            bestErr = relErr;
+            snappedScale = s;
+          }
+        }
+        if (snappedScale !== null) {
+          pageW = pdfDim.width * snappedScale;
+          pageH = pdfDim.height * snappedScale;
+        } else {
+          pageW = Math.max(symmetricW, maxX * 1.04, pdfDim.width);
+          pageH = Math.max(maxY * 1.03, pageW * aspect);
+        }
       } else {
         pageW = Math.max(maxX * 1.06, 1000);
         pageH = Math.max(maxY * 1.06, 1414);
@@ -1131,17 +1170,16 @@ export async function buildAndSaveLayoutFromPaddleJsonl(params: {
 
   const layout = normalizePaperLayout(rawLayout);
 
-  // Write Agentero-compatible {paper}/source/layout.json & {paper}/PAPER.md
+  // Write Agentero-compatible {paper}/source/layout.json & {paper}/PAPER.md atomically
   const sourceDir = path.join(params.paperAbsDir, 'source');
   fs.mkdirSync(sourceDir, { recursive: true });
-  fs.writeFileSync(
+  writeFileAtomicSync(
     path.join(sourceDir, 'layout.json'),
-    JSON.stringify(layout, null, 2),
-    'utf8'
+    JSON.stringify(layout, null, 2)
   );
 
   const paperMarkdown = markdownPages.join('\n\n---\n\n') + '\n';
-  fs.writeFileSync(path.join(params.paperAbsDir, 'PAPER.md'), paperMarkdown, 'utf8');
+  writeFileAtomicSync(path.join(params.paperAbsDir, 'PAPER.md'), paperMarkdown);
 
   return { layout, paperMarkdown };
 }

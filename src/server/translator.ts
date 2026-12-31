@@ -180,6 +180,14 @@ export function maskOverlayProtectedTokens(text: string): {
   return { masked: out, tokens };
 }
 
+export function normalizeOpenAiChatEndpoint(baseUrl?: string): string {
+  const clean = (baseUrl || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(clean)) {
+    return clean;
+  }
+  return `${clean}/chat/completions`;
+}
+
 export function restoreOverlayProtectedTokens(
   text: string,
   tokens: MaskedInlineToken[]
@@ -187,9 +195,12 @@ export function restoreOverlayProtectedTokens(
   if (!text || tokens.length === 0) return text;
   let out = text;
   for (const tok of tokens) {
-    // Allow tolerant whitespace around placeholder brackets in case LLM added spaces
-    const inner = tok.placeholder.slice(1, -1);
-    const re = new RegExp(`⟪\\s*${inner}\\s*⟫`, 'g');
+    // Allow tolerant whitespace and LLM-substituted bracket styles: ⟪C0⟫, ⟨C0⟩, 《C0》, <C0>, [C0], 【C0】
+    const inner = tok.placeholder.slice(1, -1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(
+      `(?:⟪|⟨|《|«|<|\\[|【)\\s*${inner}\\s*(?:⟫|⟩|》|»|>|\\]|】)`,
+      'gi'
+    );
     out = out.replace(re, tok.original);
   }
   return out;
@@ -346,10 +357,7 @@ async function translateOpenAI(
   if (!apiKey) {
     throw new Error('OpenAI-compatible API key is not configured.');
   }
-  const cleanBase = (baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
-  const endpoint = cleanBase.endsWith('/chat/completions')
-    ? cleanBase
-    : `${cleanBase}/chat/completions`;
+  const endpoint = normalizeOpenAiChatEndpoint(baseUrl);
 
   return withBackoffRetry(async () => {
     const res = await fetchWithTimeout(endpoint, {
@@ -709,8 +717,9 @@ export async function translateOverlayText(
     if (!providerUsed) providerUsed = partRes.providerUsed;
   }
 
+  const joinSep = /^(?:zh|ja|ko)\b/i.test(targetLang.trim()) ? '' : ' ';
   return {
-    translation: translatedParts.filter(Boolean).join(''),
+    translation: translatedParts.filter(Boolean).join(joinSep),
     providerUsed: providerUsed || 'auto',
     sourceText: cleaned,
     targetLang,

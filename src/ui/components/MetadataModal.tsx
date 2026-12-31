@@ -98,6 +98,8 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
       }>('app_auto_tag_papers', {
         paper_id: paper.paperId,
         force: true,
+        preview_only: true,
+        title_override: title.trim() || undefined,
       });
       if (res?.tags?.length) {
         setTagsRaw(res.tags.join(', '));
@@ -145,12 +147,18 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
     setTranslatingTitle(true);
     setError(null);
     try {
-      const res = await bridge.callTool<{ paper: PaperRecord }>(
-        'app_translate_paper_title',
-        { paper_id: paper.paperId, force: true }
-      );
-      if (res?.paper?.titleZh) {
-        setTitleZh(res.paper.titleZh);
+      const res = await bridge.callTool<{
+        paper?: PaperRecord;
+        titleZh?: string;
+      }>('app_translate_paper_title', {
+        paper_id: paper.paperId,
+        force: true,
+        preview_only: true,
+        title_override: title.trim() || undefined,
+      });
+      const nextZh = res?.titleZh ?? res?.paper?.titleZh;
+      if (nextZh) {
+        setTitleZh(nextZh);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

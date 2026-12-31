@@ -487,11 +487,18 @@ interface InternalSkillJob {
   controller: AbortController;
 }
 
+const MAX_FINISHED_SKILL_JOBS = 100;
+
 export class SkillJobManager {
   private readonly jobs = new Map<string, InternalSkillJob>();
 
+  constructor() {
+    setInterval(() => this.pruneOldJobs(), 15 * 60 * 1000).unref();
+  }
+
   private pruneOldJobs(): void {
     const now = Date.now();
+    const finished: Array<{ id: string; ts: number }> = [];
     for (const [id, entry] of this.jobs.entries()) {
       if (
         entry.status.status === 'done' ||
@@ -501,7 +508,16 @@ export class SkillJobManager {
         const doneTs = Date.parse(entry.status.completedAt || entry.status.updatedAt);
         if (Number.isFinite(doneTs) && now - doneTs > 60 * 60 * 1000) {
           this.jobs.delete(id);
+        } else {
+          finished.push({ id, ts: Number.isFinite(doneTs) ? doneTs : 0 });
         }
+      }
+    }
+    if (finished.length > MAX_FINISHED_SKILL_JOBS) {
+      finished.sort((a, b) => a.ts - b.ts);
+      const excess = finished.length - MAX_FINISHED_SKILL_JOBS;
+      for (let i = 0; i < excess; i++) {
+        this.jobs.delete(finished[i].id);
       }
     }
   }

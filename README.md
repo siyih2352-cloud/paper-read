@@ -24,9 +24,9 @@
 
 ---
 
-| 📖 专注阅读器 | 🤖 内置 AI 科研引擎 | 🗂 本地双向知识库 |
+| 📖 四视图阅读器 | 🤖 内置 AI 科研引擎 | 🗂 本地双向知识库 |
 |---|---|---|
-| 按词/按句/按段免费翻译、四色高亮、智能目录、多面板图表展览格 | 7 大 `/grill-me` 技能 + 自定义技能协议，直接复用本机订阅 CLI，无需额外 API Key | 卡片/表格双视图、拖拽归类、自动打标、一篇多笔记双向关联，兼容 Obsidian 与 Agentero |
+| 零配置划选/按词/按句免费精读，可选版面解析解锁「原文/译文/对照/双语」四视图与多面板图表跳转 | 7 大 `/grill-me` 技能 + 自定义技能协议，直接复用本机订阅 CLI，无需额外 API Key | 卡片/表格双视图、拖拽归类、自动打标、一篇多笔记双向关联，兼容 Obsidian 与 Agentero |
 
 ## 🎬 实机演示
 
@@ -43,13 +43,13 @@
 - **元数据、指标与自动打标**：支持 arXiv / DOI / 本地 PDF 导入、查重合并与回收站；自动补全 EasyScholar 期刊指标（IF / 中科院分区 / JCR / CCF），支持标题「原文 / 译文 / 双语」切换；导入时默认自动生成 2–4 个中英混合标签并优先复用文库已有标签。
 - **外观与字号**：内置「跟随反重力 / Claude / Codex / Linear」4 套双模预设主题（自动同步宿主深浅色），支持 `12px–18px` 全局界面字号缩放（不影响 PDF 原文画布清晰度）。
 
-### 2. 论文精读：逐句免费翻译与多面板图表展览格
+### 2. 论文精读：零配置划选翻译、四视图覆盖译与图表展览格
 
 <img src="./docs/screenshots/reader-figures.png" width="100%" alt="PaperRead 逐句精读翻译与多面板图表展览格" />
 
-- **零 Key 逐句精读**：默认内置 Bilibili Index-Translate（`2B / 9B / 35B` 自由切换），悬停预览、单击即译；支持 `按词 / 按句 / 按段` 粒度（按句下双击单词即刻语境查词）以及 `+ 拼接` / `Shift+点击` 跨栏跨页合并翻译；前端 LRU + 后端 SQLite 两级缓存。
-- **高亮批注与智能目录**：四色荧光笔点击换色或取消，自动防重；融合 PDF 书签与字体排版自动生成多级目录，触摸板 60fps 双指缩放。
-- **PaddleOCR 图表展览格**：接入百度 AI Studio 异步版面解析，自动归并多面板子图与跨页题注，在右侧瀑布流展览格中统一浏览、高清灯箱放大或一键跳回正文对应页。
+- **零配置开箱精读**：拖入本地 PDF 无需配置任何云端 Key，即可直接鼠标拖选高亮、双击语境查词或使用 `按词 / 按句` 单击精读（默认内置 Bilibili Index-Translate `2B / 9B / 35B` 免费翻译，亦支持 OpenAI 兼容接口与本地 Ollama 离线翻译）；前端 LRU + 后端 SQLite 两级缓存。
+- **PaddleOCR 四视图与图表展览格（可选增强）**：配置百度 AI Studio Access Token 解析版面后，自动解锁 `原文 / 译文（原位排版覆盖）/ 对照（左右双栏同步滚动）/ 双语` 四视图切换、跨栏跨页段落续接、页边图表芯片跳转与右侧多面板 Figure/Table 瀑布流展览格（支持一键带高清裁切图插入笔记）。
+- **高亮批注与智能目录**：中英双视图四色荧光笔点击换色或取消，自动防重；融合 PDF 书签与字体排版自动生成多级目录，触摸板 60fps 双指缩放。
 
 ### 3. 双向知识库：一篇多笔记、内联主图与数学公式
 
@@ -87,7 +87,7 @@ PaperRead 内置 7 个开箱即用的科研技能：**深度精读**、**多篇�
 
 | 工具组 | 主要工具 |
 |---|---|
-| 检索与阅读 | `search_vault` · `read_paper_pages` · `open_paper_reader` · `get_paper` |
+| 检索与阅读 | `search_vault` · `read_paper_pages` · `open_paper_reader` · `open_paper_library` · `get_paper` |
 | 笔记与双链 | `create_note` · `read_note` · `update_note` · `list_notes` · `link_note_papers` · `resolve_wikilink` |
 | 版面与批注 | `parse_paper` · `list_paper_regions` · `get_paper_region` · `add_mark` · `list_marks` |
 | 文库维护 | `import_paper` · `update_paper_metadata` · `find_duplicates` · `merge_papers` · `trash_paper` · `restore_trash_item` |
@@ -127,7 +127,7 @@ npm run deploy
 |---|---|---|
 | 逐句翻译（Index-Translate） | 默认启用 | 免费免 Key，也可切换 OpenAI 兼容接口或 Ollama |
 | AI 科研引擎 | 自动探测本机 CLI | 复用已订阅的 `agy / claude / codex / gemini`（支持一键安装），或填 API / Ollama |
-| 版面与图表解析 | 可选 | 填入 [百度 AI Studio](https://aistudio.baidu.com/overview) Access Token（推荐 `PaddleOCR-VL-1.5`） |
+| 版面与全文译（PaddleOCR） | 可选增强 | 填入 [百度 AI Studio](https://aistudio.baidu.com/overview) Access Token（推荐 `PaddleOCR-VL-1.5`），解锁四视图全文覆盖译、跨栏段落点选与表图展览格 |
 | 期刊指标 | 可选 | 填入 [EasyScholar](https://www.easyscholar.cc/console/user/open) SecretKey（按期刊名缓存 30 天） |
 | 自动更新 | 默认启用 | 跟踪 GitHub Releases 自动校验替换，支持配置国内代理前缀或手动关闭 |
 

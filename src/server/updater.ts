@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { UpdateStatus } from '../shared/types.js';
+import { PAPERREAD_VERSION } from '../shared/version.js';
 import type { ConfigStore } from './config.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -281,15 +282,16 @@ export class PluginUpdater {
       ? path.resolve(opts.pluginRoot)
       : path.resolve(__dirname, '../..');
 
-    // Only allow self-update when running inside an installed Antigravity plugin dir
-    // (has top-level plugin.json + mcp_config.json, never inside a git source checkout).
+    // Only allow self-update when running inside a production Antigravity plugin dir
+    // (has top-level plugin.json + mcp_config.json, never inside a git source checkout or local .dev-install deployment).
     const hasPluginManifest =
       fs.existsSync(path.join(this.pluginRoot, 'plugin.json')) &&
       fs.existsSync(path.join(this.pluginRoot, 'mcp_config.json')) &&
-      !fs.existsSync(path.join(this.pluginRoot, '.git'));
+      !fs.existsSync(path.join(this.pluginRoot, '.git')) &&
+      !fs.existsSync(path.join(this.pluginRoot, '.dev-install'));
     this.canSelfUpdate = hasPluginManifest;
 
-    let detectedVersion = opts?.currentVersion || '1.9.0';
+    let detectedVersion = opts?.currentVersion || PAPERREAD_VERSION;
     try {
       const manifestPath = fs.existsSync(path.join(this.pluginRoot, 'plugin.json'))
         ? path.join(this.pluginRoot, 'plugin.json')
@@ -572,8 +574,8 @@ export class PluginUpdater {
       this.status = {
         ...this.getStatus(),
         state: 'error',
-        error: '当前运行在源码开发目录，请使用 npm run deploy 本地更新。',
-        message: '当前运行在源码目录，未执行覆盖安装。',
+        error: '当前运行在源码或本地开发部署目录（.dev-install），请使用 npm run deploy 本地更新。',
+        message: '当前运行在本地开发目录，已阻止远程覆盖安装。',
       };
       return this.getStatus();
     }
@@ -598,16 +600,24 @@ export class PluginUpdater {
     };
 
     try {
-      let expectedSha256: string | null = null;
-      if (this.status.checksumUrl) {
-        const sumRes = await fetchWithTimeout(
-          applyGithubProxy(this.status.checksumUrl, proxy),
-          { headers: { 'User-Agent': `PaperRead-Updater/${this.currentVersion}` } },
-          15_000
+      if (!this.status.checksumUrl) {
+        throw new Error('更新源缺少 SHA256SUMS.txt 校验文件地址，已中止安装。');
+      }
+      const sumRes = await fetchWithTimeout(
+        applyGithubProxy(this.status.checksumUrl, proxy),
+        { headers: { 'User-Agent': `PaperRead-Updater/${this.currentVersion}` } },
+        15_000
+      );
+      if (!sumRes.ok) {
+        throw new Error(
+          `拉取 SHA256SUMS.txt 校验文件失败 (HTTP ${sumRes.status})，已中止安装。`
         );
-        if (sumRes.ok) {
-          expectedSha256 = parseSha256Sums(await sumRes.text(), BUNDLE_ASSET_NAME);
-        }
+      }
+      const expectedSha256 = parseSha256Sums(await sumRes.text(), BUNDLE_ASSET_NAME);
+      if (!expectedSha256) {
+        throw new Error(
+          'SHA256SUMS.txt 格式无效或未包含发布包 SHA-256 校验值，已中止安装。'
+        );
       }
 
       const dlRes = await fetchWithTimeout(
@@ -642,27 +652,29 @@ export class PluginUpdater {
   }
 
   /**
-   * Verify optional SHA-256 checksum, acquire an inter-process lockfile, extract
-   * tarball into a same-filesystem staging directory inside pluginRoot, validate
-   * critical runtime dependencies (including zod / MCP SDK / pdfjs-dist), and
-   * atomically swap directories via O(1) renameSync with manifests written LAST
-   * (rolling back cleanly on any failure).
+   * Enforce mandatory SHA-256 checksum verification (fail-closed), acquire an
+   * inter-process lockfile, extract tarball into a same-filesystem staging
+   * directory inside pluginRoot, validate critical runtime dependencies
+   * (including zod / MCP SDK / pdfjs-dist), and atomically swap directories
+   * via O(1) renameSync with manifests written LAST (rolling back cleanly on any failure).
    */
-  installFromTarballBuffer(tarGzBuf: Buffer, expectedSha256?: string | null): string {
+  installFromTarballBuffer(tarGzBuf: Buffer, expectedSha256: string): string {
     if (!this.canSelfUpdate) {
       throw new Error('Cannot self-update outside an installed plugin directory.');
     }
     if (tarGzBuf.byteLength < 100) {
       throw new Error('Downloaded update archive is empty or truncated.');
     }
+    const cleanExpected = typeof expectedSha256 === 'string' ? expectedSha256.trim() : '';
+    if (!/^[a-f0-9]{64}$/i.test(cleanExpected)) {
+      throw new Error('缺少有效的 64 位 SHA-256 校验值，已拒绝安装未验证的更新包。');
+    }
 
-    if (expectedSha256) {
-      const actual = crypto.createHash('sha256').update(tarGzBuf).digest('hex').toLowerCase();
-      if (actual !== expectedSha256.toLowerCase()) {
-        throw new Error(
-          `SHA-256 校验失败（期望 ${expectedSha256.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…），已中止更新。`
-        );
-      }
+    const actual = crypto.createHash('sha256').update(tarGzBuf).digest('hex').toLowerCase();
+    if (actual !== cleanExpected.toLowerCase()) {
+      throw new Error(
+        `SHA-256 校验失败（期望 ${cleanExpected.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…），已中止更新。`
+      );
     }
 
     const lockPath = acquireUpdateLock(this.pluginRoot);
@@ -717,9 +729,11 @@ export class PluginUpdater {
       const nextVersion = nextManifest.version || this.status.latestVersion || this.currentVersion;
 
       // Ensure executable bit BEFORE swapping into live path
-      const stagedLauncher = path.join(bundleDir, 'bin', 'paper-read-server');
-      if (fs.existsSync(stagedLauncher)) {
-        fs.chmodSync(stagedLauncher, 0o755);
+      for (const binName of ['paper-read-server', 'paper-read-server.mjs']) {
+        const stagedLauncher = path.join(bundleDir, 'bin', binName);
+        if (fs.existsSync(stagedLauncher)) {
+          fs.chmodSync(stagedLauncher, 0o755);
+        }
       }
 
       // Atomic same-FS swap: node_modules & dist FIRST, plugin.json & mcp_config.json LAST.

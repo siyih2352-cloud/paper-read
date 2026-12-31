@@ -133,6 +133,8 @@ export interface PaperMark {
   kind: MarkKind;
   page: number; // 1-indexed
   rects: MarkRect[];
+  /** Optional Chinese overlay DOM rects [0..1] when created from Translated view */
+  overlayRects?: MarkRect[];
   text: string;
   color: HighlightColor;
   note?: string;
@@ -565,6 +567,8 @@ export interface BootstrapPayload {
   updateStatus?: UpdateStatus;
   aiEngineSummary?: AiEngineSummary;
   skills?: CustomSkillRecord[];
+  activeSkillJobs?: SkillJobStatus[];
+  activeParseJobs?: ParseJobStatus[];
   activeCommand?: {
     paperId?: string;
     notePath?: string;
@@ -648,6 +652,8 @@ export interface PaperOverlayDocument {
   version: 1;
   /** Layout extraction schema version (bumped when frontmatter/backmatter/typography rules upgrade) */
   extractorVersion?: number;
+  /** Fingerprint of translation model + custom prompt hash + preserveCitations toggle */
+  settingsFingerprint?: string;
   paperId: string;
   pdfSha256: string;
   targetLang: string;

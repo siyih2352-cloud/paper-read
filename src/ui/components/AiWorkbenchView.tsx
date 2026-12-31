@@ -22,19 +22,26 @@ import type {
   PaperChatThread,
   PaperRecord,
   ResearchSkillId,
+  VaultNoteSummary,
 } from '../../shared/types';
 import { NOTE_KIND_META } from '../../shared/skills';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
-import { renderMarkdownWithLinksAndMath } from '../lib/markdown';
+import {
+  handleInteractiveMarkdownClick,
+  renderMarkdownWithLinksAndMath,
+} from '../lib/markdown';
 
 interface AiWorkbenchViewProps {
   papers: PaperRecord[];
+  notes?: VaultNoteSummary[];
   skills: CustomSkillRecord[];
   initialSelectedPaperIds?: string[];
+  selectionSyncNonce?: number;
   aiEngineSummary: AiEngineSummary | null;
   bridge: PaperReadHostBridge;
   caps: HostCapabilitiesSummary;
-  onOpenPaper: (paperId: string, page?: number) => void;
+  onOpenPaper: (paperId: string, page?: number, markId?: string) => void;
+  onOpenVaultNote?: (notePath: string) => void;
   onLaunchSkill: (skillId: ResearchSkillId, selectedPapers: PaperRecord[]) => void;
   onCreateSkill?: () => void;
   onEditSkill?: (skill: CustomSkillRecord) => void;
@@ -44,12 +51,15 @@ interface AiWorkbenchViewProps {
 
 export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
   papers,
+  notes = [],
   skills,
   initialSelectedPaperIds = [],
+  selectionSyncNonce = 0,
   aiEngineSummary,
   bridge,
   caps,
   onOpenPaper,
+  onOpenVaultNote,
   onLaunchSkill,
   onCreateSkill,
   onEditSkill,
@@ -72,14 +82,23 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
 
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const sessionReqIdRef = useRef(0);
+
+  const lastSyncedNonceRef = useRef(selectionSyncNonce);
 
   useEffect(() => {
+    if (selectionSyncNonce !== lastSyncedNonceRef.current) {
+      lastSyncedNonceRef.current = selectionSyncNonce;
+      setAttachedPaperIds(initialSelectedPaperIds.slice(0, 8));
+      window.setTimeout(() => inputRef.current?.focus(), 40);
+      return;
+    }
     if (initialSelectedPaperIds.length > 0) {
       setAttachedPaperIds((prev) =>
         prev.length > 0 ? prev : initialSelectedPaperIds.slice(0, 8)
       );
     }
-  }, [initialSelectedPaperIds]);
+  }, [initialSelectedPaperIds, selectionSyncNonce]);
 
   const attachedPapers = useMemo(() => {
     const byId = new Map(papers.map((p) => [p.paperId, p]));
@@ -148,6 +167,7 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
         onOpenAiEngineSettings?.();
         return;
       }
+      const reqId = ++sessionReqIdRef.current;
       const optimistic: PaperChatMessage = {
         id: `wb-pending-${Date.now()}`,
         role: 'user',
@@ -167,15 +187,19 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
           question: q,
           paper_ids: attachedPaperIds,
         });
+        if (sessionReqIdRef.current !== reqId) return;
         if (res?.thread?.messages) {
           setMessages(res.thread.messages);
         }
       } catch (err) {
+        if (sessionReqIdRef.current !== reqId) return;
         setMessages((prev) => prev.filter((m) => m.id !== optimistic.id));
         setInput(q);
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setSending(false);
+        if (sessionReqIdRef.current === reqId) {
+          setSending(false);
+        }
       }
     },
     [sending, engineReady, onOpenAiEngineSettings, bridge, attachedPaperIds]
@@ -183,6 +207,8 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
 
   const handleClear = async () => {
     try {
+      sessionReqIdRef.current++;
+      setSending(false);
       await bridge.callTool('app_clear_workbench_chat', {});
       setMessages([]);
       setError(null);
@@ -210,29 +236,23 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
   };
 
   const handleMessageClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const link = (e.target as HTMLElement | null)?.closest<HTMLAnchorElement>('a');
-    if (!link) return;
-    const href = link.getAttribute('href') || '';
-    if (href.startsWith('paperread://jump')) {
-      e.preventDefault();
-      try {
-        const u = new URL(href);
-        const pid = u.searchParams.get('paper');
-        const pg = Number.parseInt(u.searchParams.get('page') || '1', 10);
-        if (pid) onOpenPaper(pid, Number.isFinite(pg) ? pg : 1);
-      } catch {
-        // ignore
-      }
-    }
+    void handleInteractiveMarkdownClick(e, {
+      allPapers: papers,
+      allNotes: notes,
+      bridge,
+      onOpenPaper,
+      onOpenVaultNote,
+      onToast,
+    });
   };
 
   return (
     <div className="ai-workbench-chat">
       {/* Header */}
       <div className="ai-workbench-topbar">
-        <div className="ai-workbench-title-group">
+        <div className="ai-workbench-title">
           <Wand2 size={15} style={{ color: 'var(--accent)' }} />
-          <span style={{ fontWeight: 600, fontSize: 13.5 }}>AI 研究工作台</span>
+          <span>AI 研究工作台</span>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
@@ -245,7 +265,7 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
           </button>
         </div>
 
-        <div className="ai-workbench-actions">
+        <div className="ai-workbench-topbar-actions">
           <button
             type="button"
             className={`btn btn-sm ${showManageSkills ? 'btn-primary' : 'btn-ghost'}`}
@@ -257,7 +277,7 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
           >
             <SlidersHorizontal size={12} /> 管理技能 ({skills.length})
           </button>
-          {messages.length > 0 && (
+          {(messages.length > 0 || sending) && (
             <button
               type="button"
               className="btn btn-ghost btn-sm"
@@ -273,8 +293,8 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
       {/* Collapsible Skill Management Drawer */}
       {showManageSkills && (
         <div className="workbench-manage-skills-drawer">
-          <div className="workbench-drawer-head">
-            <span style={{ fontSize: 12, fontWeight: 600 }}>
+          <div className="workbench-manage-skills-head">
+            <span>
               已安装科研技能（可在对话框中输入 `/` 或点击「技能」调用）
             </span>
             <div style={{ display: 'flex', gap: 6 }}>
@@ -299,17 +319,19 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
               </button>
             </div>
           </div>
-          <div className="workbench-skills-manage-list">
+          <div className="workbench-manage-skills-list">
             {skills.map((s) => (
-              <div key={s.id} className="workbench-skill-manage-row">
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, fontSize: 12.5, display: 'flex', gap: 6, alignItems: 'center' }}>
+              <div key={s.id} className="workbench-manage-skill-row">
+                <div className="workbench-manage-skill-meta">
+                  <div className="workbench-manage-skill-title">
                     <span>{s.titleZh}</span>
                     <span className="badge" style={{ fontSize: 10 }}>
                       {(NOTE_KIND_META[s.noteKind] || NOTE_KIND_META.general).labelZh}
                     </span>
                   </div>
-                  <div style={{ fontSize: 11, color: 'var(--text-3)' }}>{s.subtitleZh}</div>
+                  <div className="workbench-manage-skill-sub" title={s.subtitleZh}>
+                    {s.subtitleZh}
+                  </div>
                 </div>
                 <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                   <button
@@ -359,11 +381,15 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
         ) : (
           attachedPapers.map((p) => (
             <span key={p.paperId} className="workbench-paper-chip" title={p.title}>
-              <BookOpen size={11} />
-              <span className="workbench-paper-chip-label">
-                {(p.titleZh || p.title).slice(0, 26)}
-                {(p.titleZh || p.title).length > 26 ? '…' : ''}
-              </span>
+              <button
+                type="button"
+                className="workbench-paper-chip-open"
+                onClick={() => onOpenPaper(p.paperId)}
+                title={`打开论文：${p.title}`}
+              >
+                <BookOpen size={11} style={{ flexShrink: 0 }} />
+                <span>{p.titleZh || p.title}</span>
+              </button>
               <button
                 type="button"
                 className="workbench-paper-chip-x"
@@ -380,7 +406,7 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
       {/* Paper Picker Popover */}
       {showPaperPicker && (
         <div className="workbench-paper-picker">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+          <div className="workbench-paper-picker-search">
             <Search size={12} style={{ color: 'var(--text-3)' }} />
             <input
               className="input"
@@ -405,11 +431,11 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
                 <button
                   key={p.paperId}
                   type="button"
-                  className={`workbench-paper-picker-item${checked ? ' is-selected' : ''}`}
+                  className={`workbench-paper-picker-item${checked ? ' selected' : ''}`}
                   onClick={() => toggleAttachPaper(p.paperId)}
                 >
                   <input type="checkbox" readOnly checked={checked} />
-                  <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <span className="workbench-paper-picker-title">
                     {p.titleZh || p.title}
                   </span>
                   {p.year && <span style={{ fontSize: 10.5, color: 'var(--text-3)' }}>{p.year}</span>}
@@ -465,16 +491,13 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
           </div>
         ) : (
           messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`paper-chat-msg ${msg.role === 'user' ? 'is-user' : 'is-assistant'}`}
-            >
-              <div className="paper-chat-bubble">
+            <div key={msg.id} className={`paper-chat-msg ${msg.role}`}>
+              <div className={`paper-chat-bubble ${msg.role}`}>
                 {msg.role === 'user' ? (
                   <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</div>
                 ) : (
                   <div
-                    className="paper-chat-md"
+                    className="markdown-body paper-chat-md"
                     dangerouslySetInnerHTML={{
                       __html: renderMarkdownWithLinksAndMath(msg.content, []),
                     }}
@@ -486,8 +509,8 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
         )}
 
         {sending && (
-          <div className="paper-chat-msg is-assistant">
-            <div className="paper-chat-bubble" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <div className="paper-chat-msg assistant">
+            <div className="paper-chat-bubble assistant thinking">
               <Loader2 size={13} className="spin" /> 思考中…
             </div>
           </div>
@@ -518,7 +541,7 @@ export const AiWorkbenchView: React.FC<AiWorkbenchViewProps> = ({
                 <X size={11} />
               </button>
             </div>
-            <div className="composer-skill-list">
+            <div className="composer-skill-popover-list">
               {visibleSkills.map((sk) => (
                 <button
                   key={sk.id}

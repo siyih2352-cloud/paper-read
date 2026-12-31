@@ -20,12 +20,18 @@ import type {
   PaperChatThread,
   PaperRecord,
   ResearchSkillId,
+  VaultNoteSummary,
 } from '../../shared/types';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
-import { renderMarkdownWithLinksAndMath } from '../lib/markdown';
+import {
+  handleInteractiveMarkdownClick,
+  renderMarkdownWithLinksAndMath,
+} from '../lib/markdown';
 
 interface PaperChatPanelProps {
   paper: PaperRecord;
+  allPapers?: PaperRecord[];
+  allNotes?: VaultNoteSummary[];
   currentPage: number;
   activeQuote: PaperChatQuote | null;
   focusNonce?: number;
@@ -40,7 +46,9 @@ interface PaperChatPanelProps {
   bridge: PaperReadHostBridge;
   caps: HostCapabilitiesSummary;
   onClearActiveQuote: () => void;
-  onJumpToPage: (page: number) => void;
+  onJumpToPage: (page: number, markId?: string) => void;
+  onOpenPaper?: (paperId: string, page?: number, markId?: string) => void;
+  onOpenVaultNote?: (notePath: string) => void;
   onInsertToNotes: (markdown: string) => Promise<void>;
   onSavedQaNote: (notePath: string) => void;
   onLaunchSkill?: (skillId: ResearchSkillId, papers: PaperRecord[]) => void;
@@ -50,6 +58,8 @@ interface PaperChatPanelProps {
 
 export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
   paper,
+  allPapers,
+  allNotes,
   currentPage,
   activeQuote,
   focusNonce,
@@ -61,6 +71,8 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
   caps,
   onClearActiveQuote,
   onJumpToPage,
+  onOpenPaper,
+  onOpenVaultNote,
   onInsertToNotes,
   onSavedQaNote,
   onLaunchSkill,
@@ -77,6 +89,7 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
   const listRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const handledNonceRef = useRef<string | null>(null);
+  const sessionReqIdRef = useRef(0);
 
   useEffect(() => {
     if (!focusNonce) return;
@@ -126,6 +139,7 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
         return;
       }
 
+      const reqId = ++sessionReqIdRef.current;
       const quoteToSend = explicitQuote !== undefined ? explicitQuote : activeQuote;
       const optimisticUser: PaperChatMessage = {
         id: `pending-${Date.now()}`,
@@ -150,15 +164,19 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
           current_page: quoteToSend?.page || currentPage,
           ...(quoteToSend ? { quote: quoteToSend } : {}),
         });
+        if (sessionReqIdRef.current !== reqId) return;
         if (res?.thread?.messages) {
           setMessages(res.thread.messages);
         }
       } catch (err) {
+        if (sessionReqIdRef.current !== reqId) return;
         setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
         setInput(q);
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setSending(false);
+        if (sessionReqIdRef.current === reqId) {
+          setSending(false);
+        }
       }
     },
     [
@@ -182,6 +200,8 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
 
   const handleClearChat = async () => {
     try {
+      sessionReqIdRef.current++;
+      setSending(false);
       await bridge.callTool('app_clear_paper_chat', { paper_id: paper.paperId });
       setMessages([]);
       setError(null);
@@ -229,15 +249,16 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
   };
 
   const handleMarkdownClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const target = e.target as HTMLElement | null;
-    const link = target?.closest('a[data-jump-page]') as HTMLAnchorElement | null;
-    if (link) {
-      e.preventDefault();
-      const page = Number(link.getAttribute('data-jump-page'));
-      if (Number.isFinite(page) && page >= 1) {
-        onJumpToPage(page);
-      }
-    }
+    void handleInteractiveMarkdownClick(e, {
+      currentPaperId: paper.paperId,
+      allPapers,
+      allNotes,
+      bridge,
+      onJumpToPage,
+      onOpenPaper,
+      onOpenVaultNote,
+      onToast,
+    });
   };
 
   const starterPrompts = [
@@ -260,26 +281,27 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
           )}
         </span>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-          {messages.length > 0 && (
+          {(messages.length > 0 || sending) && (
             <>
+              {messages.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={savingNote || sending}
+                  onClick={handleSaveAsQaNote}
+                  title="将整段对话沉淀为 notes/qa/ 永久 Markdown 笔记"
+                >
+                  {savingNote ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : (
+                    <BookMarked size={12} />
+                  )}
+                  沉淀笔记
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
-                disabled={savingNote || sending}
-                onClick={handleSaveAsQaNote}
-                title="将整段对话沉淀为 notes/qa/ 永久 Markdown 笔记"
-              >
-                {savingNote ? (
-                  <Loader2 size={12} className="spin" />
-                ) : (
-                  <BookMarked size={12} />
-                )}
-                沉淀笔记
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                disabled={sending}
                 onClick={handleClearChat}
                 title="清空当前对话重新开始"
               >
@@ -441,7 +463,7 @@ export const PaperChatPanel: React.FC<PaperChatPanelProps> = ({
                 <X size={11} />
               </button>
             </div>
-            <div className="composer-skill-list">
+            <div className="composer-skill-popover-list">
               {skills
                 .filter((sk) => sk.minPapers <= 1)
                 .filter((sk) => {

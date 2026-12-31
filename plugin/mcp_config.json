@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "paper-read": {
-      "command": "bash",
+      "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/bin/paper-read-server",
+        "${PLUGIN_ROOT}/bin/paper-read-server.mjs",
         "--data-dir=${PLUGIN_DATA}"
       ]
     }

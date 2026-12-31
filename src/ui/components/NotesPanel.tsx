@@ -63,6 +63,7 @@ interface NotesPanelProps {
   onOpenVaultNote: (notePath: string) => void;
   onPaperUpdated?: (paper: PaperRecord) => void;
   onNotesChanged?: () => Promise<void> | void;
+  onRegisterFlush?: (flushFn: (() => Promise<void>) | null) => void;
   onToast: (msg: string) => void;
 }
 
@@ -120,6 +121,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   onOpenVaultNote,
   onPaperUpdated,
   onNotesChanged,
+  onRegisterFlush,
   onToast,
 }) => {
   const [selectedSubNotePath, setSelectedSubNotePath] = useState<string | null>(
@@ -160,6 +162,16 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   dirtyRef.current = dirty;
   const revisionRef = useRef<string>('');
   revisionRef.current = doc?.revision || '';
+  const pendingSaveRef = useRef<{
+    dirty: boolean;
+    content: string;
+    revision?: string;
+    paperId?: string;
+    notePath?: string | null;
+  }>({ dirty: false, content: '' });
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const prevTargetKeyRef = useRef<string>('');
+  const lastExternalVersionRef = useRef<number>(externalVersion);
 
   // Sync external initialLinkedNotePath (e.g. from open_paper_reader after skill finishes)
   useEffect(() => {
@@ -203,6 +215,14 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
           return;
         }
         if (!silent || loaded.revision !== revisionRef.current) {
+          revisionRef.current = loaded.revision;
+          pendingSaveRef.current = {
+            dirty: false,
+            content: loaded.content,
+            revision: loaded.revision,
+            paperId: paper?.paperId,
+            notePath: effectiveVaultNotePath,
+          };
           setDoc(loaded);
           setDraft(loaded.content);
           setDirty(false);
@@ -223,10 +243,183 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     [paper, effectiveVaultNotePath, bridge, onToast, editorMode, hydrateRichCanvasFromMarkdown]
   );
 
+  // Serialized disk writer that also works on unmount or pre-append flush without revision races
+  const persistNoteSnapshot = useCallback(
+    (
+      snap: {
+        content: string;
+        revision?: string;
+        paperId?: string;
+        notePath?: string | null;
+      },
+      options?: { silent?: boolean; updateState?: boolean }
+    ): Promise<void> => {
+      if (!snap.notePath && !snap.paperId) return Promise.resolve();
+      const targetKey = snap.notePath ? `note:${snap.notePath}` : `paper:${snap.paperId}`;
+      const updateState = options?.updateState !== false;
+
+      const nextJob = saveChainRef.current.then(async () => {
+        if (updateState) setSaving(true);
+        try {
+          const curTargetKey = effectiveVaultNotePath
+            ? `note:${effectiveVaultNotePath}`
+            : paper
+              ? `paper:${paper.paperId}`
+              : '';
+          const expectedRev =
+            curTargetKey === targetKey && revisionRef.current
+              ? revisionRef.current
+              : snap.revision;
+
+          const args: Record<string, unknown> = {
+            mode: 'replace',
+            content: snap.content,
+            ...(expectedRev ? { expected_revision: expectedRev } : {}),
+          };
+          if (snap.notePath) args.note_path = snap.notePath;
+          else if (snap.paperId) args.paper_id = snap.paperId;
+
+          let updated: NoteDocument;
+          try {
+            updated = await bridge.callTool<NoteDocument>('update_note', args);
+          } catch (err) {
+            // If an external append changed revision mid-flight, re-read and retry without losing user's draft
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!msg.includes('Revision conflict')) throw err;
+            const latestOnDisk = await bridge.callTool<NoteDocument>(
+              'read_note',
+              snap.notePath
+                ? { note_path: snap.notePath }
+                : { paper_id: snap.paperId! }
+            );
+            updated = await bridge.callTool<NoteDocument>('update_note', {
+              ...(snap.notePath
+                ? { note_path: snap.notePath }
+                : { paper_id: snap.paperId }),
+              mode: 'replace',
+              content: snap.content,
+              expected_revision: latestOnDisk.revision,
+            });
+          }
+
+          if (curTargetKey === targetKey) {
+            revisionRef.current = updated.revision;
+            if (pendingSaveRef.current.content === snap.content) {
+              pendingSaveRef.current.dirty = false;
+              pendingSaveRef.current.revision = updated.revision;
+            }
+            if (updateState) {
+              setDoc(updated);
+              if (pendingSaveRef.current.content === snap.content) {
+                setDirty(false);
+              }
+            }
+          }
+          await onNotesChanged?.();
+        } catch (err) {
+          if (!options?.silent) {
+            onToast(`保存笔记失败：${err instanceof Error ? err.message : String(err)}`);
+          }
+        } finally {
+          if (updateState) setSaving(false);
+        }
+      });
+
+      saveChainRef.current = nextJob.catch(() => {});
+      return nextJob;
+    },
+    [effectiveVaultNotePath, paper, bridge, onNotesChanged, onToast]
+  );
+
+  const flushPendingSave = useCallback(
+    async (opts?: { silent?: boolean; updateState?: boolean }) => {
+      // If currently in rich mode and DOM has un-synced edits, sync first
+      if (pendingSaveRef.current.dirty) {
+        const snap = { ...pendingSaveRef.current };
+        pendingSaveRef.current.dirty = false;
+        await persistNoteSnapshot(snap, opts);
+      } else {
+        await saveChainRef.current;
+      }
+    },
+    [persistNoteSnapshot]
+  );
+
+  // Register flush callback with parent App so external "记笔记" appends flush user's draft FIRST
   useEffect(() => {
-    setDirty(false);
-    loadNote(false);
-  }, [paper?.paperId, effectiveVaultNotePath, externalVersion, loadNote]);
+    onRegisterFlush?.(() => flushPendingSave({ silent: true, updateState: true }));
+    return () => {
+      onRegisterFlush?.(null);
+    };
+  }, [onRegisterFlush, flushPendingSave]);
+
+  // Flush unsaved draft on unmount (e.g. switching to 表图/AI对话/批注 tab or returning to Library) and on page hide
+  useEffect(() => {
+    const onVisibilityOrUnload = () => {
+      if (document.hidden && pendingSaveRef.current.dirty) {
+        void flushPendingSave({ silent: true, updateState: false });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityOrUnload);
+    window.addEventListener('beforeunload', onVisibilityOrUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityOrUnload);
+      window.removeEventListener('beforeunload', onVisibilityOrUnload);
+      if (pendingSaveRef.current.dirty) {
+        void flushPendingSave({ silent: true, updateState: false });
+      }
+    };
+  }, [flushPendingSave]);
+
+  // Target switch effect (paper or sub-note changed): flush previous dirty note BEFORE loading new target
+  useEffect(() => {
+    const nextTargetKey = effectiveVaultNotePath
+      ? `note:${effectiveVaultNotePath}`
+      : paper
+        ? `paper:${paper.paperId}`
+        : '';
+    let cancelled = false;
+
+    const switchAndLoad = async () => {
+      if (
+        prevTargetKeyRef.current &&
+        prevTargetKeyRef.current !== nextTargetKey &&
+        pendingSaveRef.current.dirty
+      ) {
+        await flushPendingSave({ silent: true, updateState: false });
+      }
+      prevTargetKeyRef.current = nextTargetKey;
+      if (cancelled) return;
+      setDirty(false);
+      await loadNote(false);
+    };
+
+    void switchAndLoad();
+    return () => {
+      cancelled = true;
+    };
+  }, [paper?.paperId, effectiveVaultNotePath, flushPendingSave, loadNote]);
+
+  // External append trigger (e.g. user clicked "记笔记" in PDF / Regions / Chat): flush any remaining dirty state first, never clobber!
+  useEffect(() => {
+    if (lastExternalVersionRef.current === externalVersion) return;
+    lastExternalVersionRef.current = externalVersion;
+    let cancelled = false;
+    const syncExternal = async () => {
+      if (pendingSaveRef.current.dirty) {
+        await flushPendingSave({ silent: true, updateState: true });
+      } else {
+        await saveChainRef.current;
+      }
+      if (!cancelled) {
+        await loadNote(false);
+      }
+    };
+    void syncExternal();
+    return () => {
+      cancelled = true;
+    };
+  }, [externalVersion, flushPendingSave, loadNote]);
 
   // Populate rich editor whenever switching back from source mode -> rich mode
   useEffect(() => {
@@ -240,7 +433,7 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   // Visibility-aware gentle polling for AI-initiated edits when user is not editing
   useEffect(() => {
     const timer = setInterval(() => {
-      if (!dirtyRef.current && !document.hidden) {
+      if (!dirtyRef.current && !pendingSaveRef.current.dirty && !document.hidden) {
         loadNote(true);
       }
     }, 5000);
@@ -250,34 +443,31 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
   const saveNote = useCallback(
     async (contentToSave: string) => {
       if (!doc) return;
-      setSaving(true);
-      try {
-        const args: Record<string, unknown> = {
-          mode: 'replace',
+      pendingSaveRef.current = {
+        dirty: false,
+        content: contentToSave,
+        revision: revisionRef.current || doc.revision,
+        paperId: paper?.paperId,
+        notePath: effectiveVaultNotePath,
+      };
+      await persistNoteSnapshot(
+        {
           content: contentToSave,
-          expected_revision: doc.revision,
-        };
-        if (effectiveVaultNotePath) args.note_path = effectiveVaultNotePath;
-        else if (paper) args.paper_id = paper.paperId;
-
-        const updated = await bridge.callTool<NoteDocument>('update_note', args);
-        setDoc(updated);
-        setDirty(false);
-        await onNotesChanged?.();
-      } catch (err) {
-        onToast(`保存笔记失败：${err instanceof Error ? err.message : String(err)}`);
-      } finally {
-        setSaving(false);
-      }
+          revision: revisionRef.current || doc.revision,
+          paperId: paper?.paperId,
+          notePath: effectiveVaultNotePath,
+        },
+        { silent: false, updateState: true }
+      );
     },
-    [doc, paper, effectiveVaultNotePath, bridge, onToast, onNotesChanged]
+    [doc, paper?.paperId, effectiveVaultNotePath, persistNoteSnapshot]
   );
 
   // Debounced auto-save when typing
   useEffect(() => {
     if (!dirty || !doc) return;
     const t = setTimeout(() => {
-      saveNote(draft);
+      void saveNote(draft);
     }, 900);
     return () => clearTimeout(t);
   }, [dirty, draft, doc, saveNote]);
@@ -288,9 +478,16 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
     if (!el) return;
     const mdBody = richHtmlToMarkdownBody(el);
     const fullMd = joinFrontmatter(frontmatterRef.current, mdBody);
+    pendingSaveRef.current = {
+      dirty: true,
+      content: fullMd,
+      revision: revisionRef.current,
+      paperId: paper?.paperId,
+      notePath: effectiveVaultNotePath,
+    };
     setDraft(fullMd);
     setDirty(true);
-  }, []);
+  }, [paper?.paperId, effectiveVaultNotePath]);
 
   // Hydrate both paperread://region inline crops and relative Markdown images under CSP
   useEffect(() => {
@@ -1413,7 +1610,15 @@ export const NotesPanel: React.FC<NotesPanelProps> = ({
             className="notes-textarea"
             value={draft}
             onChange={(e) => {
-              setDraft(e.target.value);
+              const nextVal = e.target.value;
+              pendingSaveRef.current = {
+                dirty: true,
+                content: nextVal,
+                revision: revisionRef.current,
+                paperId: paper?.paperId,
+                notePath: effectiveVaultNotePath,
+              };
+              setDraft(nextVal);
               setDirty(true);
             }}
             onKeyDown={(e) => {

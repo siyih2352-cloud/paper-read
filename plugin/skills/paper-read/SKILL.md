@@ -20,13 +20,15 @@ Use the `paper-read` MCP tools whenever the user works with papers or notes in t
    - Call `search_vault` for ranked full-text hits across PDF pages, `PAPER.md`, notes, and highlights (`marks`).
    - Call `read_paper_pages(paper_id, pages="...")` to verify exact wording and page numbers in targeted 3–8 page chunks before quoting.
    - Call `list_paper_regions(paper_id, kind=...)` and `get_paper_region(paper_id, region_id)` to inspect parsed figures, tables, equations, and sections (or `parse_paper` if not parsed yet).
-   - Call `list_marks(paper_id)` to incorporate the user's highlights, translations, and inline notes.
+   - Call `list_marks(paper_id)` to incorporate the user's highlights, translations, and inline notes, and `add_mark(paper_id, page, text, color, note, translation)` to save new page-anchored highlights or reading annotations back into `marks/*.json`.
 2. **Drive the side pane**:
    - Call `open_paper_reader(paper_id, page, highlight_id, region_id, note_path, tab)` to open a paper at an exact page/region or show a newly created linked note in the right panel.
+   - Call `open_paper_library()` to open or focus the PaperRead Vault library dashboard in the side pane.
 3. **Create & link Markdown notes cleanly**:
    - Call `create_note(title, kind, papers, tags, content)` to save new structured Markdown notes directly under `notes/<kind>/` with valid YAML frontmatter and bidirectional links.
    - Call `list_notes(paper_id=..., kind=...)` to inspect existing notes linked to a paper or category.
    - Call `link_note_papers(note_path, add_paper_ids=..., remove_paper_ids=...)` to link/unlink papers on any existing note.
+   - Call `resolve_wikilink(target)` to resolve any `[[wikilink]]` slug, title, or arXiv ID to its canonical `paper_id` or `notes/...` path before reading or linking.
    - Call `read_note` before `update_note(..., mode="replace", expected_revision=...)` for safe optimistic concurrency; prefer `mode="append"` when adding sections to existing notes.
    - Always use clickable citations: `[ShortName, p.N](paperread://jump?paper=<paper_id>&page=N)` (or `[p.N](paperread://jump?page=N)` inside single-paper `NOTES.md`) and `[[paper_id|ShortName]]` wikilinks.
 4. **Bundled Research Skills**:

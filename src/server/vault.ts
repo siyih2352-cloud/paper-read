@@ -51,6 +51,8 @@ import {
 } from './importer.js';
 import { extractPdfFromPath } from './pdf-extract.js';
 import { normalizePaperLayout } from './paddle-parser.js';
+import { KeyedMutex, writeFileAtomicSync } from './fs-atomic.js';
+import { PaperChatStore } from './paper-chat.js';
 import {
   hashOverlaySourceText,
   normalizeOverlaySourceText,
@@ -208,6 +210,8 @@ export class VaultEngine {
   private readonly dataDir: string;
   private vaultPath: string;
   private db!: DatabaseSync;
+  private readonly writeMutex = new KeyedMutex();
+  private readonly chatStore: PaperChatStore;
   private agenteroCatalogDetected = false;
   private papersMutationVersion = 0;
   private cachedDuplicates: { version: number; groups: DuplicateGroup[] } | null = null;
@@ -215,8 +219,13 @@ export class VaultEngine {
   constructor(dataDir: string, vaultPath: string) {
     this.dataDir = dataDir;
     this.vaultPath = path.resolve(vaultPath);
+    this.chatStore = new PaperChatStore(this.vaultPath);
     this.ensureVaultSkeleton();
     this.openDb();
+  }
+
+  getChatStore(): PaperChatStore {
+    return this.chatStore;
   }
 
   getVaultPath(): string {
@@ -240,6 +249,7 @@ export class VaultEngine {
       // ignore close errors
     }
     this.vaultPath = resolved;
+    this.chatStore.switchVault(resolved);
     this.papersMutationVersion++;
     this.cachedDuplicates = null;
     this.ensureVaultSkeleton();
@@ -581,6 +591,12 @@ export class VaultEngine {
     const results: string[] = [];
 
     const walk = (absDir: string) => {
+      if (absDir !== papersRoot && this.isPaperDirectory(absDir)) {
+        const rel = toPosix(path.relative(this.vaultPath, absDir));
+        results.push(rel);
+        return;
+      }
+
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(absDir, { withFileTypes: true });
@@ -588,24 +604,11 @@ export class VaultEngine {
         return;
       }
 
-      const names = new Set(entries.map((e) => e.name));
-      const hasPaperMarker =
-        names.has('NOTES.md') ||
-        names.has('PAPER.md') ||
-        names.has('marks') ||
-        names.has('source') ||
-        names.has('metadata.json') ||
-        entries.some((e) => e.isFile() && e.name.toLowerCase().endsWith('.pdf'));
-
-      if (absDir !== papersRoot && hasPaperMarker) {
-        const rel = toPosix(path.relative(this.vaultPath, absDir));
-        results.push(rel);
-        return;
-      }
-
       for (const e of entries) {
         if (!e.isDirectory()) continue;
-        if (e.name.startsWith('.') || e.name === 'assets' || e.name === 'attachments') continue;
+        if (e.name.startsWith('.') || e.name === 'assets' || e.name === 'attachments') {
+          continue;
+        }
         walk(path.join(absDir, e.name));
       }
     };
@@ -1309,15 +1312,30 @@ export class VaultEngine {
   private isPaperDirectory(absDir: string): boolean {
     try {
       const entries = fs.readdirSync(absDir, { withFileTypes: true });
-      return entries.some(
-        (e) =>
-          (e.isFile() &&
-            (e.name.toLowerCase().endsWith('.pdf') ||
-              e.name === 'NOTES.md' ||
-              e.name === 'PAPER.md' ||
-              e.name === 'metadata.json')) ||
-          (e.isDirectory() && e.name === 'marks')
-      );
+      for (const e of entries) {
+        if (
+          e.isFile() &&
+          (e.name.toLowerCase().endsWith('.pdf') ||
+            e.name === 'NOTES.md' ||
+            e.name === 'PAPER.md' ||
+            e.name === 'metadata.json')
+        ) {
+          return true;
+        }
+        if (e.isDirectory() && e.name === 'marks') {
+          return true;
+        }
+        if (e.isDirectory() && e.name === 'source') {
+          const srcPath = path.join(absDir, 'source');
+          if (
+            fs.existsSync(path.join(srcPath, 'layout.json')) ||
+            this.getOverlayDirStats(absDir).count > 0
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
     } catch {
       return false;
     }
@@ -1332,7 +1350,7 @@ export class VaultEngine {
       if (r.topic) set.add(r.topic);
     }
 
-    // Also include real category folders (including empty folders) under papers/
+    // Also include real category folders (including empty folders & folders named `source`) under papers/
     const papersRoot = path.join(this.vaultPath, 'papers');
     if (fs.existsSync(papersRoot)) {
       const walk = (absDir: string) => {
@@ -1347,8 +1365,7 @@ export class VaultEngine {
           if (
             e.name.startsWith('.') ||
             e.name === 'assets' ||
-            e.name === 'attachments' ||
-            e.name === 'source'
+            e.name === 'attachments'
           ) {
             continue;
           }
@@ -1412,6 +1429,7 @@ export class VaultEngine {
       const suffix = p.paperId.slice(`papers/${oldTopic}`.length);
       const nextPaperId = `papers/${newTopic}${suffix}`;
       this.rewritePaperIdInVaultNotes(p.paperId, nextPaperId);
+      this.chatStore.migrateThread(p.paperId, nextPaperId);
       this.removePaperFromIndex(p.paperId);
     }
     await this.rescan();
@@ -1548,7 +1566,7 @@ export class VaultEngine {
       }
 
       if (changed) {
-        fs.writeFileSync(abs, md, 'utf8');
+        writeFileAtomicSync(abs, md);
         this.indexSingleVaultNote(row.note_path, true);
       }
     }
@@ -1741,10 +1759,9 @@ export class VaultEngine {
       deletedAt: new Date().toISOString(),
       reason,
     };
-    fs.writeFileSync(
+    writeFileAtomicSync(
       path.join(entryDir, 'trash.meta.json'),
-      JSON.stringify(item, null, 2),
-      'utf8'
+      JSON.stringify(item, null, 2)
     );
 
     this.removePaperFromIndex(paperId);
@@ -1776,10 +1793,9 @@ export class VaultEngine {
       deletedAt: new Date().toISOString(),
       reason,
     };
-    fs.writeFileSync(
+    writeFileAtomicSync(
       path.join(entryDir, 'trash.meta.json'),
-      JSON.stringify(item, null, 2),
-      'utf8'
+      JSON.stringify(item, null, 2)
     );
 
     this.removeNoteFromIndex(normalized);
@@ -1837,6 +1853,9 @@ export class VaultEngine {
       fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
       fs.renameSync(path.join(entryDir, 'payload'), targetAbs);
       fs.rmSync(entryDir, { recursive: true, force: true });
+      if (targetId !== meta.originalId && !this.getPaper(meta.originalId)) {
+        this.chatStore.migrateThread(meta.originalId, targetId);
+      }
       await this.indexSinglePaper(targetId);
       return { kind: 'paper', restoredId: targetId, title: meta.title };
     } else {
@@ -1857,6 +1876,18 @@ export class VaultEngine {
 
   purgeTrash(trashId?: string): { purgedCount: number } {
     let count = 0;
+    const cleanupOrphanChatForEntry = (entryDir: string) => {
+      const metaPath = path.join(entryDir, 'trash.meta.json');
+      if (!fs.existsSync(metaPath)) return;
+      const meta = safeJsonParse<TrashItem | null>(
+        fs.readFileSync(metaPath, 'utf8'),
+        null
+      );
+      if (meta?.kind === 'paper' && meta.originalId && !this.getPaper(meta.originalId)) {
+        this.chatStore.clearThread(meta.originalId);
+      }
+    };
+
     for (const trashRoot of this.getAllTrashRoots()) {
       if (!fs.existsSync(trashRoot)) continue;
 
@@ -1864,6 +1895,7 @@ export class VaultEngine {
         const safeId = trashId.replace(/[^a-zA-Z0-9_-]/g, '');
         const entryDir = path.join(trashRoot, safeId);
         if (fs.existsSync(entryDir)) {
+          cleanupOrphanChatForEntry(entryDir);
           fs.rmSync(entryDir, { recursive: true, force: true });
           count++;
         }
@@ -1871,7 +1903,9 @@ export class VaultEngine {
       }
 
       for (const name of fs.readdirSync(trashRoot)) {
-        fs.rmSync(path.join(trashRoot, name), { recursive: true, force: true });
+        const entryDir = path.join(trashRoot, name);
+        cleanupOrphanChatForEntry(entryDir);
+        fs.rmSync(entryDir, { recursive: true, force: true });
         count++;
       }
     }
@@ -2073,7 +2107,7 @@ export class VaultEngine {
       if (!keepHasValidPdf && dup.hasPdf && dup.pdfAbsPath && fs.existsSync(dup.pdfAbsPath)) {
         const pdfBuf = fs.readFileSync(dup.pdfAbsPath);
         if (isValidPdfBuffer(pdfBuf)) {
-          fs.writeFileSync(path.join(keepAbsDir, `${keepLeaf}.pdf`), pdfBuf);
+          writeFileAtomicSync(path.join(keepAbsDir, `${keepLeaf}.pdf`), pdfBuf);
           keepHasValidPdf = true;
         }
       }
@@ -2102,6 +2136,7 @@ export class VaultEngine {
           kind: mk.kind,
           page: mk.page,
           rects: mk.rects,
+          overlayRects: mk.overlayRects,
           text: mk.text,
           color: mk.color,
           note: mk.note,
@@ -2120,36 +2155,45 @@ export class VaultEngine {
         }
       }
 
-      // 5. Re-link any vault notes referencing the duplicate to keepPaperId, then soft-delete duplicate
+      // 5. Merge per-paper chat history, re-link vault notes referencing duplicate, then soft-delete duplicate
+      this.chatStore.mergeThreads(keepPaperId, [dupId]);
       this.rewritePaperIdInVaultNotes(dupId, keepPaperId);
       const trashed = this.trashPaper(dupId, `merged into ${keepPaperId}`);
       trashedItems.push(trashed);
     }
 
-    // Write merged metadata & appended notes to keep/NOTES.md
-    const keepNotesPath = path.join(keepAbsDir, 'NOTES.md');
-    let keepMd = fs.existsSync(keepNotesPath)
-      ? fs.readFileSync(keepNotesPath, 'utf8')
-      : `# ${title}\n\n`;
-    keepMd = upsertNotesFrontmatter(keepMd, {
-      title,
-      titleZh,
-      authors,
-      year,
-      venue,
-      arxivId,
-      doi,
-      tags: [...tagSet],
-      state,
-    });
-    if (extraNoteSections.length > 0) {
-      keepMd = `${keepMd.trimEnd()}\n\n---\n\n${extraNoteSections.join('\n\n---\n\n')}\n`;
-    }
-    fs.writeFileSync(keepNotesPath, keepMd, 'utf8');
+    // Write merged metadata & appended notes to keep/NOTES.md atomically under per-paper lock
+    const mergedPaper = await this.writeMutex.runExclusive(
+      `paper:${keepPaperId}`,
+      async () => {
+        const keepNotesPath = path.join(keepAbsDir, 'NOTES.md');
+        let keepMd = fs.existsSync(keepNotesPath)
+          ? fs.readFileSync(keepNotesPath, 'utf8')
+          : `# ${title}\n\n`;
+        keepMd = upsertNotesFrontmatter(keepMd, {
+          title,
+          titleZh,
+          authors,
+          year,
+          venue,
+          arxivId,
+          doi,
+          tags: [...tagSet],
+          state,
+        });
+        if (extraNoteSections.length > 0) {
+          keepMd = `${keepMd.trimEnd()}\n\n---\n\n${extraNoteSections.join('\n\n---\n\n')}\n`;
+        }
+        writeFileAtomicSync(keepNotesPath, keepMd);
 
-    await this.indexSinglePaper(keepPaperId);
-    const mergedPaper = this.getPaper(keepPaperId);
-    if (!mergedPaper) throw new Error(`Failed to reload merged paper: ${keepPaperId}`);
+        await this.indexSinglePaper(keepPaperId);
+        const reloaded = this.getPaper(keepPaperId);
+        if (!reloaded) {
+          throw new Error(`Failed to reload merged paper: ${keepPaperId}`);
+        }
+        return reloaded;
+      }
+    );
 
     return { mergedPaper, trashedItems };
   }
@@ -2197,6 +2241,16 @@ export class VaultEngine {
                 typeof r.h === 'number'
             )
           : [];
+        const overlayRects: MarkRect[] | undefined = Array.isArray(m.overlayRects)
+          ? (m.overlayRects as MarkRect[]).filter(
+              (r) =>
+                r &&
+                typeof r.x === 'number' &&
+                typeof r.y === 'number' &&
+                typeof r.w === 'number' &&
+                typeof r.h === 'number'
+            )
+          : undefined;
         const colorRaw = typeof m.color === 'string' ? m.color : 'yellow';
         const color: HighlightColor = ['yellow', 'green', 'blue', 'pink'].includes(colorRaw)
           ? (colorRaw as HighlightColor)
@@ -2212,6 +2266,7 @@ export class VaultEngine {
           kind,
           page,
           rects,
+          ...(overlayRects && overlayRects.length > 0 ? { overlayRects } : {}),
           text:
             typeof m.text === 'string'
               ? m.text
@@ -2238,112 +2293,133 @@ export class VaultEngine {
     kind?: MarkKind;
     page: number;
     rects?: MarkRect[];
+    overlayRects?: MarkRect[];
     text: string;
     color?: HighlightColor;
     note?: string;
     translation?: string;
   }): Promise<PaperMark> {
-    const absDir = this.safeResolve(input.paperId);
-    if (!fs.existsSync(absDir)) {
-      throw new Error(`Paper not found: ${input.paperId}`);
-    }
-    const marksDir = path.join(absDir, 'marks');
-    fs.mkdirSync(marksDir, { recursive: true });
-
-    const page = Math.max(1, Math.floor(input.page));
-    const normText = (input.text || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
-      .trim();
-
-    const boundingBox = (rects: MarkRect[]) => {
-      if (!rects || rects.length === 0) return null;
-      let x1 = Infinity;
-      let y1 = Infinity;
-      let x2 = -Infinity;
-      let y2 = -Infinity;
-      for (const r of rects) {
-        x1 = Math.min(x1, r.x);
-        y1 = Math.min(y1, r.y);
-        x2 = Math.max(x2, r.x + r.w);
-        y2 = Math.max(y2, r.y + r.h);
+    return this.writeMutex.runExclusive(`paper:${input.paperId}`, async () => {
+      const absDir = this.safeResolve(input.paperId);
+      if (!fs.existsSync(absDir)) {
+        throw new Error(`Paper not found: ${input.paperId}`);
       }
-      return { x1, y1, x2, y2, area: Math.max(0, x2 - x1) * Math.max(0, y2 - y1) };
-    };
+      const marksDir = path.join(absDir, 'marks');
+      fs.mkdirSync(marksDir, { recursive: true });
 
-    const rectsOverlapRatio = (a: MarkRect[], b: MarkRect[]): number => {
-      const ba = boundingBox(a);
-      const bb = boundingBox(b);
-      if (!ba || !bb || ba.area <= 0 || bb.area <= 0) return 0;
-      const ix = Math.max(0, Math.min(ba.x2, bb.x2) - Math.max(ba.x1, bb.x1));
-      const iy = Math.max(0, Math.min(ba.y2, bb.y2) - Math.max(ba.y1, bb.y1));
-      const inter = ix * iy;
-      const union = ba.area + bb.area - inter;
-      return union > 0 ? inter / union : 0;
-    };
+      const page = Math.max(1, Math.floor(input.page));
+      const normText = (input.text || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+        .trim();
 
-    let matchedExistingId: string | undefined = input.id;
-    if (!matchedExistingId) {
-      const pageMarks = this.listMarks(input.paperId).filter((m) => m.page === page);
-      for (const m of pageMarks) {
-        const mNorm = (m.text || '')
-          .toLowerCase()
-          .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
-          .trim();
-        const sameText = normText.length >= 4 && mNorm === normText;
-        const highOverlap =
-          (input.rects?.length || 0) > 0 &&
-          (m.rects?.length || 0) > 0 &&
-          rectsOverlapRatio(input.rects || [], m.rects) >= 0.72;
-        if (sameText || highOverlap) {
-          matchedExistingId = m.id;
-          break;
+      const boundingBox = (rects: MarkRect[]) => {
+        if (!rects || rects.length === 0) return null;
+        let x1 = Infinity;
+        let y1 = Infinity;
+        let x2 = -Infinity;
+        let y2 = -Infinity;
+        for (const r of rects) {
+          x1 = Math.min(x1, r.x);
+          y1 = Math.min(y1, r.y);
+          x2 = Math.max(x2, r.x + r.w);
+          y2 = Math.max(y2, r.y + r.h);
+        }
+        return { x1, y1, x2, y2, area: Math.max(0, x2 - x1) * Math.max(0, y2 - y1) };
+      };
+
+      const rectsOverlapRatio = (a: MarkRect[], b: MarkRect[]): number => {
+        const ba = boundingBox(a);
+        const bb = boundingBox(b);
+        if (!ba || !bb || ba.area <= 0 || bb.area <= 0) return 0;
+        const ix = Math.max(0, Math.min(ba.x2, bb.x2) - Math.max(ba.x1, bb.x1));
+        const iy = Math.max(0, Math.min(ba.y2, bb.y2) - Math.max(ba.y1, bb.y1));
+        const inter = ix * iy;
+        const union = ba.area + bb.area - inter;
+        return union > 0 ? inter / union : 0;
+      };
+
+      let matchedExistingId: string | undefined = input.id;
+      if (!matchedExistingId) {
+        const pageMarks = this.listMarks(input.paperId).filter((m) => m.page === page);
+        for (const m of pageMarks) {
+          const mNorm = (m.text || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+            .trim();
+          const mTransNorm = (m.translation || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+            .trim();
+          const sameText =
+            normText.length >= 4 && (mNorm === normText || mTransNorm === normText);
+          const highOverlap =
+            ((input.rects?.length || 0) > 0 &&
+              (m.rects?.length || 0) > 0 &&
+              rectsOverlapRatio(input.rects || [], m.rects) >= 0.72) ||
+            ((input.overlayRects?.length || 0) > 0 &&
+              (m.overlayRects?.length || 0) > 0 &&
+              rectsOverlapRatio(input.overlayRects || [], m.overlayRects || []) >= 0.72);
+          if (sameText || highOverlap) {
+            matchedExistingId = m.id;
+            break;
+          }
         }
       }
-    }
 
-    const now = new Date().toISOString();
-    const id =
-      matchedExistingId ||
-      `mk-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-    const safeFileId = id.replace(/[^a-zA-Z0-9_-]/g, '');
-    const filePath = path.join(marksDir, `${safeFileId}.json`);
+      const now = new Date().toISOString();
+      const id =
+        matchedExistingId ||
+        `mk-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+      const safeFileId = id.replace(/[^a-zA-Z0-9_-]/g, '');
+      const filePath = path.join(marksDir, `${safeFileId}.json`);
 
-    let existing: Partial<PaperMark> = {};
-    if (fs.existsSync(filePath)) {
-      existing = safeJsonParse<Partial<PaperMark>>(fs.readFileSync(filePath, 'utf8'), {});
-    }
+      let existing: Partial<PaperMark> = {};
+      if (fs.existsSync(filePath)) {
+        existing = safeJsonParse<Partial<PaperMark>>(fs.readFileSync(filePath, 'utf8'), {});
+      }
 
-    const mark: PaperMark = {
-      id: safeFileId,
-      paperId: input.paperId,
-      kind:
-        input.kind ?? existing.kind ?? (input.translation ? 'translation' : 'highlight'),
-      page,
-      rects:
-        input.rects && input.rects.length > 0 ? input.rects : existing.rects ?? [],
-      text: input.text || existing.text || '',
-      color: input.color ?? existing.color ?? 'yellow',
-      note: input.note !== undefined ? input.note : existing.note,
-      translation:
-        input.translation !== undefined ? input.translation : existing.translation,
-      createdAt: existing.createdAt || now,
-      updatedAt: now,
-    };
+      const nextOverlayRects =
+        input.overlayRects && input.overlayRects.length > 0
+          ? input.overlayRects
+          : existing.overlayRects;
 
-    fs.writeFileSync(filePath, JSON.stringify(mark, null, 2), 'utf8');
-    await this.indexSinglePaper(input.paperId);
-    return mark;
+      const mark: PaperMark = {
+        id: safeFileId,
+        paperId: input.paperId,
+        kind:
+          input.kind ?? existing.kind ?? (input.translation ? 'translation' : 'highlight'),
+        page,
+        rects:
+          input.rects && input.rects.length > 0 ? input.rects : existing.rects ?? [],
+        ...(nextOverlayRects && nextOverlayRects.length > 0
+          ? { overlayRects: nextOverlayRects }
+          : {}),
+        text: input.text || existing.text || '',
+        color: input.color ?? existing.color ?? 'yellow',
+        note: input.note !== undefined ? input.note : existing.note,
+        translation:
+          input.translation !== undefined ? input.translation : existing.translation,
+        createdAt: existing.createdAt || now,
+        updatedAt: now,
+      };
+
+      writeFileAtomicSync(filePath, JSON.stringify(mark, null, 2));
+      await this.indexSinglePaper(input.paperId);
+      return mark;
+    });
   }
 
   async deleteMark(paperId: string, markId: string): Promise<boolean> {
-    const absDir = this.safeResolve(paperId);
-    const safeFileId = markId.replace(/[^a-zA-Z0-9_-]/g, '');
-    const filePath = path.join(absDir, 'marks', `${safeFileId}.json`);
-    if (!fs.existsSync(filePath)) return false;
-    fs.unlinkSync(filePath);
-    await this.indexSinglePaper(paperId);
-    return true;
+    return this.writeMutex.runExclusive(`paper:${paperId}`, async () => {
+      const absDir = this.safeResolve(paperId);
+      const safeFileId = markId.replace(/[^a-zA-Z0-9_-]/g, '');
+      const filePath = path.join(absDir, 'marks', `${safeFileId}.json`);
+      if (!fs.existsSync(filePath)) return false;
+      fs.unlinkSync(filePath);
+      await this.indexSinglePaper(paperId);
+      return true;
+    });
   }
 
   // ---- Notes & Wikilinks ----
@@ -2568,8 +2644,7 @@ export class VaultEngine {
       updated: today,
     }).trimEnd()}\n`;
 
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, finalMarkdown, 'utf8');
+    writeFileAtomicSync(abs, finalMarkdown);
     this.indexSingleVaultNote(notePath, true);
     return this.readNote({ notePath });
   }
@@ -2584,47 +2659,49 @@ export class VaultEngine {
       ? params.notePath
       : `notes/${params.notePath}`;
     const withExt = normalized.endsWith('.md') ? normalized : `${normalized}.md`;
-    const abs = this.safeResolve(withExt);
-    if (!fs.existsSync(abs)) {
-      throw new Error(`Note not found: ${withExt}`);
-    }
-
-    const raw = fs.readFileSync(abs, 'utf8');
-    const fm = parseNotesFrontmatter(raw);
-    const currentSet = new Set(
-      (fm.papers || []).map((p) => this.resolvePaperRefToId(p) || p.trim()).filter(Boolean)
-    );
-
-    if (params.setPaperIds !== undefined) {
-      currentSet.clear();
-      for (const p of params.setPaperIds) {
-        const canonical = this.resolvePaperRefToId(p) || p.trim();
-        if (canonical) currentSet.add(canonical);
+    return this.writeMutex.runExclusive(`note:${withExt}`, () => {
+      const abs = this.safeResolve(withExt);
+      if (!fs.existsSync(abs)) {
+        throw new Error(`Note not found: ${withExt}`);
       }
-    } else {
-      for (const p of params.addPaperIds || []) {
-        const canonical = this.resolvePaperRefToId(p) || p.trim();
-        if (canonical) currentSet.add(canonical);
-      }
-      for (const p of params.removePaperIds || []) {
-        const canonical = this.resolvePaperRefToId(p) || p.trim();
-        currentSet.delete(canonical);
-        currentSet.delete(p.trim());
-      }
-    }
 
-    const updatedMd = `${upsertVaultNoteFrontmatter(raw, {
-      title: fm.title || raw.match(/^#\s+(.+)$/m)?.[1]?.trim() || path.basename(withExt, '.md'),
-      kind: fm.kind || inferNoteKindFromPath(withExt),
-      papers: [...currentSet],
-      tags: fm.tags || [],
-      created: fm.created,
-      updated: new Date().toISOString().slice(0, 10),
-    }).trimEnd()}\n`;
+      const raw = fs.readFileSync(abs, 'utf8');
+      const fm = parseNotesFrontmatter(raw);
+      const currentSet = new Set(
+        (fm.papers || []).map((p) => this.resolvePaperRefToId(p) || p.trim()).filter(Boolean)
+      );
 
-    fs.writeFileSync(abs, updatedMd, 'utf8');
-    this.indexSingleVaultNote(withExt, true);
-    return this.readNote({ notePath: withExt });
+      if (params.setPaperIds !== undefined) {
+        currentSet.clear();
+        for (const p of params.setPaperIds) {
+          const canonical = this.resolvePaperRefToId(p) || p.trim();
+          if (canonical) currentSet.add(canonical);
+        }
+      } else {
+        for (const p of params.addPaperIds || []) {
+          const canonical = this.resolvePaperRefToId(p) || p.trim();
+          if (canonical) currentSet.add(canonical);
+        }
+        for (const p of params.removePaperIds || []) {
+          const canonical = this.resolvePaperRefToId(p) || p.trim();
+          currentSet.delete(canonical);
+          currentSet.delete(p.trim());
+        }
+      }
+
+      const updatedMd = `${upsertVaultNoteFrontmatter(raw, {
+        title: fm.title || raw.match(/^#\s+(.+)$/m)?.[1]?.trim() || path.basename(withExt, '.md'),
+        kind: fm.kind || inferNoteKindFromPath(withExt),
+        papers: [...currentSet],
+        tags: fm.tags || [],
+        created: fm.created,
+        updated: new Date().toISOString().slice(0, 10),
+      }).trimEnd()}\n`;
+
+      writeFileAtomicSync(abs, updatedMd);
+      this.indexSingleVaultNote(withExt, true);
+      return this.readNote({ notePath: withExt });
+    });
   }
 
   async updateNote(params: {
@@ -2634,38 +2711,50 @@ export class VaultEngine {
     content: string;
     expectedRevision?: string;
   }): Promise<NoteDocument> {
-    const doc = this.readNote({ paperId: params.paperId, notePath: params.notePath });
+    const lockKey = params.paperId
+      ? `paper:${params.paperId}`
+      : params.notePath
+        ? `note:${
+            (params.notePath.startsWith('notes/')
+              ? params.notePath
+              : `notes/${params.notePath}`
+            ).replace(/(?:\.md)?$/i, '.md')
+          }`
+        : 'note:unknown';
 
-    let nextContent: string;
-    if (params.mode === 'append') {
-      const sep =
-        doc.content.length === 0
-          ? ''
-          : doc.content.endsWith('\n\n')
+    return this.writeMutex.runExclusive(lockKey, async () => {
+      const doc = this.readNote({ paperId: params.paperId, notePath: params.notePath });
+
+      let nextContent: string;
+      if (params.mode === 'append') {
+        const sep =
+          doc.content.length === 0
             ? ''
-            : doc.content.endsWith('\n')
-              ? '\n'
-              : '\n\n';
-      nextContent = `${doc.content}${sep}${params.content.trimEnd()}\n`;
-    } else {
-      if (params.expectedRevision && params.expectedRevision !== doc.revision) {
-        throw new Error(
-          `Revision conflict: expected ${params.expectedRevision}, current is ${doc.revision}. Please re-read the note before replacing.`
-        );
+            : doc.content.endsWith('\n\n')
+              ? ''
+              : doc.content.endsWith('\n')
+                ? '\n'
+                : '\n\n';
+        nextContent = `${doc.content}${sep}${params.content.trimEnd()}\n`;
+      } else {
+        if (params.expectedRevision && params.expectedRevision !== doc.revision) {
+          throw new Error(
+            `Revision conflict: expected ${params.expectedRevision}, current is ${doc.revision}. Please re-read the note before replacing.`
+          );
+        }
+        nextContent = params.content;
       }
-      nextContent = params.content;
-    }
 
-    fs.mkdirSync(path.dirname(doc.absPath), { recursive: true });
-    fs.writeFileSync(doc.absPath, nextContent, 'utf8');
+      writeFileAtomicSync(doc.absPath, nextContent);
 
-    if (doc.kind === 'paper_note') {
-      await this.indexSinglePaper(doc.targetId);
-    } else {
-      this.indexSingleVaultNote(doc.targetId, true);
-    }
+      if (doc.kind === 'paper_note') {
+        await this.indexSinglePaper(doc.targetId);
+      } else {
+        this.indexSingleVaultNote(doc.targetId, true);
+      }
 
-    return this.readNote({ paperId: params.paperId, notePath: params.notePath });
+      return this.readNote({ paperId: params.paperId, notePath: params.notePath });
+    });
   }
 
   // ---- Import, Attach PDF & Metadata Refresh ----
@@ -2685,54 +2774,103 @@ export class VaultEngine {
       };
     }
   ): Promise<PaperRecord> {
-    const existing = this.getPaper(paperId);
-    if (!existing) throw new Error(`Paper not found: ${paperId}`);
     if (!isValidPdfBuffer(pdfBuf)) {
       throw new Error('上传的文件不是有效的 PDF（文件为空或缺少 %PDF 头）。');
     }
+    return this.writeMutex.runExclusive(`paper:${paperId}`, async () => {
+      const existing = this.getPaper(paperId);
+      if (!existing) throw new Error(`Paper not found: ${paperId}`);
 
-    const absDir = this.safeResolve(paperId);
-    const leaf = path.posix.basename(paperId);
-    const targetName = existing.pdfFilename || `${leaf}.pdf`;
-    const pdfTarget = path.join(absDir, targetName);
-    fs.writeFileSync(pdfTarget, pdfBuf);
+      const nextSha256 = sha256Hex(pdfBuf);
+      const pdfContentChanged = Boolean(
+        (existing.pdfSha256 && existing.pdfSha256 !== nextSha256) ||
+          (!existing.pdfSha256 &&
+            (existing.hasLayout || existing.hasOverlay || existing.hasPaperMd))
+      );
 
-    if (options?.enrichMetadata) {
-      const em = options.enrichMetadata;
-      const mergedTags = Array.from(new Set([...existing.tags, ...(em.tags || [])]));
-      const notesAbs = path.join(absDir, 'NOTES.md');
-      const existingMd = fs.existsSync(notesAbs)
-        ? fs.readFileSync(notesAbs, 'utf8')
-        : `# ${em.title || existing.title}\n\n`;
-      const updatedMd = upsertNotesFrontmatter(existingMd, {
-        title: existing.title === leaf && em.title ? em.title : existing.title,
-        authors: existing.authors.length > 0 ? existing.authors : em.authors || [],
-        year: existing.year ?? em.year ?? null,
-        venue: existing.venue || em.venue || '',
-        arxivId: existing.arxivId || em.arxivId || '',
-        doi: existing.doi || em.doi || '',
-        tags: mergedTags,
-        state: existing.state,
-      });
-      fs.writeFileSync(notesAbs, updatedMd, 'utf8');
-    }
+      const absDir = this.safeResolve(paperId);
+      const leaf = path.posix.basename(paperId);
+      const targetName = existing.pdfFilename || `${leaf}.pdf`;
+      const pdfTarget = path.join(absDir, targetName);
+      writeFileAtomicSync(pdfTarget, pdfBuf);
 
-    await this.indexSinglePaper(paperId);
-    const updated = this.getPaper(paperId);
-    if (!updated) throw new Error(`Failed to re-index paper: ${paperId}`);
-    return updated;
+      // Blind-spot 4 fix: invalidate stale layout.json, PAPER.md, overlay.*.json, and old cover thumbnail when PDF binary changes
+      if (pdfContentChanged) {
+        const stalePaths = [
+          path.join(absDir, 'source', 'layout.json'),
+          path.join(absDir, 'PAPER.md'),
+        ];
+        for (const sp of stalePaths) {
+          if (fs.existsSync(sp)) {
+            try {
+              fs.unlinkSync(sp);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        const srcDir = path.join(absDir, 'source');
+        if (fs.existsSync(srcDir)) {
+          for (const f of this.getOverlayDirStats(absDir).files) {
+            try {
+              fs.unlinkSync(path.join(srcDir, f));
+            } catch {
+              // ignore
+            }
+          }
+        }
+        const oldThumbKey = crypto
+          .createHash('sha256')
+          .update(`${paperId}::${existing.pdfSha256 || existing.pdfSizeBytes || 0}`)
+          .digest('hex')
+          .slice(0, 24);
+        const oldThumbPath = path.join(this.dataDir, 'thumbs', `${oldThumbKey}.jpg`);
+        if (fs.existsSync(oldThumbPath)) {
+          try {
+            fs.unlinkSync(oldThumbPath);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      if (options?.enrichMetadata) {
+        const em = options.enrichMetadata;
+        const mergedTags = Array.from(new Set([...existing.tags, ...(em.tags || [])]));
+        const notesAbs = path.join(absDir, 'NOTES.md');
+        const existingMd = fs.existsSync(notesAbs)
+          ? fs.readFileSync(notesAbs, 'utf8')
+          : `# ${em.title || existing.title}\n\n`;
+        const updatedMd = upsertNotesFrontmatter(existingMd, {
+          title: existing.title === leaf && em.title ? em.title : existing.title,
+          authors: existing.authors.length > 0 ? existing.authors : em.authors || [],
+          year: existing.year ?? em.year ?? null,
+          venue: existing.venue || em.venue || '',
+          arxivId: existing.arxivId || em.arxivId || '',
+          doi: existing.doi || em.doi || '',
+          tags: mergedTags,
+          state: existing.state,
+        });
+        writeFileAtomicSync(notesAbs, updatedMd);
+      }
+
+      await this.indexSinglePaper(paperId);
+      const updated = this.getPaper(paperId);
+      if (!updated) throw new Error(`Failed to re-index paper: ${paperId}`);
+      return updated;
+    });
   }
 
   async refreshPaperMetadata(
     paperId: string,
     override?: { arxivId?: string; doi?: string; title?: string }
   ): Promise<PaperRecord> {
-    const existing = this.getPaper(paperId);
-    if (!existing) throw new Error(`Paper not found: ${paperId}`);
+    const initial = this.getPaper(paperId);
+    if (!initial) throw new Error(`Paper not found: ${paperId}`);
 
-    const arxivId = override?.arxivId?.trim() || existing.arxivId;
-    const doi = override?.doi?.trim() || existing.doi;
-    const titleQuery = override?.title?.trim() || existing.title;
+    const arxivId = override?.arxivId?.trim() || initial.arxivId;
+    const doi = override?.doi?.trim() || initial.doi;
+    const titleQuery = override?.title?.trim() || initial.title;
 
     let fetched = null;
     if (arxivId) {
@@ -2749,28 +2887,35 @@ export class VaultEngine {
       );
     }
 
-    const absDir = this.safeResolve(paperId);
-    const notesAbs = path.join(absDir, 'NOTES.md');
-    const existingMd = fs.existsSync(notesAbs)
-      ? fs.readFileSync(notesAbs, 'utf8')
-      : `# ${fetched.title}\n\n`;
+    return this.writeMutex.runExclusive(`paper:${paperId}`, async () => {
+      const existing = this.getPaper(paperId);
+      if (!existing) throw new Error(`Paper not found: ${paperId}`);
+      const absDir = this.safeResolve(paperId);
+      const notesAbs = path.join(absDir, 'NOTES.md');
+      const existingMd = fs.existsSync(notesAbs)
+        ? fs.readFileSync(notesAbs, 'utf8')
+        : `# ${fetched.title}\n\n`;
 
-    const updatedMd = upsertNotesFrontmatter(existingMd, {
-      title: fetched.title || existing.title,
-      authors: fetched.authors.length > 0 ? fetched.authors : existing.authors,
-      year: fetched.year ?? existing.year,
-      venue: fetched.venue || existing.venue,
-      arxivId: fetched.arxivId || existing.arxivId,
-      doi: fetched.doi || existing.doi,
-      tags: existing.tags,
-      state: existing.state,
+      const updatedMd = upsertNotesFrontmatter(existingMd, {
+        title: fetched.title || existing.title,
+        titleZh: existing.titleZh,
+        authors: fetched.authors.length > 0 ? fetched.authors : existing.authors,
+        year: fetched.year ?? existing.year,
+        venue: fetched.venue || existing.venue,
+        arxivId: fetched.arxivId || existing.arxivId,
+        doi: fetched.doi || existing.doi,
+        impactFactor: existing.impactFactor ?? null,
+        journalMetrics: existing.journalMetrics ?? null,
+        tags: existing.tags,
+        state: existing.state,
+      });
+      writeFileAtomicSync(notesAbs, updatedMd);
+      await this.indexSinglePaper(paperId);
+
+      const updated = this.getPaper(paperId);
+      if (!updated) throw new Error(`Failed to reload paper after refresh: ${paperId}`);
+      return updated;
     });
-    fs.writeFileSync(notesAbs, updatedMd, 'utf8');
-    await this.indexSinglePaper(paperId);
-
-    const updated = this.getPaper(paperId);
-    if (!updated) throw new Error(`Failed to reload paper after refresh: ${paperId}`);
-    return updated;
   }
 
   async importPaper(params: {
@@ -2883,19 +3028,44 @@ export class VaultEngine {
             });
             pdfDownloaded = true;
           } else if (meta.pdfUrl) {
-            const pdfTarget = path.join(
+            const tmpTarget = path.join(
               this.safeResolve(existing.paperId),
-              existing.pdfFilename || `${path.posix.basename(existing.paperId)}.pdf`
+              `.replace-${Date.now()}.pdf.tmp`
             );
-            pdfDownloaded = await downloadPdfToFile(meta.pdfUrl, pdfTarget);
-            updated = await this.updatePaperMetadata({
-              paperId: existing.paperId,
-              title: meta.title || existing.title,
-              authors: meta.authors.length ? meta.authors : existing.authors,
-              year: meta.year ?? existing.year,
-              venue: meta.venue || existing.venue,
-              tags: Array.from(new Set([...existing.tags, ...tags])),
-            });
+            try {
+              pdfDownloaded = await downloadPdfToFile(meta.pdfUrl, tmpTarget);
+              if (pdfDownloaded && fs.existsSync(tmpTarget)) {
+                const downloadedBuf = fs.readFileSync(tmpTarget);
+                updated = await this.attachPdfToPaper(existing.paperId, downloadedBuf, {
+                  enrichMetadata: {
+                    title: meta.title,
+                    authors: meta.authors,
+                    year: meta.year,
+                    venue: meta.venue,
+                    arxivId: meta.arxivId,
+                    doi: meta.doi,
+                    tags,
+                  },
+                });
+              } else {
+                updated = await this.updatePaperMetadata({
+                  paperId: existing.paperId,
+                  title: meta.title || existing.title,
+                  authors: meta.authors.length ? meta.authors : existing.authors,
+                  year: meta.year ?? existing.year,
+                  venue: meta.venue || existing.venue,
+                  tags: Array.from(new Set([...existing.tags, ...tags])),
+                });
+              }
+            } finally {
+              if (fs.existsSync(tmpTarget)) {
+                try {
+                  fs.unlinkSync(tmpTarget);
+                } catch {
+                  // ignore
+                }
+              }
+            }
           } else {
             updated = await this.updatePaperMetadata({
               paperId: existing.paperId,
@@ -2942,7 +3112,7 @@ export class VaultEngine {
 
     const pdfTarget = path.join(absDir, `${slug}.pdf`);
     if (localBuf) {
-      fs.writeFileSync(pdfTarget, localBuf);
+      writeFileAtomicSync(pdfTarget, localBuf);
       pdfDownloaded = true;
     } else if (meta.pdfUrl) {
       pdfDownloaded = await downloadPdfToFile(meta.pdfUrl, pdfTarget);
@@ -2961,7 +3131,7 @@ export class VaultEngine {
         tags,
         state: 'unread',
       });
-      fs.writeFileSync(notesPath, md, 'utf8');
+      writeFileAtomicSync(notesPath, md);
     }
 
     await this.indexSinglePaper(relDir);
@@ -2992,62 +3162,66 @@ export class VaultEngine {
     state?: ReadingState;
     topic?: string;
   }): Promise<PaperRecord> {
-    const existing = this.getPaper(params.paperId);
-    if (!existing) throw new Error(`Paper not found: ${params.paperId}`);
+    return this.writeMutex.runExclusive(`paper:${params.paperId}`, async () => {
+      const existing = this.getPaper(params.paperId);
+      if (!existing) throw new Error(`Paper not found: ${params.paperId}`);
 
-    let currentPaperId = params.paperId;
+      let currentPaperId = params.paperId;
 
-    if (params.topic !== undefined) {
-      const nextTopic = sanitizeTopicPath(params.topic);
-      if (nextTopic !== existing.topic) {
-        const leaf = path.posix.basename(currentPaperId);
-        const nextPaperId = nextTopic ? `papers/${nextTopic}/${leaf}` : `papers/${leaf}`;
-        const srcAbs = this.safeResolve(currentPaperId);
-        const dstAbs = this.safeResolve(nextPaperId);
-        if (fs.existsSync(dstAbs)) {
-          throw new Error(`Target folder already exists: ${nextPaperId}`);
+      if (params.topic !== undefined) {
+        const nextTopic = sanitizeTopicPath(params.topic);
+        if (nextTopic !== existing.topic) {
+          const leaf = path.posix.basename(currentPaperId);
+          const nextPaperId = nextTopic ? `papers/${nextTopic}/${leaf}` : `papers/${leaf}`;
+          const srcAbs = this.safeResolve(currentPaperId);
+          const dstAbs = this.safeResolve(nextPaperId);
+          if (fs.existsSync(dstAbs)) {
+            throw new Error(`Target folder already exists: ${nextPaperId}`);
+          }
+          fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+          fs.renameSync(srcAbs, dstAbs);
+          this.rewritePaperIdInVaultNotes(currentPaperId, nextPaperId);
+          this.chatStore.migrateThread(currentPaperId, nextPaperId);
+          this.removePaperFromIndex(currentPaperId);
+          currentPaperId = nextPaperId;
         }
-        fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
-        fs.renameSync(srcAbs, dstAbs);
-        this.rewritePaperIdInVaultNotes(currentPaperId, nextPaperId);
-        this.removePaperFromIndex(currentPaperId);
-        currentPaperId = nextPaperId;
       }
-    }
 
-    const absDir = this.safeResolve(currentPaperId);
-    const notesAbs = path.join(absDir, 'NOTES.md');
-    const existingMd = fs.existsSync(notesAbs)
-      ? fs.readFileSync(notesAbs, 'utf8')
-      : `# ${params.title || existing.title}\n\n`;
+      const absDir = this.safeResolve(currentPaperId);
+      const notesAbs = path.join(absDir, 'NOTES.md');
+      const existingMd = fs.existsSync(notesAbs)
+        ? fs.readFileSync(notesAbs, 'utf8')
+        : `# ${params.title || existing.title}\n\n`;
 
-    const updatedMd = upsertNotesFrontmatter(existingMd, {
-      title: params.title ?? existing.title,
-      titleZh: params.titleZh !== undefined ? params.titleZh : existing.titleZh,
-      authors: params.authors ?? existing.authors,
-      year: params.year !== undefined ? params.year : existing.year,
-      venue: params.venue ?? existing.venue,
-      arxivId: params.arxivId !== undefined ? normalizeArxivId(params.arxivId) : existing.arxivId,
-      doi: params.doi !== undefined ? normalizeDoi(params.doi) : existing.doi,
-      impactFactor:
-        params.impactFactor !== undefined
-          ? params.impactFactor
-          : params.journalMetrics?.impactFactor !== undefined
-            ? params.journalMetrics.impactFactor
-            : existing.impactFactor ?? null,
-      journalMetrics:
-        params.journalMetrics !== undefined
-          ? params.journalMetrics
-          : existing.journalMetrics ?? null,
-      tags: params.tags ?? existing.tags,
-      state: params.state ?? existing.state,
+      const updatedMd = upsertNotesFrontmatter(existingMd, {
+        title: params.title ?? existing.title,
+        titleZh: params.titleZh !== undefined ? params.titleZh : existing.titleZh,
+        authors: params.authors ?? existing.authors,
+        year: params.year !== undefined ? params.year : existing.year,
+        venue: params.venue ?? existing.venue,
+        arxivId:
+          params.arxivId !== undefined ? normalizeArxivId(params.arxivId) : existing.arxivId,
+        doi: params.doi !== undefined ? normalizeDoi(params.doi) : existing.doi,
+        impactFactor:
+          params.impactFactor !== undefined
+            ? params.impactFactor
+            : params.journalMetrics?.impactFactor !== undefined
+              ? params.journalMetrics.impactFactor
+              : existing.impactFactor ?? null,
+        journalMetrics:
+          params.journalMetrics !== undefined
+            ? params.journalMetrics
+            : existing.journalMetrics ?? null,
+        tags: params.tags ?? existing.tags,
+        state: params.state ?? existing.state,
+      });
+      writeFileAtomicSync(notesAbs, updatedMd);
+
+      await this.indexSinglePaper(currentPaperId);
+      const updated = this.getPaper(currentPaperId);
+      if (!updated) throw new Error(`Failed to reload updated paper: ${currentPaperId}`);
+      return updated;
     });
-    fs.writeFileSync(notesAbs, updatedMd, 'utf8');
-
-    await this.indexSinglePaper(currentPaperId);
-    const updated = this.getPaper(currentPaperId);
-    if (!updated) throw new Error(`Failed to reload updated paper: ${currentPaperId}`);
-    return updated;
   }
 
   getPaperAbsDir(paperId: string): string {
@@ -3066,7 +3240,7 @@ export class VaultEngine {
     if ((loaded.version || 1) < 2) {
       const upgraded = normalizePaperLayout(loaded);
       try {
-        fs.writeFileSync(layoutPath, JSON.stringify(upgraded, null, 2), 'utf8');
+        writeFileAtomicSync(layoutPath, JSON.stringify(upgraded, null, 2));
       } catch {
         // Non-fatal if read-only
       }
@@ -3226,10 +3400,12 @@ export class VaultEngine {
     paperId: string;
     targetLang?: string;
     layoutSource: 'local' | 'paddle';
+    settingsFingerprint?: string;
     totalPages?: number;
     blocks: PaperOverlayBlock[];
     replacePages?: number[];
     extraTranslations?: Record<string, PaperOverlayTranslationEntry>;
+    resetTranslationMap?: boolean;
   }): PaperOverlayDocument {
     const targetLang = params.targetLang || 'zh-CN';
     const absDir = this.safeResolve(params.paperId);
@@ -3241,17 +3417,25 @@ export class VaultEngine {
     const existing = this.getPaperOverlay(params.paperId, targetLang);
     const nowIso = new Date().toISOString();
 
+    const fingerprintChanged = Boolean(
+      params.resetTranslationMap ||
+        (existing?.settingsFingerprint &&
+          params.settingsFingerprint &&
+          existing.settingsFingerprint !== params.settingsFingerprint)
+    );
+
     const translationMap: Record<string, PaperOverlayTranslationEntry> = {
-      ...(existing?.translationMap || {}),
+      ...(fingerprintChanged ? {} : existing?.translationMap || {}),
       ...(params.extraTranslations || {}),
     };
 
-    // If upgrading layout source ('local' -> 'paddle') or extractor schema version (v1 -> v2),
-    // drop stale old blocks while retaining translationMap so unchanged body blocks reuse translations cleanly.
+    // If upgrading layout source ('local' -> 'paddle') or extractor schema version (v1 -> v2)
+    // or changing translation settings fingerprint, drop stale spatial blocks cleanly.
     const layoutChanged = Boolean(
-      existing &&
-        (existing.layoutSource !== params.layoutSource ||
-          (existing.extractorVersion ?? 1) !== OVERLAY_EXTRACTOR_VERSION)
+      fingerprintChanged ||
+        (existing &&
+          (existing.layoutSource !== params.layoutSource ||
+            (existing.extractorVersion ?? 1) !== OVERLAY_EXTRACTOR_VERSION))
     );
     const replacePageSet = new Set<number>(params.replacePages || []);
     const incomingById = new Map<string, PaperOverlayBlock>();
@@ -3315,6 +3499,8 @@ export class VaultEngine {
     const doc: PaperOverlayDocument = {
       version: 1,
       extractorVersion: OVERLAY_EXTRACTOR_VERSION,
+      settingsFingerprint:
+        params.settingsFingerprint || existing?.settingsFingerprint,
       paperId: params.paperId,
       pdfSha256: paper.pdfSha256 || existing?.pdfSha256 || '',
       targetLang,
@@ -3326,12 +3512,8 @@ export class VaultEngine {
       translationMap,
     };
 
-    const srcDir = path.join(absDir, 'source');
-    fs.mkdirSync(srcDir, { recursive: true });
     const filePath = this.getOverlayFilePath(absDir, targetLang);
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(doc, null, 2), 'utf8');
-    fs.renameSync(tmpPath, filePath);
+    writeFileAtomicSync(filePath, JSON.stringify(doc, null, 2));
 
     const stats = this.getOverlayDirStats(absDir);
     this.reindexPaperOverlayChunks(params.paperId, absDir, paper.title);
@@ -3379,6 +3561,22 @@ export class VaultEngine {
     return { cleared, remainingCount: stats.count };
   }
 
+  clearAllPaperOverlays(): number {
+    let clearedFiles = 0;
+    for (const p of this.listPapers()) {
+      try {
+        const absDir = this.safeResolve(p.paperId);
+        const files = this.getOverlayDirStats(absDir).files;
+        if (files.length === 0) continue;
+        this.clearPaperOverlay(p.paperId);
+        clearedFiles += files.length;
+      } catch {
+        // ignore missing directories
+      }
+    }
+    return clearedFiles;
+  }
+
   saveRegionImage(
     paperId: string,
     regionId: string,
@@ -3398,7 +3596,7 @@ export class VaultEngine {
     fs.mkdirSync(regionsDir, { recursive: true });
     const safeId = regionId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const relPath = `assets/regions/${safeId}.${ext}`;
-    fs.writeFileSync(path.join(absDir, relPath), buf);
+    writeFileAtomicSync(path.join(absDir, relPath), buf);
 
     // Persist imageRelPath into layout.json if missing so standalone views & Obsidian reuse it
     const layoutPath = path.join(absDir, 'source', 'layout.json');
@@ -3412,7 +3610,7 @@ export class VaultEngine {
         if (reg && !reg.imageRelPath) {
           reg.imageRelPath = relPath;
           try {
-            fs.writeFileSync(layoutPath, JSON.stringify(layout, null, 2), 'utf8');
+            writeFileAtomicSync(layoutPath, JSON.stringify(layout, null, 2));
           } catch {
             // non-fatal
           }
@@ -3430,6 +3628,7 @@ export class VaultEngine {
   ): {
     paperId: string;
     filename: string;
+    pdfSha256: string;
     totalBytes: number;
     chunkSize: number;
     totalChunks: number;
@@ -3446,6 +3645,7 @@ export class VaultEngine {
     return {
       paperId,
       filename: paper.pdfFilename,
+      pdfSha256: paper.pdfSha256 || '',
       totalBytes: stat.size,
       chunkSize,
       totalChunks: Math.max(1, Math.ceil(stat.size / chunkSize)),

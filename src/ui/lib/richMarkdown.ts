@@ -1,4 +1,5 @@
 import type { WikilinkTarget } from '../../shared/types';
+import { sanitizeRenderedHtml } from '../../shared/html-sanitize';
 import { renderMarkdownWithLinksAndMath } from './markdown';
 
 export interface SplitFrontmatterResult {
@@ -121,7 +122,7 @@ export function markdownBodyToRichHtml(
     return `<img data-md-src="${escapeHtmlAttr(mdSrc)}"${attrs}>`;
   });
 
-  return html || '<p><br></p>';
+  return sanitizeRenderedHtml(html) || '<p><br></p>';
 }
 
 function normalizeInlineWhitespace(text: string): string {
@@ -344,8 +345,15 @@ function serializeBlock(node: Node): string {
 
   if (tag === 'figure') {
     const img = el.querySelector('img');
-    const imgMd = img ? serializeInline(img) : '';
-    return imgMd;
+    if (!img) return '';
+    const figcap = el.querySelector('figcaption');
+    if (figcap) {
+      const latestCaption = normalizeInlineWhitespace(figcap.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      img.setAttribute('alt', latestCaption);
+    }
+    return serializeInline(img);
   }
 
   if (tag === 'p' || tag === 'div') {

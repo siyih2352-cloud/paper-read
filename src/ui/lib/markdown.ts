@@ -1,6 +1,9 @@
+import type React from 'react';
 import { marked } from 'marked';
-import type { WikilinkTarget } from '../../shared/types';
+import type { PaperRecord, VaultNoteSummary, WikilinkTarget } from '../../shared/types';
+import { sanitizeRenderedHtml } from '../../shared/html-sanitize';
 import { renderLatexToMathML } from '../../shared/latex';
+import type { PaperReadHostBridge } from './mcp';
 
 export function stripFrontmatter(md: string): string {
   return md.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
@@ -140,5 +143,174 @@ export function renderMarkdownWithLinksAndMath(
     html = html.split(key).join(rendered);
   }
 
-  return html;
+  return sanitizeRenderedHtml(html);
+}
+
+function resolvePaperIdFuzzy(
+  rawRef: string,
+  allPapers?: PaperRecord[]
+): string | null {
+  const clean = rawRef.trim().replace(/^\/+|\/+$/g, '').replace(/\/NOTES\.md$/i, '');
+  if (!clean) return null;
+  if (!allPapers || allPapers.length === 0) return clean;
+  const exact = allPapers.find((p) => p.paperId === clean);
+  if (exact) return exact.paperId;
+  const lower = clean.toLowerCase();
+  const hit = allPapers.find((p) => {
+    const leaf = p.paperId.split('/').pop()?.toLowerCase() || '';
+    return (
+      p.paperId.toLowerCase() === lower ||
+      leaf === lower ||
+      (Boolean(p.arxivId) && p.arxivId.toLowerCase() === lower) ||
+      p.title.toLowerCase() === lower
+    );
+  });
+  return hit ? hit.paperId : clean;
+}
+
+/**
+ * Shared delegated click handler for rendered Markdown containers (AiWorkbenchView,
+ * PaperChatPanel, NotesPanel). Handles `[p.X](paperread://jump?...)` chips,
+ * `[[wikilink]]` chips, and external `http(s)://` links uniformly.
+ */
+export async function handleInteractiveMarkdownClick(
+  e: React.MouseEvent<HTMLElement>,
+  opts: {
+    currentPaperId?: string;
+    allPapers?: PaperRecord[];
+    allNotes?: VaultNoteSummary[];
+    bridge: PaperReadHostBridge;
+    onJumpToPage?: (page: number, markId?: string) => void;
+    onOpenPaper?: (paperId: string, page?: number, markId?: string) => void;
+    onOpenVaultNote?: (notePath: string) => void;
+    onToast?: (msg: string) => void;
+  }
+): Promise<boolean> {
+  const anchor = (e.target as HTMLElement | null)?.closest('a');
+  if (!anchor) return false;
+
+  // 1. Page citation jump chips (`data-jump-page`)
+  const jumpPageAttr = anchor.getAttribute('data-jump-page');
+  if (jumpPageAttr) {
+    e.preventDefault();
+    const pageNum = Number.parseInt(jumpPageAttr, 10);
+    if (!Number.isFinite(pageNum) || pageNum < 1) return true;
+    const rawJumpPaper = anchor.getAttribute('data-jump-paper') || '';
+    const markId = anchor.getAttribute('data-jump-mark') || undefined;
+    const resolvedPaperId = rawJumpPaper
+      ? resolvePaperIdFuzzy(rawJumpPaper, opts.allPapers)
+      : null;
+
+    if (
+      resolvedPaperId &&
+      opts.onOpenPaper &&
+      (!opts.currentPaperId || resolvedPaperId !== opts.currentPaperId)
+    ) {
+      opts.onOpenPaper(resolvedPaperId, pageNum, markId);
+    } else if (opts.onJumpToPage) {
+      opts.onJumpToPage(pageNum, markId);
+    } else if (opts.currentPaperId && opts.onOpenPaper) {
+      opts.onOpenPaper(opts.currentPaperId, pageNum, markId);
+    }
+    return true;
+  }
+
+  // 2. [[Wikilink]] chips (`data-wikilink-raw`)
+  const wikiRaw = anchor.getAttribute('data-wikilink-raw');
+  if (wikiRaw) {
+    e.preventDefault();
+    const wikiType = anchor.getAttribute('data-wikilink-type') || '';
+    const wikiTarget = anchor.getAttribute('data-wikilink-target') || '';
+
+    if (wikiType === 'paper' && wikiTarget && opts.onOpenPaper) {
+      opts.onOpenPaper(wikiTarget);
+      return true;
+    }
+    if (wikiType === 'note' && wikiTarget && opts.onOpenVaultNote) {
+      opts.onOpenVaultNote(wikiTarget);
+      return true;
+    }
+
+    // Dynamic fallback when rendered without pre-resolved links array (e.g. AI chat bubbles)
+    const stem = wikiRaw.split('|')[0].split('#')[0].trim();
+    if (stem) {
+      const lower = stem.toLowerCase().replace(/\.md$/i, '');
+      const matchedPaper = opts.allPapers?.find((p) => {
+        const leaf = p.paperId.split('/').pop()?.toLowerCase() || '';
+        return (
+          p.paperId.toLowerCase() === lower ||
+          leaf === lower ||
+          (Boolean(p.arxivId) && p.arxivId.toLowerCase() === lower) ||
+          p.title.toLowerCase() === lower
+        );
+      });
+      if (matchedPaper && opts.onOpenPaper) {
+        opts.onOpenPaper(matchedPaper.paperId);
+        return true;
+      }
+
+      const matchedNote = opts.allNotes?.find((n) => {
+        const noExt = n.notePath.replace(/\.md$/i, '').toLowerCase();
+        const leaf = noExt.split('/').pop() || '';
+        return (
+          n.notePath.toLowerCase() === stem.toLowerCase() ||
+          noExt === lower ||
+          leaf === lower ||
+          n.title.toLowerCase() === lower
+        );
+      });
+      if (matchedNote && opts.onOpenVaultNote) {
+        opts.onOpenVaultNote(matchedNote.notePath);
+        return true;
+      }
+
+      try {
+        const resolved = await opts.bridge.callTool<WikilinkTarget>(
+          'resolve_wikilink',
+          { target: stem }
+        );
+        if (resolved?.resolvedType === 'paper' && resolved.targetId && opts.onOpenPaper) {
+          opts.onOpenPaper(resolved.targetId);
+          return true;
+        }
+        if (resolved?.resolvedType === 'note' && resolved.targetId && opts.onOpenVaultNote) {
+          opts.onOpenVaultNote(resolved.targetId);
+          return true;
+        }
+      } catch {
+        // fall through
+      }
+    }
+    opts.onToast?.(`未在文库中找到双链目标：${stem || wikiRaw}`);
+    return true;
+  }
+
+  // 3. Fallback raw paperread://jump hrefs & external http(s) links
+  const href = anchor.getAttribute('href') || '';
+  if (href.startsWith('paperread://jump')) {
+    e.preventDefault();
+    try {
+      const u = new URL(href);
+      const rawPid = u.searchParams.get('paper') || '';
+      const pg = Number.parseInt(u.searchParams.get('page') || '1', 10);
+      const pageNum = Number.isFinite(pg) && pg >= 1 ? pg : 1;
+      const pid = rawPid ? resolvePaperIdFuzzy(rawPid, opts.allPapers) : null;
+      if (pid && opts.onOpenPaper && (!opts.currentPaperId || pid !== opts.currentPaperId)) {
+        opts.onOpenPaper(pid, pageNum);
+      } else if (opts.onJumpToPage) {
+        opts.onJumpToPage(pageNum);
+      }
+    } catch {
+      // ignore malformed URL
+    }
+    return true;
+  }
+
+  if (/^https?:\/\//i.test(href) || /^mailto:/i.test(href)) {
+    e.preventDefault();
+    opts.bridge.openExternalLink(href);
+    return true;
+  }
+
+  return false;
 }

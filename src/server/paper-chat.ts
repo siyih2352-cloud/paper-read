@@ -9,10 +9,14 @@ import type {
   PluginSettings,
 } from '../shared/types.js';
 import { runAiCompletion } from './ai-engine.js';
+import { KeyedMutex, writeFileAtomicSync } from './fs-atomic.js';
 import type { VaultEngine } from './vault.js';
 
 export class PaperChatStore {
   private vaultPath: string;
+  private readonly mutex = new KeyedMutex();
+  private readonly epochs = new Map<string, number>();
+  private readonly redirectMap = new Map<string, string>();
 
   constructor(vaultPath: string) {
     this.vaultPath = vaultPath;
@@ -20,6 +24,8 @@ export class PaperChatStore {
 
   switchVault(nextVaultPath: string): void {
     this.vaultPath = nextVaultPath;
+    this.epochs.clear();
+    this.redirectMap.clear();
   }
 
   private getChatsDir(): string {
@@ -31,14 +37,39 @@ export class PaperChatStore {
     return path.join(this.getChatsDir(), `${hash}.json`);
   }
 
+  /**
+   * Follow any in-session folder/paper rename chain so an in-flight AI completion
+   * started before a folder move still lands on the paper's new paperId.
+   */
+  resolveCurrentId(paperId: string): string {
+    let cur = paperId;
+    const visited = new Set<string>();
+    while (this.redirectMap.has(cur) && !visited.has(cur)) {
+      visited.add(cur);
+      cur = this.redirectMap.get(cur)!;
+    }
+    return cur;
+  }
+
+  getEpoch(paperId: string): number {
+    const canonical = this.resolveCurrentId(paperId);
+    return this.epochs.get(canonical) ?? 0;
+  }
+
+  private bumpEpoch(paperId: string): void {
+    const canonical = this.resolveCurrentId(paperId);
+    this.epochs.set(canonical, (this.epochs.get(canonical) ?? 0) + 1);
+  }
+
   getThread(paperId: string): PaperChatThread {
-    const file = this.getThreadPath(paperId);
+    const canonical = this.resolveCurrentId(paperId);
+    const file = this.getThreadPath(canonical);
     if (fs.existsSync(file)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as PaperChatThread;
         if (parsed && Array.isArray(parsed.messages)) {
           return {
-            paperId,
+            paperId: canonical,
             updatedAt: parsed.updatedAt || new Date().toISOString(),
             messages: parsed.messages.slice(-60),
           };
@@ -48,30 +79,58 @@ export class PaperChatStore {
       }
     }
     return {
-      paperId,
+      paperId: canonical,
       updatedAt: new Date().toISOString(),
       messages: [],
     };
   }
 
   saveThread(thread: PaperChatThread): PaperChatThread {
+    const canonical = this.resolveCurrentId(thread.paperId);
     const dir = this.getChatsDir();
     fs.mkdirSync(dir, { recursive: true });
     const normalized: PaperChatThread = {
-      paperId: thread.paperId,
+      paperId: canonical,
       updatedAt: new Date().toISOString(),
       messages: thread.messages.slice(-60),
     };
-    fs.writeFileSync(
-      this.getThreadPath(thread.paperId),
-      JSON.stringify(normalized, null, 2),
-      'utf8'
+    writeFileAtomicSync(
+      this.getThreadPath(canonical),
+      JSON.stringify(normalized, null, 2)
     );
     return normalized;
   }
 
+  /**
+   * Append a completed Q&A turn atomically on top of the latest persisted thread.
+   * If `clearThread` was called while the LLM request was in flight (`epoch` mismatch),
+   * drops the stale pre-clear turn instead of resurrecting cleared history.
+   */
+  async appendMessagesIfEpochMatches(
+    paperId: string,
+    expectedEpoch: number,
+    newMessages: PaperChatMessage[]
+  ): Promise<{ thread: PaperChatThread; appended: boolean }> {
+    const canonical = this.resolveCurrentId(paperId);
+    return this.mutex.runExclusive(`chat:${canonical}`, () => {
+      const targetId = this.resolveCurrentId(canonical);
+      if (this.getEpoch(targetId) !== expectedEpoch) {
+        return { thread: this.getThread(targetId), appended: false };
+      }
+      const latest = this.getThread(targetId);
+      const saved = this.saveThread({
+        paperId: targetId,
+        updatedAt: new Date().toISOString(),
+        messages: [...latest.messages, ...newMessages],
+      });
+      return { thread: saved, appended: true };
+    });
+  }
+
   clearThread(paperId: string): PaperChatThread {
-    const file = this.getThreadPath(paperId);
+    const canonical = this.resolveCurrentId(paperId);
+    this.bumpEpoch(canonical);
+    const file = this.getThreadPath(canonical);
     if (fs.existsSync(file)) {
       try {
         fs.unlinkSync(file);
@@ -80,10 +139,130 @@ export class PaperChatStore {
       }
     }
     return {
-      paperId,
+      paperId: canonical,
       updatedAt: new Date().toISOString(),
       messages: [],
     };
+  }
+
+  /**
+   * Migrate a per-paper chat thread when a paper moves folders or its parent folder is renamed.
+   */
+  migrateThread(oldPaperId: string, newPaperId: string): void {
+    if (!oldPaperId || !newPaperId || oldPaperId === newPaperId) return;
+    const oldFile = this.getThreadPath(oldPaperId);
+    const newFile = this.getThreadPath(newPaperId);
+
+    const prevEpoch = this.epochs.get(oldPaperId);
+    if (prevEpoch !== undefined) {
+      this.epochs.set(newPaperId, Math.max(prevEpoch, this.epochs.get(newPaperId) ?? 0));
+      this.epochs.delete(oldPaperId);
+    }
+    // Update redirect chain (and collapse any A -> B when B -> C happens)
+    for (const [k, v] of this.redirectMap.entries()) {
+      if (v === oldPaperId) {
+        this.redirectMap.set(k, newPaperId);
+      }
+    }
+    this.redirectMap.delete(newPaperId);
+    this.redirectMap.set(oldPaperId, newPaperId);
+
+    if (!fs.existsSync(oldFile)) return;
+
+    try {
+      const oldParsed = JSON.parse(fs.readFileSync(oldFile, 'utf8')) as PaperChatThread;
+      const oldMsgs = Array.isArray(oldParsed?.messages) ? oldParsed.messages : [];
+      let nextMsgs = oldMsgs;
+
+      if (fs.existsSync(newFile)) {
+        try {
+          const newParsed = JSON.parse(fs.readFileSync(newFile, 'utf8')) as PaperChatThread;
+          if (Array.isArray(newParsed?.messages) && newParsed.messages.length > 0) {
+            nextMsgs = PaperChatStore.dedupAndSortMessages([
+              ...oldMsgs,
+              ...newParsed.messages,
+            ]);
+          }
+        } catch {
+          // overwrite corrupt destination with valid old thread
+        }
+      }
+
+      if (nextMsgs.length > 0) {
+        fs.mkdirSync(this.getChatsDir(), { recursive: true });
+        writeFileAtomicSync(
+          newFile,
+          JSON.stringify(
+            {
+              paperId: newPaperId,
+              updatedAt: oldParsed?.updatedAt || new Date().toISOString(),
+              messages: nextMsgs.slice(-60),
+            } satisfies PaperChatThread,
+            null,
+            2
+          )
+        );
+      }
+      fs.unlinkSync(oldFile);
+    } catch {
+      // Non-fatal if old chat file was unreadable
+    }
+  }
+
+  /**
+   * Merge chat histories from duplicate papers into `keepPaperId` and clean up duplicate chat files.
+   */
+  mergeThreads(keepPaperId: string, duplicatePaperIds: string[]): PaperChatThread {
+    const uniqueDups = Array.from(new Set(duplicatePaperIds)).filter(
+      (id) => Boolean(id) && id !== keepPaperId
+    );
+    const baseThread = this.getThread(keepPaperId);
+    const collected: PaperChatMessage[] = [...baseThread.messages];
+    let touched = false;
+
+    for (const dupId of uniqueDups) {
+      const dupFile = this.getThreadPath(dupId);
+      this.redirectMap.set(dupId, keepPaperId);
+      if (!fs.existsSync(dupFile)) continue;
+      touched = true;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(dupFile, 'utf8')) as PaperChatThread;
+        if (Array.isArray(parsed?.messages) && parsed.messages.length > 0) {
+          collected.push(...parsed.messages);
+        }
+      } catch {
+        // ignore broken dup file
+      }
+      try {
+        fs.unlinkSync(dupFile);
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!touched) return baseThread;
+    const merged = PaperChatStore.dedupAndSortMessages(collected);
+    if (merged.length === 0) return baseThread;
+    return this.saveThread({
+      paperId: keepPaperId,
+      updatedAt: new Date().toISOString(),
+      messages: merged,
+    });
+  }
+
+  private static dedupAndSortMessages(messages: PaperChatMessage[]): PaperChatMessage[] {
+    const seen = new Set<string>();
+    const out: PaperChatMessage[] = [];
+    for (const m of messages) {
+      if (!m || typeof m.content !== 'string') continue;
+      const fp = m.id
+        ? `id:${m.id}`
+        : `body:${m.role}:${m.createdAt || ''}:${m.content.trim()}`;
+      if (seen.has(fp)) continue;
+      seen.add(fp);
+      out.push(m);
+    }
+    return out.sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
   }
 }
 
@@ -188,6 +367,7 @@ export async function askPaperChat(params: {
   }
 
   // Sliding window of recent conversation turns (last 6 messages, <= 5000 chars)
+  const startEpoch = chatStore.getEpoch(paperId);
   const existingThread = chatStore.getThread(paperId);
   const recentTurns = existingThread.messages.slice(-6);
   let historyBlock = '';
@@ -244,25 +424,25 @@ export async function askPaperChat(params: {
 
   const now = new Date().toISOString();
   const userMsg: PaperChatMessage = {
-    id: `msg-${Date.now().toString(36)}-u`,
+    id: `msg-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}-u`,
     role: 'user',
     content: cleanQuestion,
     ...(quote ? { quote } : {}),
     createdAt: now,
   };
   const replyMsg: PaperChatMessage = {
-    id: `msg-${Date.now().toString(36)}-a`,
+    id: `msg-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}-a`,
     role: 'assistant',
     content: completion.text.trim(),
     providerUsed: completion.providerLabel,
     createdAt: new Date().toISOString(),
   };
 
-  const saved = chatStore.saveThread({
+  const { thread: saved } = await chatStore.appendMessagesIfEpochMatches(
     paperId,
-    updatedAt: replyMsg.createdAt,
-    messages: [...existingThread.messages, userMsg, replyMsg],
-  });
+    startEpoch,
+    [userMsg, replyMsg]
+  );
 
   return {
     thread: saved,
@@ -384,6 +564,7 @@ export async function askWorkbenchChat(params: {
     }
   }
 
+  const startEpoch = chatStore.getEpoch(WORKBENCH_CHAT_THREAD_ID);
   const prevThread = chatStore.getThread(WORKBENCH_CHAT_THREAD_ID);
   const recentHistory = prevThread.messages.slice(-8);
   const historyBlock =
@@ -430,11 +611,11 @@ Never fabricate numbers or citations not present in the provided context.`;
     createdAt: new Date().toISOString(),
   };
 
-  const nextThread = chatStore.saveThread({
-    paperId: WORKBENCH_CHAT_THREAD_ID,
-    updatedAt: replyMessage.createdAt,
-    messages: [...prevThread.messages, userMsg, replyMessage],
-  });
+  const { thread: nextThread } = await chatStore.appendMessagesIfEpochMatches(
+    WORKBENCH_CHAT_THREAD_ID,
+    startEpoch,
+    [userMsg, replyMessage]
+  );
 
   return {
     thread: nextThread,

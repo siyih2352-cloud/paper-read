@@ -278,9 +278,15 @@ export function buildSkillPrompt(params: {
   lines.push(
     '1. **Read first (Text-First, Context-Lean)**: Inspect the selected paper(s) via PaperRead MCP text tools (`get_paper`, `read_paper_pages`, `list_paper_regions`, `list_marks`, or `search_vault`) BEFORE asking questions. Avoid bulk-loading Vault PDFs via host `read_file` in `page_image` mode (only inspect a single page image if an unparsed figure strictly requires visual reading).'
   );
-  lines.push(
-    '2. **Pre-generation `/grill-me` interview**: Before drafting or writing the note, walk through the skill\'s adaptive clarifying interview using `ask_question` one question at a time (each with a `(Recommended)` default and a shortcut to generate immediately with recommended defaults).'
-  );
+  if (skill.grillEnabled === false) {
+    lines.push(
+      '2. **Direct Execution (`grill_enabled: false`)**: Skip the pre-generation clarifying interview unless a critical ambiguity blocks execution; proceed directly to generating the final Markdown note.'
+    );
+  } else {
+    lines.push(
+      '2. **Pre-generation `/grill-me` interview**: Before drafting or writing the note, walk through the skill\'s adaptive clarifying interview using `ask_question` one question at a time (each with a `(Recommended)` default and a shortcut to generate immediately with recommended defaults).'
+    );
+  }
   lines.push(
     `3. **Markdown Note Delivery**: Once aligned, save the final note into \`${skill.outputDir}/\` via \`create_note\` (with \`kind: "${skill.noteKind}"\` and \`papers\` listing all referenced \`paper_id\`s). Use organic paper-driven headings (never generic 4-part AI templates), natural prose without AI clichés or repetition, inline embedded figures \`![Label](paperread://region?paper=<paper_id>&id=<region_id>)\` where parsed regions exist, clickable page citations \`[ShortName, p.N](paperread://jump?paper=<paper_id>&page=N)\`, and call \`open_paper_reader\`.`
   );

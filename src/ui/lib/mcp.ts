@@ -4,6 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
+import { PAPERREAD_VERSION } from '../../shared/version';
 
 export interface HostCapabilitiesSummary {
   canSendMessage: boolean;
@@ -30,7 +31,7 @@ export class PaperReadHostBridge {
   private onToolInputCallback?: (args: Record<string, unknown>) => void;
 
   constructor() {
-    this.app = new App({ name: 'PaperRead', version: '1.0.0' }, {});
+    this.app = new App({ name: 'PaperRead', version: PAPERREAD_VERSION }, {});
   }
 
   setHandlers(handlers: {

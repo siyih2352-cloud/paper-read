@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { UnifiedCacheOverview } from '../shared/types.js';
+import type { EasyScholarClient } from './easyscholar.js';
 import type { TranslationCache } from './translation-cache.js';
+import type { VaultEngine } from './vault.js';
 
 export const THUMB_CACHE_MAX_FILES = 250;
 export const THUMB_CACHE_MAX_BYTES = 40 * 1024 * 1024; // 40 MiB
@@ -89,12 +92,40 @@ export function pruneThumbnailCache(
   return { removedCount, freedBytes };
 }
 
-function inspectEasyScholarCache(dataDir: string): { count: number; bytes: number } {
-  const cachePath = path.join(dataDir, 'easyscholar-cache.json');
-  if (!fs.existsSync(cachePath)) return { count: 0, bytes: 0 };
+function inspectEasyScholarCacheFallback(dataDir: string): { count: number; bytes: number } {
+  const sqlitePath = path.join(dataDir, 'easyscholar-cache.sqlite');
+  if (fs.existsSync(sqlitePath)) {
+    let tempDb: DatabaseSync | null = null;
+    try {
+      tempDb = new DatabaseSync(sqlitePath);
+      const row = tempDb
+        .prepare('SELECT COUNT(*) AS c FROM journal_rank_cache')
+        .get() as { c: number } | undefined;
+      const count = row?.c ?? 0;
+      if (count === 0) return { count: 0, bytes: 0 };
+      let bytes = 0;
+      for (const suffix of ['', '-wal', '-shm']) {
+        const p = `${sqlitePath}${suffix}`;
+        if (fs.existsSync(p)) bytes += fs.statSync(p).size;
+      }
+      return { count, bytes };
+    } catch {
+      return { count: 0, bytes: 0 };
+    } finally {
+      try {
+        tempDb?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // Legacy JSON fallback for standalone unit tests
+  const legacyJsonPath = path.join(dataDir, 'easyscholar-cache.json');
+  if (!fs.existsSync(legacyJsonPath)) return { count: 0, bytes: 0 };
   try {
-    const st = fs.statSync(cachePath);
-    const raw = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as {
+    const st = fs.statSync(legacyJsonPath);
+    const raw = JSON.parse(fs.readFileSync(legacyJsonPath, 'utf8')) as {
       entries?: Record<string, unknown>;
     };
     const count =
@@ -111,12 +142,15 @@ export function getUnifiedCacheOverview(params: {
   dataDir: string;
   thumbsDir: string;
   translationCache: TranslationCache;
+  easyScholar?: EasyScholarClient;
 }): UnifiedCacheOverview {
-  const { dataDir, thumbsDir, translationCache } = params;
+  const { dataDir, thumbsDir, translationCache, easyScholar } = params;
   const translation = translationCache.getStats();
   const thumbFiles = listFilesInDir(thumbsDir);
   const thumbBytes = thumbFiles.reduce((acc, f) => acc + f.size, 0);
-  const easyscholar = inspectEasyScholarCache(dataDir);
+  const easyscholar = easyScholar
+    ? easyScholar.getCacheStats()
+    : inspectEasyScholarCacheFallback(dataDir);
 
   return {
     translation,
@@ -136,15 +170,20 @@ export function clearUnifiedCache(params: {
   dataDir: string;
   thumbsDir: string;
   translationCache: TranslationCache;
+  easyScholar?: EasyScholarClient;
+  vault?: VaultEngine;
 }): {
   clearedCount: number;
   overview: UnifiedCacheOverview;
 } {
-  const { scope, dataDir, thumbsDir, translationCache } = params;
+  const { scope, dataDir, thumbsDir, translationCache, easyScholar, vault } = params;
   let clearedCount = 0;
 
   if (scope === 'all' || scope === 'translation') {
     clearedCount += translationCache.clear().clearedCount;
+    if (vault) {
+      clearedCount += vault.clearAllPaperOverlays();
+    }
   }
 
   if (scope === 'all' || scope === 'thumbnails') {
@@ -159,20 +198,49 @@ export function clearUnifiedCache(params: {
   }
 
   if (scope === 'all' || scope === 'easyscholar') {
-    const esPath = path.join(dataDir, 'easyscholar-cache.json');
-    if (fs.existsSync(esPath)) {
-      try {
-        const info = inspectEasyScholarCache(dataDir);
-        fs.unlinkSync(esPath);
-        clearedCount += Math.max(1, info.count);
-      } catch {
-        // ignore
+    if (easyScholar) {
+      clearedCount += easyScholar.clearCache().clearedCount;
+    } else {
+      const sqlitePath = path.join(dataDir, 'easyscholar-cache.sqlite');
+      if (fs.existsSync(sqlitePath)) {
+        let tempDb: DatabaseSync | null = null;
+        try {
+          tempDb = new DatabaseSync(sqlitePath);
+          const row = tempDb
+            .prepare('SELECT COUNT(*) AS c FROM journal_rank_cache')
+            .get() as { c: number } | undefined;
+          tempDb.exec('DELETE FROM journal_rank_cache;');
+          clearedCount += row?.c ?? 0;
+        } catch {
+          // ignore
+        } finally {
+          try {
+            tempDb?.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      const esJsonPath = path.join(dataDir, 'easyscholar-cache.json');
+      if (fs.existsSync(esJsonPath)) {
+        try {
+          const info = inspectEasyScholarCacheFallback(dataDir);
+          fs.unlinkSync(esJsonPath);
+          clearedCount += Math.max(1, info.count);
+        } catch {
+          // ignore
+        }
       }
     }
   }
 
   return {
     clearedCount,
-    overview: getUnifiedCacheOverview({ dataDir, thumbsDir, translationCache }),
+    overview: getUnifiedCacheOverview({
+      dataDir,
+      thumbsDir,
+      translationCache,
+      easyScholar,
+    }),
   };
 }

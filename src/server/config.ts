@@ -13,6 +13,7 @@ import type {
   ThemePreset,
   TitleDisplayMode,
 } from '../shared/types.js';
+import { writeFileAtomicSync } from './fs-atomic.js';
 
 const VALID_AI_ENGINE_PROVIDERS: ReadonlySet<AiEngineProvider> = new Set([
   'auto',
@@ -157,112 +158,247 @@ function maskSecret(secret: string): string {
   return '••••••••';
 }
 
+interface ReadingProgressState {
+  lastOpenedPaperId?: string;
+  lastOpenedPage?: number;
+}
+
 export class ConfigStore {
   private readonly configPath: string;
+  private readonly backupPath: string;
+  private readonly readingStatePath: string;
   private settings: PluginSettings;
 
   constructor(dataDir: string) {
     this.configPath = path.join(dataDir, 'config.json');
+    this.backupPath = path.join(dataDir, 'config.json.bak');
+    this.readingStatePath = path.join(dataDir, 'reading-state.json');
     this.settings = this.load();
+  }
+
+  private normalizeRawConfig(
+    raw: Record<string, any>,
+    defaults: PluginSettings
+  ): PluginSettings {
+    return {
+      ...defaults,
+      ...raw,
+      vaultPath:
+        process.env.PAPERREAD_VAULT ||
+        (typeof raw.vaultPath === 'string' && raw.vaultPath.trim()
+          ? expandHome(raw.vaultPath.trim())
+          : defaults.vaultPath),
+      themePreset: normalizeThemePreset(raw.themePreset ?? defaults.themePreset),
+      pdfPaperTheme: normalizePdfPaperTheme(raw.pdfPaperTheme ?? defaults.pdfPaperTheme),
+      overlayFontFamily: normalizeOverlayFontFamily(
+        raw.overlayFontFamily ?? defaults.overlayFontFamily
+      ),
+      overlayFontScale: normalizeOverlayFontScale(
+        raw.overlayFontScale ?? defaults.overlayFontScale
+      ),
+      translation: {
+        ...defaults.translation,
+        ...(raw.translation || {}),
+        openai: {
+          ...defaults.translation.openai,
+          ...(raw.translation?.openai || {}),
+        },
+        ollama: {
+          ...defaults.translation.ollama,
+          ...(raw.translation?.ollama || {}),
+        },
+      },
+      aiEngine: {
+        ...defaults.aiEngine,
+        ...(raw.aiEngine || {}),
+        provider: normalizeAiEngineProvider(raw.aiEngine?.provider),
+        cliPaths: {
+          ...(raw.aiEngine?.cliPaths || {}),
+        },
+        cliModels: {
+          ...(raw.aiEngine?.cliModels || {}),
+        },
+        timeoutSec:
+          typeof raw.aiEngine?.timeoutSec === 'number' &&
+          Number.isFinite(raw.aiEngine.timeoutSec)
+            ? Math.max(30, Math.min(900, Math.round(raw.aiEngine.timeoutSec)))
+            : defaults.aiEngine.timeoutSec,
+        autoOpenGeneratedNote:
+          typeof raw.aiEngine?.autoOpenGeneratedNote === 'boolean'
+            ? raw.aiEngine.autoOpenGeneratedNote
+            : defaults.aiEngine.autoOpenGeneratedNote,
+        useTranslationApiFallback:
+          typeof raw.aiEngine?.useTranslationApiFallback === 'boolean'
+            ? raw.aiEngine.useTranslationApiFallback
+            : defaults.aiEngine.useTranslationApiFallback,
+        openai: {
+          ...defaults.aiEngine.openai,
+          ...(raw.aiEngine?.openai || {}),
+        },
+        ollama: {
+          ...defaults.aiEngine.ollama,
+          ...(raw.aiEngine?.ollama || {}),
+        },
+      },
+      parser: {
+        ...defaults.parser,
+        ...(raw.parser || {}),
+        accessToken:
+          typeof raw.parser?.accessToken === 'string'
+            ? raw.parser.accessToken
+            : defaults.parser.accessToken,
+      },
+      easyscholar: {
+        secretKey:
+          typeof raw.easyscholar?.secretKey === 'string'
+            ? raw.easyscholar.secretKey
+            : defaults.easyscholar.secretKey,
+      },
+      update: {
+        autoUpdate:
+          typeof raw.update?.autoUpdate === 'boolean'
+            ? raw.update.autoUpdate
+            : defaults.update.autoUpdate,
+        githubProxy:
+          typeof raw.update?.githubProxy === 'string'
+            ? raw.update.githubProxy.trim()
+            : defaults.update.githubProxy,
+        lastCheckedAt:
+          typeof raw.update?.lastCheckedAt === 'string'
+            ? raw.update.lastCheckedAt
+            : undefined,
+      },
+    };
+  }
+
+  private loadReadingState(fallback?: ReadingProgressState): ReadingProgressState {
+    try {
+      if (fs.existsSync(this.readingStatePath)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(this.readingStatePath, 'utf8')
+        ) as ReadingProgressState;
+        if (parsed && typeof parsed === 'object') {
+          return {
+            lastOpenedPaperId:
+              typeof parsed.lastOpenedPaperId === 'string'
+                ? parsed.lastOpenedPaperId
+                : fallback?.lastOpenedPaperId,
+            lastOpenedPage:
+              typeof parsed.lastOpenedPage === 'number' &&
+              Number.isFinite(parsed.lastOpenedPage) &&
+              parsed.lastOpenedPage >= 1
+                ? Math.floor(parsed.lastOpenedPage)
+                : fallback?.lastOpenedPage,
+          };
+        }
+      }
+    } catch {
+      // Ignore corrupt reading-state.json; non-critical volatile UI state
+    }
+    return {
+      lastOpenedPaperId: fallback?.lastOpenedPaperId,
+      lastOpenedPage: fallback?.lastOpenedPage,
+    };
   }
 
   private load(): PluginSettings {
     const defaults = getDefaultSettings();
-    try {
-      if (fs.existsSync(this.configPath)) {
+    let loadedConfig: PluginSettings | null = null;
+    let recoveredFromBackup = false;
+
+    if (fs.existsSync(this.configPath)) {
+      try {
         const raw = JSON.parse(fs.readFileSync(this.configPath, 'utf8'));
-        return {
-          ...defaults,
-          ...raw,
-          vaultPath:
-            process.env.PAPERREAD_VAULT ||
-            (typeof raw.vaultPath === 'string' && raw.vaultPath.trim()
-              ? expandHome(raw.vaultPath.trim())
-              : defaults.vaultPath),
-          translation: {
-            ...defaults.translation,
-            ...(raw.translation || {}),
-            openai: {
-              ...defaults.translation.openai,
-              ...(raw.translation?.openai || {}),
-            },
-            ollama: {
-              ...defaults.translation.ollama,
-              ...(raw.translation?.ollama || {}),
-            },
-          },
-          aiEngine: {
-            ...defaults.aiEngine,
-            ...(raw.aiEngine || {}),
-            provider: normalizeAiEngineProvider(raw.aiEngine?.provider),
-            cliPaths: {
-              ...(raw.aiEngine?.cliPaths || {}),
-            },
-            cliModels: {
-              ...(raw.aiEngine?.cliModels || {}),
-            },
-            timeoutSec:
-              typeof raw.aiEngine?.timeoutSec === 'number' &&
-              Number.isFinite(raw.aiEngine.timeoutSec)
-                ? Math.max(30, Math.min(900, Math.round(raw.aiEngine.timeoutSec)))
-                : defaults.aiEngine.timeoutSec,
-            autoOpenGeneratedNote:
-              typeof raw.aiEngine?.autoOpenGeneratedNote === 'boolean'
-                ? raw.aiEngine.autoOpenGeneratedNote
-                : defaults.aiEngine.autoOpenGeneratedNote,
-            useTranslationApiFallback:
-              typeof raw.aiEngine?.useTranslationApiFallback === 'boolean'
-                ? raw.aiEngine.useTranslationApiFallback
-                : defaults.aiEngine.useTranslationApiFallback,
-            openai: {
-              ...defaults.aiEngine.openai,
-              ...(raw.aiEngine?.openai || {}),
-            },
-            ollama: {
-              ...defaults.aiEngine.ollama,
-              ...(raw.aiEngine?.ollama || {}),
-            },
-          },
-          parser: {
-            ...defaults.parser,
-            ...(raw.parser || {}),
-            accessToken:
-              typeof raw.parser?.accessToken === 'string'
-                ? raw.parser.accessToken
-                : defaults.parser.accessToken,
-          },
-          easyscholar: {
-            secretKey:
-              typeof raw.easyscholar?.secretKey === 'string'
-                ? raw.easyscholar.secretKey
-                : defaults.easyscholar.secretKey,
-          },
-          update: {
-            autoUpdate:
-              typeof raw.update?.autoUpdate === 'boolean'
-                ? raw.update.autoUpdate
-                : defaults.update.autoUpdate,
-            githubProxy:
-              typeof raw.update?.githubProxy === 'string'
-                ? raw.update.githubProxy.trim()
-                : defaults.update.githubProxy,
-            lastCheckedAt:
-              typeof raw.update?.lastCheckedAt === 'string'
-                ? raw.update.lastCheckedAt
-                : undefined,
-          },
-        };
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new Error('config.json root must be a JSON object');
+        }
+        loadedConfig = this.normalizeRawConfig(raw as Record<string, any>, defaults);
+      } catch (err) {
+        // Preserve corrupted config.json before attempting backup recovery so secrets are never silently lost
+        const corruptPath = `${this.configPath}.corrupt.${Date.now()}`;
+        try {
+          fs.copyFileSync(this.configPath, corruptPath);
+          fs.chmodSync(corruptPath, 0o600);
+        } catch {
+          // Best-effort backup of broken file
+        }
+        console.error(
+          `[paper-read] Detected corrupted config.json (saved to ${corruptPath}):`,
+          err instanceof Error ? err.message : String(err)
+        );
+
+        if (fs.existsSync(this.backupPath)) {
+          try {
+            const bakRaw = JSON.parse(fs.readFileSync(this.backupPath, 'utf8'));
+            if (bakRaw && typeof bakRaw === 'object' && !Array.isArray(bakRaw)) {
+              loadedConfig = this.normalizeRawConfig(
+                bakRaw as Record<string, any>,
+                defaults
+              );
+              recoveredFromBackup = true;
+              console.error('[paper-read] Successfully recovered settings from config.json.bak');
+            }
+          } catch {
+            // Both primary and .bak corrupted
+          }
+        }
       }
-    } catch {
-      // Fall back to defaults on corrupted config
     }
-    this.saveToDisk(defaults);
-    return defaults;
+
+    const base = loadedConfig ?? defaults;
+    const reading = this.loadReadingState({
+      lastOpenedPaperId: base.lastOpenedPaperId,
+      lastOpenedPage: base.lastOpenedPage,
+    });
+    const merged: PluginSettings = {
+      ...base,
+      lastOpenedPaperId: reading.lastOpenedPaperId,
+      lastOpenedPage: reading.lastOpenedPage,
+    };
+
+    if (!loadedConfig || recoveredFromBackup) {
+      this.saveConfigToDisk(merged);
+    } else if (!fs.existsSync(this.backupPath)) {
+      // Seed initial .bak from healthy config.json
+      const serialized = this.serializeConfigWithoutVolatileState(merged);
+      writeFileAtomicSync(this.backupPath, serialized, { mode: 0o600 });
+    }
+
+    if (
+      !fs.existsSync(this.readingStatePath) &&
+      (merged.lastOpenedPaperId !== undefined || merged.lastOpenedPage !== undefined)
+    ) {
+      this.saveReadingStateToDisk(merged);
+    }
+
+    return merged;
   }
 
-  private saveToDisk(next: PluginSettings): void {
-    fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
-    fs.writeFileSync(this.configPath, JSON.stringify(next, null, 2), { mode: 0o600 });
+  private serializeConfigWithoutVolatileState(next: PluginSettings): string {
+    const { lastOpenedPaperId: _p, lastOpenedPage: _pg, ...persistentConfig } = next;
+    return JSON.stringify(persistentConfig, null, 2);
+  }
+
+  private saveConfigToDisk(next: PluginSettings): void {
+    const serialized = this.serializeConfigWithoutVolatileState(next);
+    writeFileAtomicSync(this.configPath, serialized, { mode: 0o600 });
+    writeFileAtomicSync(this.backupPath, serialized, { mode: 0o600 });
+  }
+
+  private saveReadingStateToDisk(next: ReadingProgressState): void {
+    const payload: ReadingProgressState = {
+      ...(next.lastOpenedPaperId !== undefined
+        ? { lastOpenedPaperId: next.lastOpenedPaperId }
+        : {}),
+      ...(next.lastOpenedPage !== undefined
+        ? { lastOpenedPage: next.lastOpenedPage }
+        : {}),
+    };
+    writeFileAtomicSync(
+      this.readingStatePath,
+      JSON.stringify(payload, null, 2),
+      { mode: 0o600 }
+    );
   }
 
   get(): PluginSettings {
@@ -608,8 +744,20 @@ export class ConfigStore {
             : cur.update?.lastCheckedAt,
       },
     };
+    const definedKeys = Object.entries(patch).filter(([, v]) => v !== undefined);
+    const isReadingProgressOnly =
+      definedKeys.length > 0 &&
+      definedKeys.every(([k]) => k === 'lastOpenedPaperId' || k === 'lastOpenedPage');
+
     this.settings = next;
-    this.saveToDisk(next);
+    if (isReadingProgressOnly) {
+      this.saveReadingStateToDisk(next);
+    } else {
+      this.saveConfigToDisk(next);
+      if (patch.lastOpenedPaperId !== undefined || patch.lastOpenedPage !== undefined) {
+        this.saveReadingStateToDisk(next);
+      }
+    }
     return next;
   }
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Blocks,
   Check,
@@ -24,22 +24,21 @@ import {
   type CliEngineKind,
   type CliInstallJobStatus,
   type InstallableFontId,
-  type InstallableFontInfo,
   type JournalMetrics,
   type OverlayFontFamily,
-  type PdfPaperTheme,
   type PublicPluginSettings,
   type ThemePreset,
   type TitleDisplayMode,
   type TranslateResult,
-  type TranslationCacheStats,
   type UnifiedCacheOverview,
   type UpdateStatus,
 } from '../../shared/types';
+import { PAPERREAD_VERSION } from '../../shared/version';
 import { clearPdfMemoryCache, getPdfMemoryCacheStats } from '../lib/pdfCache';
 import { clearMemoryThumbCache } from '../lib/pdfThumb';
 import type { PaperReadHostBridge } from '../lib/mcp';
 import { THEME_PRESETS } from '../lib/themes';
+import { useAcademicFonts } from '../lib/useAcademicFonts';
 
 export type SettingsTab = 'general' | 'appearance' | 'ai_engine' | 'translation' | 'services';
 
@@ -50,13 +49,9 @@ interface SettingsModalProps {
   onClose: () => void;
   onSaved: (next: PublicPluginSettings, engineSummary?: AiEngineSummary) => void;
   onThemePresetChange?: (preset: ThemePreset) => void;
-  onPdfPaperThemeChange?: (paperTheme: PdfPaperTheme) => void;
   onOverlayFontFamilyChange?: (family: OverlayFontFamily) => void;
-  onOverlayFontScaleChange?: (scale: number) => void;
-  onOverlayPreserveCitationsChange?: (preserve: boolean) => void;
   onTitleDisplayModeChange?: (mode: TitleDisplayMode) => void;
   onUiFontSizeChange?: (size: number) => void;
-  onTranslationFontSizeChange?: (size: number) => void;
   onUpdateStatusChange?: (status: UpdateStatus) => void;
 }
 
@@ -91,13 +86,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSaved,
   onThemePresetChange,
-  onPdfPaperThemeChange,
   onOverlayFontFamilyChange,
-  onOverlayFontScaleChange,
-  onOverlayPreserveCitationsChange,
   onTitleDisplayModeChange,
   onUiFontSizeChange,
-  onTranslationFontSizeChange,
   onUpdateStatusChange,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -107,47 +98,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     settings.autoTagOnImport !== false
   );
 
-  // Appearance (live preview + immediate persist)
+  // Snapshot initial settings on modal open so clicking Cancel reverts any live-preview mutations
+  const initialSnapshotRef = useRef({
+    themePreset: settings.themePreset || 'default',
+    overlayFontFamily: settings.overlayFontFamily || 'serif',
+    titleDisplayMode: settings.titleDisplayMode || 'original',
+    uiFontSize: settings.uiFontSize ?? 14,
+  });
+
+  // Appearance (live preview; rolled back if user cancels without saving)
   const [themePreset, setThemePreset] = useState<ThemePreset>(
     settings.themePreset || 'default'
-  );
-  const [pdfPaperTheme, setPdfPaperTheme] = useState<PdfPaperTheme>(
-    settings.pdfPaperTheme || 'auto'
   );
   const [overlayFontFamily, setOverlayFontFamily] = useState<OverlayFontFamily>(
     settings.overlayFontFamily || 'serif'
   );
-  const [overlayFontScale, setOverlayFontScale] = useState<number>(
-    settings.overlayFontScale ?? 1.0
-  );
-  const [overlayPreserveCitations, setOverlayPreserveCitations] = useState<boolean>(
-    Boolean(settings.overlayPreserveCitations)
-  );
-  const [installableFonts, setInstallableFonts] = useState<InstallableFontInfo[]>([]);
-  const [installingFontId, setInstallingFontId] = useState<InstallableFontId | null>(null);
   const [fontInstallFeedback, setFontInstallFeedback] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (activeTab !== 'appearance') return;
-    bridge
-      .callTool<{ fonts: InstallableFontInfo[] }>('app_list_fonts', {})
-      .then((res) => {
-        if (Array.isArray(res?.fonts)) setInstallableFonts(res.fonts);
-      })
-      .catch(() => {});
-  }, [activeTab, bridge]);
+  const { installableFonts, installingFontId, installFont } = useAcademicFonts(
+    bridge,
+    activeTab === 'appearance'
+  );
 
   const handleInstallFontInSettings = async (fontId: InstallableFontId) => {
-    if (installingFontId) return;
-    setInstallingFontId(fontId);
     setFontInstallFeedback(null);
     try {
-      const res = await bridge.callTool<{
-        installedPath: string;
-        font: InstallableFontInfo;
-        fonts: InstallableFontInfo[];
-      }>('app_install_font', { font_id: fontId });
-      if (Array.isArray(res?.fonts)) setInstallableFonts(res.fonts);
+      const res = await installFont(fontId);
+      if (!res) return;
       setOverlayFontFamily(fontId);
       onOverlayFontFamilyChange?.(fontId);
       setFontInstallFeedback(
@@ -157,8 +133,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setFontInstallFeedback(
         `安装失败：${err instanceof Error ? err.message : String(err)}`
       );
-    } finally {
-      setInstallingFontId(null);
     }
   };
   const [titleDisplayMode, setTitleDisplayMode] = useState<TitleDisplayMode>(
@@ -166,9 +140,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [uiFontSize, setUiFontSize] = useState<number>(
     settings.uiFontSize ?? 14
-  );
-  const [translationFontSize, setTranslationFontSize] = useState<number>(
-    settings.translationFontSize ?? 14
   );
   const [isDarkMode, setIsDarkMode] = useState<boolean>(
     () => document.documentElement.getAttribute('data-theme') === 'dark'
@@ -267,7 +238,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
-  const [cacheStats, setCacheStats] = useState<TranslationCacheStats | null>(null);
   const [cacheOverview, setCacheOverview] = useState<UnifiedCacheOverview | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
   const [cacheActionMsg, setCacheActionMsg] = useState<string | null>(null);
@@ -281,7 +251,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       );
       if (res?.overview) {
         setCacheOverview(res.overview);
-        setCacheStats(res.overview.translation);
       }
     } catch {
       // ignore
@@ -305,11 +274,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       cancelled = true;
     };
   }, [activeTab, bridge, onUpdateStatusChange]);
-
-  useEffect(() => {
-    if (activeTab !== 'translation') return;
-    void loadUnifiedCacheOverview();
-  }, [activeTab, bridge]);
 
   const refreshCliDetection = async () => {
     setDetectingClis(true);
@@ -513,7 +477,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
       if (res?.overview) {
         setCacheOverview(res.overview);
-        setCacheStats(res.overview.translation);
       }
       const label =
         scope === 'all'
@@ -525,16 +488,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               : '期刊指标缓存';
       const msg = `已清理${label}（${res?.clearedCount ?? 0} 项）`;
       setCacheActionMsg(msg);
-      if (scope === 'translation') setTestResult(msg);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setClearingCache(false);
     }
-  };
-
-  const handleClearTranslationCache = async () => {
-    await handleClearUnifiedCache('translation');
   };
 
   const handleTestTranslate = async () => {
@@ -545,12 +503,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         customPrompt.trim() === DEFAULT_MEDICAL_TRANSLATION_PROMPT.trim()
           ? ''
           : customPrompt.trim();
+      const openaiPatch: Record<string, string> = {
+        baseUrl: openaiBaseUrl,
+        model: openaiModel,
+      };
+      if (clearApiKey) openaiPatch.apiKey = '';
+      else if (openaiApiKey.trim()) openaiPatch.apiKey = openaiApiKey.trim();
+
       await bridge.callTool('app_update_settings', {
         translation: {
           provider,
           targetLang,
           bilibiliModel,
           customPrompt: normalizedPrompt,
+          openai: openaiPatch,
+          ollama: { baseUrl: ollamaBaseUrl, model: ollamaModel },
         },
       });
       const res = await bridge.callTool<TranslateResult>('app_translate', {
@@ -636,13 +603,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         defaultTopic,
         autoTagOnImport,
         themePreset,
-        pdfPaperTheme,
         overlayFontFamily,
-        overlayFontScale,
-        overlayPreserveCitations,
         titleDisplayMode,
         uiFontSize,
-        translationFontSize,
         translation: {
           provider,
           targetLang,
@@ -681,8 +644,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const hasPaddle = Boolean(settings.parser?.hasAccessToken && !clearPaddleToken);
   const hasEasyScholar = Boolean(settings.easyscholar?.hasSecretKey && !clearEasyScholarKey);
 
+  const handleCancel = useCallback(() => {
+    const snap = initialSnapshotRef.current;
+    if (themePreset !== snap.themePreset) {
+      onThemePresetChange?.(snap.themePreset);
+    }
+    if (overlayFontFamily !== snap.overlayFontFamily) {
+      onOverlayFontFamilyChange?.(snap.overlayFontFamily);
+    }
+    if (titleDisplayMode !== snap.titleDisplayMode) {
+      onTitleDisplayModeChange?.(snap.titleDisplayMode);
+    }
+    if (uiFontSize !== snap.uiFontSize) {
+      onUiFontSizeChange?.(snap.uiFontSize);
+    }
+    onClose();
+  }, [
+    themePreset,
+    overlayFontFamily,
+    titleDisplayMode,
+    uiFontSize,
+    onThemePresetChange,
+    onOverlayFontFamilyChange,
+    onTitleDisplayModeChange,
+    onUiFontSizeChange,
+    onClose,
+  ]);
+
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={handleCancel}>
       <div
         className="modal-card"
         style={{ width: 'min(520px, calc(100vw - 24px))' }}
@@ -690,7 +680,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       >
         <div className="modal-header">
           <span>设置</span>
-          <button className="btn btn-ghost btn-icon btn-sm" onClick={onClose}>
+          <button className="btn btn-ghost btn-icon btn-sm" onClick={handleCancel}>
             <X size={15} />
           </button>
         </div>
@@ -776,7 +766,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="settings-card">
                   <div className="settings-card-head">
                     <span>自动更新</span>
-                    <span className="badge">v{updateStatus?.currentVersion || '1.19.0'}</span>
+                    <span className="badge">v{updateStatus?.currentVersion || PAPERREAD_VERSION}</span>
                   </div>
 
                   <div className="settings-switch-row">
@@ -1102,7 +1092,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="settings-card">
                   <div className="settings-card-head">
-                    <span>阅读显示</span>
+                    <span>文库显示与学术字体</span>
                   </div>
 
                   <div className="settings-switch-row">
@@ -1130,108 +1120,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
 
-                  <div className="settings-switch-row">
-                    <span>论文阅读纸面背景</span>
-                    <div className="segmented">
-                      {(
-                        [
-                          ['auto', '跟随主题'],
-                          ['white', '纯净白'],
-                          ['beige', '羊皮米'],
-                          ['green', '护眼绿'],
-                          ['dark', '暗夜'],
-                        ] as const
-                      ).map(([mode, label]) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          className={pdfPaperTheme === mode ? 'active' : ''}
-                          onClick={() => {
-                            setPdfPaperTheme(mode);
-                            onPdfPaperThemeChange?.(mode);
-                          }}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="settings-switch-row">
-                    <span>全文译正文统一字号倍率</span>
-                    <div className="font-size-stepper">
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        disabled={overlayFontScale <= 0.75}
-                        onClick={() => {
-                          const next = Number(
-                            Math.max(0.75, overlayFontScale - 0.05).toFixed(2)
-                          );
-                          setOverlayFontScale(next);
-                          onOverlayFontScaleChange?.(next);
-                        }}
-                      >
-                        A-
-                      </button>
-                      <span className="font-size-stepper-val">
-                        {Math.round(overlayFontScale * 100)}%
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        disabled={overlayFontScale >= 1.3}
-                        onClick={() => {
-                          const next = Number(
-                            Math.min(1.3, overlayFontScale + 0.05).toFixed(2)
-                          );
-                          setOverlayFontScale(next);
-                          onOverlayFontScaleChange?.(next);
-                        }}
-                      >
-                        A+
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="settings-switch-row">
-                    <span>全文译保留数字引用编号（如 [1]）</span>
-                    <ToggleSwitch
-                      checked={overlayPreserveCitations}
-                      ariaLabel="全文译保留数字引用编号"
-                      onChange={(next) => {
-                        setOverlayPreserveCitations(next);
-                        onOverlayPreserveCitationsChange?.(next);
-                      }}
-                    />
-                  </div>
-
-                  <div className="settings-switch-row">
-                    <span>全文译阅读字体</span>
-                    <select
-                      className="select"
-                      style={{ width: 'auto', minWidth: 165 }}
-                      value={overlayFontFamily}
-                      onChange={(e) => {
-                        const next = e.target.value as OverlayFontFamily;
-                        setOverlayFontFamily(next);
-                        onOverlayFontFamilyChange?.(next);
-                      }}
-                    >
-                      <option value="serif">学术衬线（Agentero 默认）</option>
-                      <option value="sans">系统黑体（苹方 / 微软雅黑）</option>
-                      <option value="kaiti">书卷楷体（Kaiti / KaiTi）</option>
-                      <option value="fangsong">公文仿宋（STFangsong）</option>
-                      <option value="lxgw">霞鹜文楷 Lite（开源推荐）</option>
-                      <option value="source-serif">思源宋体 SC（开源期刊）</option>
-                      <option value="source-sans">思源黑体 SC（开源无衬线）</option>
-                    </select>
-                  </div>
-
                   {installableFonts.length > 0 && (
                     <div className="settings-font-installer-box">
                       <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                        一键安装精选开源学术字体（下载至本机系统字体目录，自动复用 GitHub 代理）
+                        精选开源学术字体（下载至本机系统字体目录，自动复用 GitHub 代理）
                       </div>
                       <div className="cache-overview-list" style={{ marginTop: 4 }}>
                         {installableFonts.map((f) => (
@@ -1297,33 +1189,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   )}
 
-                  <div className="settings-switch-row">
-                    <span>底部精读译文字号</span>
-                    <div className="font-size-stepper">
-                      <button
-                        type="button"
-                        disabled={translationFontSize <= 12}
-                        onClick={() => {
-                          const next = Math.max(12, translationFontSize - 1);
-                          setTranslationFontSize(next);
-                          onTranslationFontSizeChange?.(next);
-                        }}
-                      >
-                        A-
-                      </button>
-                      <span>{translationFontSize}px</span>
-                      <button
-                        type="button"
-                        disabled={translationFontSize >= 22}
-                        onClick={() => {
-                          const next = Math.min(22, translationFontSize + 1);
-                          setTranslationFontSize(next);
-                          onTranslationFontSizeChange?.(next);
-                        }}
-                      >
-                        A+
-                      </button>
-                    </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-3)', lineHeight: 1.5 }}>
+                    阅读纸面背景色、全文译字号倍率、引用编号 [1] 开关与底部精读译文字号，可在阅读器顶栏「Aa」排版菜单中实时调节。
                   </div>
                 </div>
               </>
@@ -1496,92 +1363,119 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         />
                       </div>
 
-                      <div className="form-grid-2">
-                        <div>
-                          <label className="field-label">超时（秒）</label>
-                          <input
-                            className="input"
-                            type="number"
-                            min={30}
-                            max={900}
-                            value={aiTimeoutSec}
-                            onChange={(e) =>
-                              setAiTimeoutSec(
-                                Math.max(30, Math.min(900, Number(e.target.value) || 240))
-                              )
-                            }
-                          />
-                        </div>
-                        <div>
-                          <label className="field-label">OpenAI 推理模型</label>
-                          <input
-                            className="input"
-                            value={aiOpenaiModel}
-                            onChange={(e) => setAiOpenaiModel(e.target.value)}
-                            placeholder="gpt-4o"
-                          />
-                        </div>
+                      <div>
+                        <label className="field-label">执行超时（秒）</label>
+                        <input
+                          className="input"
+                          type="number"
+                          min={30}
+                          max={900}
+                          style={{ maxWidth: 160 }}
+                          value={aiTimeoutSec}
+                          onChange={(e) =>
+                            setAiTimeoutSec(
+                              Math.max(30, Math.min(900, Number(e.target.value) || 240))
+                            )
+                          }
+                        />
                       </div>
 
-                      <div className="form-grid-2">
-                        <div>
-                          <label className="field-label">OpenAI Base URL</label>
-                          <input
-                            className="input"
-                            value={aiOpenaiBaseUrl}
-                            onChange={(e) => setAiOpenaiBaseUrl(e.target.value)}
-                            placeholder="https://api.openai.com/v1"
-                          />
+                      {useTranslationApiFallback ? (
+                        <div
+                          className="settings-switch-row"
+                          style={{
+                            fontSize: 11.5,
+                            color: 'var(--text-3)',
+                            background: 'var(--bg-2)',
+                            padding: '6px 9px',
+                            borderRadius: 6,
+                          }}
+                        >
+                          <span>
+                            已自动复用「翻译」页的 OpenAI / Ollama 接口；如需为对话与技能单独指定不同接口，请关闭上方复用开关。
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ flexShrink: 0 }}
+                            onClick={() => setActiveTab('translation')}
+                          >
+                            前往翻译页 →
+                          </button>
                         </div>
-                        <div>
-                          <label className="field-label">OpenAI API Key</label>
-                          <input
-                            className="input"
-                            type="password"
-                            value={aiOpenaiApiKey}
-                            onChange={(e) => {
-                              setAiOpenaiApiKey(e.target.value);
-                              setClearAiOpenaiKey(false);
-                            }}
-                            placeholder={
-                              settings.aiEngine?.openai?.hasApiKey
-                                ? settings.aiEngine.openai.apiKeyMasked
-                                : 'sk-...'
-                            }
-                          />
-                        </div>
-                      </div>
+                      ) : (
+                        <>
+                          <div className="form-grid-2">
+                            <div>
+                              <label className="field-label">OpenAI Base URL</label>
+                              <input
+                                className="input"
+                                value={aiOpenaiBaseUrl}
+                                onChange={(e) => setAiOpenaiBaseUrl(e.target.value)}
+                                placeholder="https://api.openai.com/v1"
+                              />
+                            </div>
+                            <div>
+                              <label className="field-label">OpenAI 推理模型</label>
+                              <input
+                                className="input"
+                                value={aiOpenaiModel}
+                                onChange={(e) => setAiOpenaiModel(e.target.value)}
+                                placeholder="gpt-4o"
+                              />
+                            </div>
+                          </div>
 
-                      {settings.aiEngine?.openai?.hasApiKey && (
-                        <div className="settings-switch-row">
-                          <span style={{ color: 'var(--text-2)' }}>清除引擎 API Key</span>
-                          <ToggleSwitch
-                            checked={clearAiOpenaiKey}
-                            onChange={setClearAiOpenaiKey}
-                          />
-                        </div>
+                          <div>
+                            <label className="field-label">OpenAI API Key</label>
+                            <input
+                              className="input"
+                              type="password"
+                              value={aiOpenaiApiKey}
+                              onChange={(e) => {
+                                setAiOpenaiApiKey(e.target.value);
+                                setClearAiOpenaiKey(false);
+                              }}
+                              placeholder={
+                                settings.aiEngine?.openai?.hasApiKey
+                                  ? settings.aiEngine.openai.apiKeyMasked
+                                  : 'sk-...'
+                              }
+                            />
+                          </div>
+
+                          {settings.aiEngine?.openai?.hasApiKey && (
+                            <div className="settings-switch-row">
+                              <span style={{ color: 'var(--text-2)' }}>清除引擎 API Key</span>
+                              <ToggleSwitch
+                                checked={clearAiOpenaiKey}
+                                onChange={setClearAiOpenaiKey}
+                              />
+                            </div>
+                          )}
+
+                          <div className="form-grid-2">
+                            <div>
+                              <label className="field-label">Ollama URL</label>
+                              <input
+                                className="input"
+                                value={aiOllamaBaseUrl}
+                                onChange={(e) => setAiOllamaBaseUrl(e.target.value)}
+                                placeholder="http://127.0.0.1:11434"
+                              />
+                            </div>
+                            <div>
+                              <label className="field-label">Ollama 模型</label>
+                              <input
+                                className="input"
+                                value={aiOllamaModel}
+                                onChange={(e) => setAiOllamaModel(e.target.value)}
+                                placeholder="qwen2.5:14b"
+                              />
+                            </div>
+                          </div>
+                        </>
                       )}
-
-                      <div className="form-grid-2">
-                        <div>
-                          <label className="field-label">Ollama URL</label>
-                          <input
-                            className="input"
-                            value={aiOllamaBaseUrl}
-                            onChange={(e) => setAiOllamaBaseUrl(e.target.value)}
-                            placeholder="http://127.0.0.1:11434"
-                          />
-                        </div>
-                        <div>
-                          <label className="field-label">Ollama 模型</label>
-                          <input
-                            className="input"
-                            value={aiOllamaModel}
-                            onChange={(e) => setAiOllamaModel(e.target.value)}
-                            placeholder="qwen2.5:14b"
-                          />
-                        </div>
-                      </div>
 
                       {(engineSummary?.detectedClis || []).map((cli) => (
                         <div key={cli.kind} className="form-grid-2">
@@ -1784,28 +1678,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span style={{ fontSize: 11.5, color: 'var(--text-2)' }}>{testResult}</span>
                     )}
                   </div>
-                </div>
-
-                <div className="settings-card">
-                  <div className="settings-switch-row">
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 12 }}>本地译文缓存</div>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-                        {cacheStats
-                          ? `${cacheStats.count} / ${cacheStats.maxEntries} 条 · ${(
-                              cacheStats.approxBytes / 1024
-                            ).toFixed(1)} KB · 命中 ${cacheStats.totalHits} 次`
-                          : '读取中...'}
-                      </div>
-                    </div>
+                  <div
+                    className="settings-switch-row"
+                    style={{
+                      paddingTop: 6,
+                      borderTop: '1px solid var(--border-2)',
+                      fontSize: 11.5,
+                      color: 'var(--text-3)',
+                    }}
+                  >
+                    <span>译文缓存与单篇持久化全文译已归入统一管理</span>
                     <button
                       type="button"
-                      className="btn btn-sm"
-                      disabled={clearingCache || !cacheStats || cacheStats.count === 0}
-                      onClick={handleClearTranslationCache}
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setActiveTab('general')}
                     >
-                      {clearingCache ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
-                      清空
+                      前往统一缓存管理 →
                     </button>
                   </div>
                 </div>
@@ -1959,7 +1847,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           <div className="modal-footer">
-            <button type="button" className="btn" onClick={onClose}>
+            <button type="button" className="btn" onClick={handleCancel}>
               取消
             </button>
             <button type="submit" className="btn btn-primary" disabled={saving}>

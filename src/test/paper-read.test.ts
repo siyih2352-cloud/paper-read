@@ -11,13 +11,20 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { VaultEngine } from '../server/vault.js';
 import { APP_MIME_TYPE, APP_URI } from '../server/index.js';
-import { detectIdFromFilename, extractPdfFromBuffer } from '../server/pdf-extract.js';
+import {
+  detectIdFromFilename,
+  extractPdfFromBuffer,
+  extractPdfPageDimensions,
+} from '../server/pdf-extract.js';
 import {
   TranslationCache,
+  buildOverlaySettingsFingerprint,
   buildTranslationCacheKey,
+  doesOverlayFingerprintMatch,
 } from '../server/translation-cache.js';
 import {
   maskOverlayProtectedTokens,
+  normalizeOpenAiChatEndpoint,
   restoreOverlayProtectedTokens,
   translateOverlayText,
 } from '../server/translator.js';
@@ -26,7 +33,7 @@ import {
   getUnifiedCacheOverview,
   pruneThumbnailCache,
 } from '../server/cache-manager.js';
-import { parseEasyScholarResponse } from '../server/easyscholar.js';
+import { EasyScholarClient, parseEasyScholarResponse } from '../server/easyscholar.js';
 import { ConfigStore } from '../server/config.js';
 import {
   PluginUpdater,
@@ -47,6 +54,11 @@ import {
   normalizeNoteKind,
 } from '../shared/skills.js';
 import { renderLatexToMathML } from '../shared/latex.js';
+import {
+  isSafeImageUrl,
+  isSafeLinkUrl,
+  sanitizeRenderedHtml,
+} from '../shared/html-sanitize.js';
 import {
   stripAnsi,
   summarizeAiEngine,
@@ -92,6 +104,38 @@ import {
   isValidFontBinary,
   listInstallableFonts,
 } from '../server/font-manager.js';
+import { PAPERREAD_VERSION } from '../shared/version.js';
+
+async function uploadPdfChunkedInTest(
+  client: Client,
+  params: { filename: string; pdfBuf: Buffer; topic?: string }
+): Promise<{ paper: { paperId: string } }> {
+  const start = await client.callTool({
+    name: 'app_upload_pdf_start',
+    arguments: {
+      filename: params.filename,
+      total_bytes: params.pdfBuf.byteLength,
+      total_chunks: 1,
+    },
+  });
+  const uploadId = (start.structuredContent as { upload_id: string }).upload_id;
+  await client.callTool({
+    name: 'app_upload_pdf_chunk',
+    arguments: {
+      upload_id: uploadId,
+      chunk_index: 0,
+      data_base64: params.pdfBuf.toString('base64'),
+    },
+  });
+  const fin = await client.callTool({
+    name: 'app_upload_pdf_finish',
+    arguments: {
+      upload_id: uploadId,
+      ...(params.topic ? { topic: params.topic } : {}),
+    },
+  });
+  return fin.structuredContent as { paper: { paperId: string } };
+}
 
 function createSampleTwoPagePdf(
   page1Content: string,
@@ -804,7 +848,7 @@ test('Live MCP Server over stdio: chunked PDF upload, dedup conflict, trash/rest
 
     // Verify v1.4/v1.5 Bilibili Index-Translate & translationFontSize settings roundtrip
     const initialSettingsRes = await client.callTool({
-      name: 'app_get_settings',
+      name: 'app_get_bootstrap',
       arguments: {},
     });
     const initialSettings = (
@@ -841,20 +885,22 @@ test('Live MCP Server over stdio: chunked PDF upload, dedup conflict, trash/rest
     assert.equal(updatedSettings.translation.bilibiliModel, 'Index-Translate-2B');
     assert.equal(updatedSettings.translationFontSize, 17);
 
-    // Verify v1.7 translation cache MCP tools
+    // Verify unified translation cache overview & clear MCP tools
     const cacheStatsRes = await client.callTool({
-      name: 'app_get_translation_cache_stats',
+      name: 'app_get_cache_overview',
       arguments: {},
     });
     const cacheStats = (
-      cacheStatsRes.structuredContent as { stats: { count: number; maxEntries: number } }
-    ).stats;
+      cacheStatsRes.structuredContent as {
+        overview: { translation: { count: number; maxEntries: number } };
+      }
+    ).overview.translation;
     assert.equal(cacheStats.count, 0);
     assert.equal(cacheStats.maxEntries, 5000);
 
     const clearRes = await client.callTool({
-      name: 'app_clear_translation_cache',
-      arguments: {},
+      name: 'app_clear_cache',
+      arguments: { scope: 'translation' },
     });
     assert.equal(
       (clearRes.structuredContent as { clearedCount: number }).clearedCount,
@@ -1095,7 +1141,11 @@ test('PluginUpdater: semver, checksum verification, atomic tarball install, and 
     assert.equal(updater.getStatus().canSelfUpdate, true);
     assert.equal(updater.getStatus().currentVersion, '1.8.0');
 
-    // 1. Tampered SHA-256 must abort BEFORE modifying installed files
+    // 1. Missing/empty or tampered SHA-256 must fail-closed BEFORE modifying installed files
+    assert.throws(
+      () => updater.installFromTarballBuffer(tarBuf, ''),
+      /SHA-256/
+    );
     assert.throws(
       () => updater.installFromTarballBuffer(tarBuf, '0'.repeat(64)),
       /SHA-256/
@@ -1105,9 +1155,10 @@ test('PluginUpdater: semver, checksum verification, atomic tarball install, and 
       '1.8.0'
     );
 
-    // 1b. Bundle missing zod must abort BEFORE modifying installed files or lock
+    // 1b. Bundle missing zod (even with valid SHA-256) must abort BEFORE modifying installed files or lock
+    const brokenSha = crypto.createHash('sha256').update(brokenTarBuf).digest('hex');
     assert.throws(
-      () => updater.installFromTarballBuffer(brokenTarBuf),
+      () => updater.installFromTarballBuffer(brokenTarBuf, brokenSha),
       /zod\/package\.json/
     );
     assert.equal(
@@ -1776,7 +1827,7 @@ test('v1.16.0 UI preferences (uiFontSize, libraryViewMode) & disk-cached PDF thu
     await client.connect(transport);
 
     // 1. Default settings check
-    const initRes = await client.callTool({ name: 'app_get_settings', arguments: {} });
+    const initRes = await client.callTool({ name: 'app_get_bootstrap', arguments: {} });
     const initSettings = (
       initRes.structuredContent as {
         settings: { uiFontSize: number; libraryViewMode: string };
@@ -1803,17 +1854,12 @@ test('v1.16.0 UI preferences (uiFontSize, libraryViewMode) & disk-cached PDF thu
       'Thumb Cover Test Paper',
       'Second page'
     );
-    const upRes = await client.callTool({
-      name: 'app_upload_pdf',
-      arguments: {
-        filename: 'thumb-test.pdf',
-        pdf_base64: pdfBuf.toString('base64'),
-        topic: 'group-meeting',
-      },
+    const upRes = await uploadPdfChunkedInTest(client, {
+      filename: 'thumb-test.pdf',
+      pdfBuf,
+      topic: 'group-meeting',
     });
-    const paperId = (
-      upRes.structuredContent as { paper: { paperId: string } }
-    ).paper.paperId;
+    const paperId = upRes.paper.paperId;
 
     // Initially no cached thumbnail
     const emptyThumb = await client.callTool({
@@ -2006,17 +2052,12 @@ test('v1.17.0: lean open_paper trajectory, read_paper_pages cap/dedup & persiste
       `Page Two Results ${'quantification-metric-'.repeat(45)}`,
       { customStream1: makeLines('PageOne') }
     );
-    const upRes = await client.callTool({
-      name: 'app_upload_pdf',
-      arguments: {
-        filename: 'chat-test.pdf',
-        pdf_base64: pdfBuf.toString('base64'),
-        topic: 'ai-chat',
-      },
+    const upRes = await uploadPdfChunkedInTest(client, {
+      filename: 'chat-test.pdf',
+      pdfBuf,
+      topic: 'ai-chat',
     });
-    const paperId = (
-      upRes.structuredContent as { paper: { paperId: string } }
-    ).paper.paperId;
+    const paperId = upRes.paper.paperId;
 
     // 2. Verify open_paper_library & open_paper_reader return ultra-lean structuredContent (no full papers/skills dump)
     const libRes = await client.callTool({
@@ -2599,17 +2640,12 @@ test('Full-text PDF overlay MCP E2E: batch translation, local->paddle zero-API-c
       'Chemerin-CMKLR1 axis in Kawasaki disease',
       'Kynurenine pathway under pressure overload'
     );
-    const upRes = await client.callTool({
-      name: 'app_upload_pdf',
-      arguments: {
-        filename: 'kd-overlay.pdf',
-        pdf_base64: pdfBuf.toString('base64'),
-        topic: 'cardiology',
-      },
+    const upRes = await uploadPdfChunkedInTest(client, {
+      filename: 'kd-overlay.pdf',
+      pdfBuf,
+      topic: 'cardiology',
     });
-    const paperId = (
-      upRes.structuredContent as { paper: { paperId: string } }
-    ).paper.paperId;
+    const paperId = upRes.paper.paperId;
 
     const titleText =
       'Chemerin-CMKLR1 Signaling Drives Coronary Artery Aneurysm Remodeling';
@@ -3397,6 +3433,712 @@ test('Academic font installer & overlay typography config persistence', async ()
     assert.equal(installed.font.installed, true);
     assert.equal(fs.existsSync(installed.installedPath), true);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Batch 1 safety & persistence: .dev-install protection, config.json .bak recovery, reading-state isolation, chat migration/merge & per-paper mutex', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  try {
+    // 1. .dev-install marker disables canSelfUpdate so local deployments are never overwritten
+    const devPluginDir = path.join(root, 'dev-plugin');
+    fs.mkdirSync(devPluginDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(devPluginDir, 'plugin.json'),
+      JSON.stringify({ name: 'paper-read', version: '1.21.0' })
+    );
+    fs.writeFileSync(path.join(devPluginDir, 'mcp_config.json'), '{}');
+    fs.writeFileSync(path.join(devPluginDir, '.dev-install'), '{"dev":true}');
+    const cfg = new ConfigStore(dataDir);
+    const devUpdater = new PluginUpdater(cfg, { pluginRoot: devPluginDir });
+    assert.equal(devUpdater.getStatus().canSelfUpdate, false);
+
+    // 2. ConfigStore atomic write + .bak recovery on truncated config.json + reading-state.json isolation
+    cfg.update({
+      vaultPath,
+      parser: { accessToken: 'secret-paddle-token-123456' },
+      easyscholar: { secretKey: 'secret-es-key-789012' },
+      translation: {
+        openai: { apiKey: 'sk-openai-secret-abcdef' },
+      },
+    });
+    const configPath = path.join(dataDir, 'config.json');
+    const bakPath = path.join(dataDir, 'config.json.bak');
+    assert.equal(fs.existsSync(bakPath), true);
+
+    // High-frequency reading page turns only update reading-state.json without rewriting config.json
+    const beforeSnapshot = fs.readFileSync(configPath, 'utf8');
+    cfg.update({ lastOpenedPaperId: 'papers/cardio/demo', lastOpenedPage: 12 });
+    const afterSnapshot = fs.readFileSync(configPath, 'utf8');
+    assert.equal(afterSnapshot, beforeSnapshot);
+    assert.equal(fs.existsSync(path.join(dataDir, 'reading-state.json')), true);
+
+    // Simulate power-loss truncation of config.json -> must preserve .corrupt.* and recover secrets from .bak
+    fs.writeFileSync(configPath, '{"vaultPath": "/broken-half-json', 'utf8');
+    const recoveredCfg = new ConfigStore(dataDir);
+    assert.equal(recoveredCfg.get().vaultPath, path.resolve(vaultPath));
+    assert.equal(recoveredCfg.get().parser.accessToken, 'secret-paddle-token-123456');
+    assert.equal(recoveredCfg.get().easyscholar.secretKey, 'secret-es-key-789012');
+    assert.equal(recoveredCfg.get().translation.openai.apiKey, 'sk-openai-secret-abcdef');
+    assert.equal(recoveredCfg.getPublic().lastOpenedPaperId, 'papers/cardio/demo');
+    assert.equal(recoveredCfg.getPublic().lastOpenedPage, 12);
+    assert.equal(
+      fs.readdirSync(dataDir).some((f) => f.startsWith('config.json.corrupt.')),
+      true
+    );
+
+    // 3. Per-paper chat migration across movePaper / renameFolder / mergePapers / purgeTrash + clear-during-completion guard
+    const engine = new VaultEngine(dataDir, vaultPath);
+    const chatStore = engine.getChatStore();
+    const pdf1 = createSampleTwoPagePdf(
+      'Coronary Artery Aneurysm Mechanisms and Spatial Transcriptomics',
+      'Endothelial shear stress remodeling on page two.',
+      { padBytes: 18_000 }
+    );
+    const pdf2 = createSampleTwoPagePdf(
+      'Coronary Artery Aneurysm Mechanisms and Spatial Transcriptomics',
+      'Duplicate copy in another folder.',
+      { padBytes: 18_000 }
+    );
+
+    const imp1 = await engine.importPaper({
+      uploadedPdfBuffer: pdf1,
+      uploadedFilename: 'caa-spatial-1.pdf',
+      topic: 'inbox',
+    });
+    const imp2 = await engine.importPaper({
+      uploadedPdfBuffer: pdf2,
+      uploadedFilename: 'caa-spatial-2.pdf',
+      topic: 'dup-folder',
+      onDuplicate: 'force_new',
+    });
+    assert.ok(imp1.paper && imp2.paper);
+
+    chatStore.saveThread({
+      paperId: imp1.paper.paperId,
+      updatedAt: '2026-12-30T10:00:00.000Z',
+      messages: [
+        {
+          id: 'm1-u',
+          role: 'user',
+          content: '这篇论文的样本量是多少？',
+          createdAt: '2026-12-30T10:00:00.000Z',
+        },
+        {
+          id: 'm1-a',
+          role: 'assistant',
+          content: '共纳入 42 例患者。',
+          createdAt: '2026-12-30T10:00:02.000Z',
+        },
+      ],
+    });
+    chatStore.saveThread({
+      paperId: imp2.paper.paperId,
+      updatedAt: '2026-12-30T11:00:00.000Z',
+      messages: [
+        {
+          id: 'm2-u',
+          role: 'user',
+          content: '动物模型是什么？',
+          createdAt: '2026-12-30T11:00:00.000Z',
+        },
+      ],
+    });
+
+    // Move paper 1 into folder 'cardio' -> chat must follow new paperId
+    const moved1 = await engine.updatePaperMetadata({
+      paperId: imp1.paper.paperId,
+      topic: 'cardio',
+    });
+    assert.equal(moved1.topic, 'cardio');
+    assert.equal(chatStore.getThread(moved1.paperId).messages.length, 2);
+
+    // Rename folder 'cardio' -> 'coronary' -> chat must follow renamed folder paperId
+    await engine.renameFolder('cardio', 'coronary');
+    const renamedId1 = moved1.paperId.replace(/^papers\/cardio\//, 'papers/coronary/');
+    assert.equal(chatStore.getThread(renamedId1).messages.length, 2);
+
+    // Merge duplicate paper 2 into paper 1 -> chat threads merge cleanly (2 + 1 = 3 messages)
+    const mergeRes = await engine.mergePapers(renamedId1, [imp2.paper.paperId]);
+    assert.equal(chatStore.getThread(mergeRes.mergedPaper.paperId).messages.length, 3);
+
+    // Concurrent metadata updates + user note append on the same paper must never overwrite each other
+    await Promise.all([
+      engine.updatePaperMetadata({
+        paperId: renamedId1,
+        titleZh: '冠状动脉瘤机制与空间转录组学',
+      }),
+      engine.updatePaperMetadata({
+        paperId: renamedId1,
+        tags: ['coronary-aneurysm', 'spatial-omics'],
+      }),
+      engine.updateNote({
+        paperId: renamedId1,
+        mode: 'append',
+        content: '用户随手记下的关键临床发现。',
+      }),
+    ]);
+    const afterConcurrent = engine.getPaper(renamedId1)!;
+    assert.equal(afterConcurrent.titleZh, '冠状动脉瘤机制与空间转录组学');
+    assert.deepEqual(afterConcurrent.tags, ['coronary-aneurysm', 'spatial-omics']);
+    assert.ok(
+      engine.readNote({ paperId: renamedId1 }).content.includes('用户随手记下的关键临床发现。')
+    );
+
+    // Clear-during-completion guard: stale pre-clear epoch must not resurrect cleared messages
+    const epochBeforeClear = chatStore.getEpoch(renamedId1);
+    chatStore.clearThread(renamedId1);
+    assert.equal(chatStore.getThread(renamedId1).messages.length, 0);
+    const staleAppend = await chatStore.appendMessagesIfEpochMatches(
+      renamedId1,
+      epochBeforeClear,
+      [
+        {
+          id: 'stale-u',
+          role: 'user',
+          content: '旧会话请求',
+          createdAt: '2026-12-30T12:00:00.000Z',
+        },
+      ]
+    );
+    assert.equal(staleAppend.appended, false);
+    assert.equal(chatStore.getThread(renamedId1).messages.length, 0);
+
+    // Trash & purge cleans up orphan chat files
+    chatStore.saveThread({
+      paperId: renamedId1,
+      updatedAt: '2026-12-30T12:05:00.000Z',
+      messages: [
+        {
+          id: 'fresh-u',
+          role: 'user',
+          content: '新会话消息',
+          createdAt: '2026-12-30T12:05:00.000Z',
+        },
+      ],
+    });
+    const trashed = engine.trashPaper(renamedId1, 'cleanup test');
+    engine.purgeTrash(trashed.trashId);
+    assert.equal(chatStore.getThread(renamedId1).messages.length, 0);
+    engine.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Batch 2 HTML XSS sanitizer: strips scripts/events/javascript: while preserving MathML, wikilinks, jump chips & ML tokens', () => {
+  // 1. Neutralizes script, svg, iframe, input, event handlers, and obfuscated javascript: URLs
+  const malicious = [
+    '<p>Hello</p>',
+    '<script>window.fetch("http://evil")</script>',
+    '<img src="x.png" onerror="alert(1)" onload="evil()" alt="fig">',
+    '<a href="javascript:alert(1)">bad1</a>',
+    '<a href="&#106;avascript:alert(2)">bad2</a>',
+    '<a href="java\nscript:alert(3)">bad3</a>',
+    '<a href="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==">bad4</a>',
+    '<svg onload="alert(4)"><circle r="5"/></svg>',
+    '<iframe src="https://evil.example">inside</iframe>',
+    '<input type="text" autofocus onfocus="alert(5)">',
+    '<img src="data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+">',
+  ].join('');
+  const cleaned = sanitizeRenderedHtml(malicious);
+
+  assert.equal(cleaned.includes('<script'), false);
+  assert.equal(cleaned.includes('evil'), false);
+  assert.equal(cleaned.includes('onerror'), false);
+  assert.equal(cleaned.includes('onload'), false);
+  assert.equal(cleaned.includes('onfocus'), false);
+  assert.equal(cleaned.includes('javascript:'), false);
+  assert.equal(cleaned.includes('<svg'), false);
+  assert.equal(cleaned.includes('<iframe'), false);
+  assert.equal(cleaned.includes('<input'), false);
+  assert.equal(cleaned.includes('image/svg+xml'), false);
+  assert.ok(cleaned.includes('<img src="x.png" alt="fig">'));
+
+  // 2. Preserves MathML formulas, PaperRead jump/wikilink/region attributes & rich-editor data-math-raw
+  const mathHtml = renderLatexToMathML('\\frac{\\alpha + \\beta}{\\sqrt{n}} \\le 1', true);
+  const richSample = [
+    `<div class="rich-math-block" contenteditable="false" data-math-raw="$$a > b$$" onclick="alert(1)">${mathHtml}</div>`,
+    '<a href="#jump" class="page-cite-chip" data-jump-page="3" data-jump-paper="papers/llm/attn">p.3</a>',
+    '<a href="#wikilink" class="wikilink-chip" data-wikilink-raw="attn|Attention" data-wikilink-type="paper" data-wikilink-target="papers/llm/attn">Attention</a>',
+    '<figure class="pr-region-figure" data-region-paper="papers/llm/attn" data-region-id="p2-fig-1"><img data-md-src="paperread://region?id=p2-fig-1" class="pr-region-img" data-region-paper="papers/llm/attn" data-region-id="p2-fig-1" alt="Figure 1"><figcaption>Figure 1</figcaption></figure>',
+    '<p>Decoder prepends <bos> and <eos> tokens when p < 0.05.</p>',
+  ].join('');
+  const cleanRich = sanitizeRenderedHtml(richSample);
+
+  assert.equal(cleanRich.includes('onclick'), false);
+  assert.ok(cleanRich.includes('<math xmlns="http://www.w3.org/1998/Math/MathML" display="block">'));
+  assert.ok(cleanRich.includes('<mfrac>'));
+  assert.ok(cleanRich.includes('data-math-raw="$$a &gt; b$$"'));
+  assert.ok(cleanRich.includes('data-jump-page="3"'));
+  assert.ok(cleanRich.includes('data-jump-paper="papers/llm/attn"'));
+  assert.ok(cleanRich.includes('data-wikilink-raw="attn|Attention"'));
+  assert.ok(cleanRich.includes('data-region-id="p2-fig-1"'));
+  assert.ok(cleanRich.includes('data-md-src="paperread://region?id=p2-fig-1"'));
+  // Unknown ML pseudo-tags <bos> / <eos> and bare `<` are preserved visibly as escaped text
+  assert.ok(cleanRich.includes('&lt;bos&gt;'));
+  assert.ok(cleanRich.includes('&lt;eos&gt;'));
+  assert.ok(cleanRich.includes('p &lt; 0.05'));
+
+  assert.equal(isSafeLinkUrl('https://arxiv.org/abs/1706.03762'), true);
+  assert.equal(isSafeLinkUrl('paperread://jump?page=5'), true);
+  assert.equal(isSafeLinkUrl('javascript:void(0)'), false);
+  assert.equal(isSafeImageUrl('data:image/png;base64,iVBORw0KGgo='), true);
+  assert.equal(isSafeImageUrl('data:image/svg+xml;base64,PHN2Zz4='), false);
+});
+
+test('Batch 3 skill prompt grillEnabled adaptation: grillEnabled=false skips interview directive while preserving user focus', () => {
+  const baseSkill = RESEARCH_SKILLS[0];
+  const promptWithGrill = buildSkillPrompt({
+    skill: { ...baseSkill, grillEnabled: true },
+    papers: [],
+    userInput: '重点检查样本量与统计功效',
+  });
+  assert.ok(promptWithGrill.includes('Pre-generation `/grill-me` interview'));
+  assert.ok(promptWithGrill.includes('重点检查样本量与统计功效'));
+
+  const promptDirect = buildSkillPrompt({
+    skill: { ...baseSkill, grillEnabled: false },
+    papers: [],
+    userInput: '直接输出方法学审查表',
+  });
+  assert.ok(promptDirect.includes('Direct Execution (`grill_enabled: false`)'));
+  assert.equal(promptDirect.includes('Pre-generation `/grill-me` interview'), false);
+  assert.ok(promptDirect.includes('直接输出方法学审查表'));
+});
+
+test('Batch 4 translation fingerprint, token restoration, OpenAI endpoint normalizer, EasyScholar SQLite cache & PDF replace invalidation', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  try {
+    // 1. Broadened protected token restoration (《C0》, <C0>, [C0], 【M0】, ⟪ C0 ⟫)
+    const masked = maskOverlayProtectedTokens(
+      'Expression of $IL-1\\beta$ increased significantly [12, 15] and [18-20].'
+    );
+    assert.equal(masked.tokens.length, 3);
+    const mutatedByLlm =
+      '【M0】的表达水平显著升高《C1》以及 < C2 >。';
+    const restored = restoreOverlayProtectedTokens(mutatedByLlm, masked.tokens);
+    assert.equal(
+      restored,
+      '$IL-1\\beta$的表达水平显著升高[12, 15]以及 [18-20]。'
+    );
+
+    // 2. OpenAI endpoint URL deduplication (works identically for Translation & AI Engine)
+    assert.equal(
+      normalizeOpenAiChatEndpoint('https://api.deepseek.com/v1/'),
+      'https://api.deepseek.com/v1/chat/completions'
+    );
+    assert.equal(
+      normalizeOpenAiChatEndpoint('https://api.siliconflow.cn/v1/chat/completions'),
+      'https://api.siliconflow.cn/v1/chat/completions'
+    );
+    assert.equal(
+      normalizeOpenAiChatEndpoint('https://api.siliconflow.cn/v1/chat/completions/'),
+      'https://api.siliconflow.cn/v1/chat/completions'
+    );
+
+    // 3. Overlay settingsFingerprint invalidates on prompt / preserveCitations / model change
+    const cfg = new ConfigStore(dataDir);
+    const baseTrans = cfg.get().translation;
+    const fpDefault = buildOverlaySettingsFingerprint(baseTrans, false);
+    const fpWithCites = buildOverlaySettingsFingerprint(baseTrans, true);
+    const fpWithPrompt = buildOverlaySettingsFingerprint(
+      { ...baseTrans, customPrompt: '心血管专科术语规范' },
+      false
+    );
+    assert.notEqual(fpDefault, fpWithCites);
+    assert.notEqual(fpDefault, fpWithPrompt);
+    // Legacy overlay without storedFingerprint matches default settings, but invalidates when cites or custom prompt enabled
+    assert.equal(
+      doesOverlayFingerprintMatch({
+        storedFingerprint: undefined,
+        expectedFingerprint: fpDefault,
+        config: baseTrans,
+        preserveCitations: false,
+      }),
+      true
+    );
+    assert.equal(
+      doesOverlayFingerprintMatch({
+        storedFingerprint: undefined,
+        expectedFingerprint: fpWithCites,
+        config: baseTrans,
+        preserveCitations: true,
+      }),
+      false
+    );
+
+    // 4. EasyScholar SQLite cache stats & clear via Unified Cache Manager + Vault overlay wipe
+    const es = new EasyScholarClient(dataDir);
+    const sqlitePath = path.join(dataDir, 'easyscholar-cache.sqlite');
+    const tmpDb = new DatabaseSync(sqlitePath);
+    tmpDb
+      .prepare(
+        'INSERT INTO journal_rank_cache (venue_key, venue_name, metrics_json, found, updated_at) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run(
+        'circulation',
+        'Circulation',
+        JSON.stringify({ impactFactor: 35.5, casZone: '医学1区' }),
+        1,
+        Date.now()
+      );
+    tmpDb.close();
+
+    const tc = new TranslationCache(dataDir);
+    const thumbsDir = path.join(dataDir, 'thumbs');
+    const engine = new VaultEngine(dataDir, vaultPath);
+
+    const pdfV1 = createSampleTwoPagePdf(
+      'Preprint v1 Ten Pages',
+      'Old page two text',
+      { padBytes: 18_000 }
+    );
+    const imp = await engine.importPaper({
+      uploadedPdfBuffer: pdfV1,
+      uploadedFilename: 'preprint-v1.pdf',
+    });
+    assert.ok(imp.paper);
+    const paperId = imp.paper.paperId;
+
+    // Seed layout.json, PAPER.md, and overlay.zh-CN.json on v1 PDF
+    const absDir = engine.getPaperAbsDir(paperId);
+    fs.mkdirSync(path.join(absDir, 'source'), { recursive: true });
+    fs.writeFileSync(
+      path.join(absDir, 'source', 'layout.json'),
+      JSON.stringify({
+        version: 2,
+        paperId,
+        model: 'PaddleOCR-VL-1.5',
+        parsedAt: new Date().toISOString(),
+        pageCount: 2,
+        summary: { figures: 0, tables: 0, formulas: 0, headings: 0, paragraphs: 1 },
+        regions: [
+          {
+            id: 'p1-1',
+            page: 1,
+            order: 1,
+            kind: 'paragraph',
+            rawLabel: 'text',
+            bbox: { x: 0.1, y: 0.1, w: 0.8, h: 0.2 },
+            content: 'Old preprint paragraph',
+          },
+        ],
+      })
+    );
+    fs.writeFileSync(path.join(absDir, 'PAPER.md'), '# Old OCR Markdown\n');
+    engine.markPaperHasLayout(paperId);
+    engine.upsertPaperOverlayBlocks({
+      paperId,
+      layoutSource: 'paddle',
+      settingsFingerprint: fpDefault,
+      blocks: [
+        {
+          id: 'b1',
+          page: 1,
+          kind: 'paragraph',
+          bbox: { x: 0.1, y: 0.1, w: 0.8, h: 0.2 },
+          sourceText: 'Old preprint paragraph',
+          sourceHash: hashOverlaySourceText('Old preprint paragraph'),
+          translation: '旧版预印本段落译文',
+          providerUsed: 'mock',
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    assert.equal(
+      fs.existsSync(path.join(absDir, 'source', 'overlay.zh-CN.json')),
+      true
+    );
+
+    const overviewBefore = getUnifiedCacheOverview({
+      dataDir,
+      thumbsDir,
+      translationCache: tc,
+      easyScholar: es,
+    });
+    assert.equal(overviewBefore.easyscholar.count, 1);
+    assert.ok(overviewBefore.easyscholar.bytes > 0);
+
+    // Clearing easyscholar cache empties SQLite table cleanly without crashing open connection
+    const esCleared = clearUnifiedCache({
+      scope: 'easyscholar',
+      dataDir,
+      thumbsDir,
+      translationCache: tc,
+      easyScholar: es,
+    });
+    assert.equal(esCleared.clearedCount, 1);
+    assert.equal(esCleared.overview.easyscholar.count, 0);
+
+    // Clearing translation cache with vault also wipes persisted source/overlay.*.json
+    const transCleared = clearUnifiedCache({
+      scope: 'translation',
+      dataDir,
+      thumbsDir,
+      translationCache: tc,
+      easyScholar: es,
+      vault: engine,
+    });
+    assert.ok(transCleared.clearedCount >= 1);
+    assert.equal(
+      fs.existsSync(path.join(absDir, 'source', 'overlay.zh-CN.json')),
+      false
+    );
+
+    // 5. Blind-spot 4: Replacing PDF with different binary invalidates stale layout.json, PAPER.md & overlay.*.json
+    engine.upsertPaperOverlayBlocks({
+      paperId,
+      layoutSource: 'paddle',
+      settingsFingerprint: fpDefault,
+      blocks: [
+        {
+          id: 'b1',
+          page: 1,
+          kind: 'paragraph',
+          bbox: { x: 0.1, y: 0.1, w: 0.8, h: 0.2 },
+          sourceText: 'Old preprint paragraph',
+          sourceHash: hashOverlaySourceText('Old preprint paragraph'),
+          translation: '旧版预印本段落译文',
+          providerUsed: 'mock',
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    const pdfV2 = createSampleTwoPagePdf(
+      'Journal Final Published Version Fourteen Pages',
+      'Completely new published text on page two.',
+      { padBytes: 22_000 }
+    );
+    const replaced = await engine.attachPdfToPaper(paperId, pdfV2);
+    assert.equal(replaced.hasLayout, false);
+    assert.equal(replaced.hasOverlay, false);
+    assert.equal(replaced.hasPaperMd, false);
+    assert.equal(fs.existsSync(path.join(absDir, 'source', 'layout.json')), false);
+    assert.equal(fs.existsSync(path.join(absDir, 'PAPER.md')), false);
+    assert.equal(
+      fs.existsSync(path.join(absDir, 'source', 'overlay.zh-CN.json')),
+      false
+    );
+
+    es.close();
+    tc.close();
+    engine.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Batch 5 US Letter page dimensions, nested source folder discovery, overlayRects mark dedup, pdfSha256 & font download lock', async () => {
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  try {
+    const engine = new VaultEngine(dataDir, vaultPath);
+
+    // 1. Nested `source` category folder (`papers/cardiology/source/caa-study`) must NOT be hidden as a fake paper
+    const letterPdf = createSampleTwoPagePdf(
+      'Coronary Artery Aneurysm Cohort Study in US Letter Format',
+      'Detailed hemodynamic tables and Kaplan-Meier survival curves on page two.',
+      { padBytes: 18_000 }
+    );
+    fs.mkdirSync(path.join(vaultPath, 'papers', 'cardiology', 'imaging'), {
+      recursive: true,
+    });
+    const imp = await engine.importPaper({
+      uploadedPdfBuffer: letterPdf,
+      uploadedFilename: 'caa-study.pdf',
+      topic: 'cardiology/source',
+    });
+    assert.ok(imp.paper);
+    assert.equal(imp.paper.topic, 'cardiology/source');
+    assert.ok(imp.paper.paperId.startsWith('papers/cardiology/source/'));
+
+    engine.rescan();
+    const topics = engine.listTopics();
+    assert.ok(topics.includes('cardiology'));
+    assert.ok(topics.includes('cardiology/source'));
+    assert.ok(topics.includes('cardiology/imaging'));
+    const allPapers = engine.listPapers();
+    assert.equal(allPapers.length, 1);
+    assert.equal(allPapers[0].paperId, imp.paper.paperId);
+
+    // 2. getPdfInfo returns 64-char pdfSha256 so PdfReader & pdfThumb share identical 0ms memory cache keys
+    const pdfInfo = engine.getPdfInfo(imp.paper.paperId);
+    const expectedSha = crypto.createHash('sha256').update(letterPdf).digest('hex');
+    assert.equal(pdfInfo.pdfSha256, expectedSha);
+
+    // 3. US Letter (612x792) PDF dimension extraction + 144-DPI PaddleOCR layout normalization without width/height
+    const absPdfPath = path.join(
+      engine.getPaperAbsDir(imp.paper.paperId),
+      pdfInfo.filename
+    );
+    const dims = await extractPdfPageDimensions(absPdfPath);
+    assert.deepEqual(dims, [
+      { width: 612, height: 792 },
+      { width: 612, height: 792 },
+    ]);
+
+    // Simulate 144-DPI Letter raster (1224 x 1584) where PaddleOCR omits prunedResult.width/height
+    // Bottom block at y1=1425 on 1584px canvas -> true y = 1425/1584 = 0.8996 (A4 fallback 1731px would drift to ~0.823!)
+    const mockJsonl = JSON.stringify({
+      result: {
+        layoutParsingResults: [
+          {
+            prunedResult: {
+              page_index: 0,
+              parsing_res_list: [
+                {
+                  block_label: 'doc_title',
+                  block_content: 'Coronary Artery Aneurysm Cohort Study',
+                  block_bbox: [122, 110, 1102, 190],
+                },
+                {
+                  block_label: 'text',
+                  block_content: 'Bottom paragraph near footer on US Letter page.',
+                  block_bbox: [122, 1425, 1102, 1504],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    const parsed = await buildAndSaveLayoutFromPaddleJsonl({
+      paperId: imp.paper.paperId,
+      paperAbsDir: engine.getPaperAbsDir(imp.paper.paperId),
+      model: 'PaddleOCR-VL-1.5',
+      jsonlText: mockJsonl,
+      pageDimensions: dims,
+    });
+    const bottomPara = parsed.layout.regions.find((r) => r.kind === 'paragraph');
+    assert.ok(bottomPara);
+    assert.ok(
+      Math.abs(bottomPara.bbox.y - 1425 / 1584) < 0.015,
+      `Expected US Letter normalized y ~${(1425 / 1584).toFixed(4)}, got ${bottomPara.bbox.y}`
+    );
+
+    // 4. overlayRects + bilingual English text / Chinese translation mark persistence & recolor dedup
+    const savedMark = await engine.saveMark({
+      paperId: imp.paper.paperId,
+      page: 1,
+      color: 'yellow',
+      text: 'Bottom paragraph near footer on US Letter page.',
+      translation: '位于美版信纸底部页脚附近的正文段落。',
+      rects: [{ x: 0.1, y: 0.899, w: 0.8, h: 0.022 }],
+      overlayRects: [{ x: 0.1, y: 0.899, w: 0.65, h: 0.024 }],
+    });
+    assert.equal(savedMark.overlayRects?.length, 1);
+    assert.equal(savedMark.overlayRects?.[0].w, 0.65);
+
+    // Recoloring from Translated view (matching Chinese text / overlayRects) updates existing mark instead of duplicating
+    const recolored = await engine.saveMark({
+      paperId: imp.paper.paperId,
+      page: 1,
+      color: 'green',
+      text: 'Bottom paragraph near footer on US Letter page.',
+      translation: '位于美版信纸底部页脚附近的正文段落。',
+      rects: [{ x: 0.1, y: 0.899, w: 0.8, h: 0.022 }],
+      overlayRects: [{ x: 0.1, y: 0.899, w: 0.65, h: 0.024 }],
+    });
+    assert.equal(recolored.id, savedMark.id);
+    assert.equal(recolored.color, 'green');
+    const listedMarks = engine.listMarks(imp.paper.paperId);
+    assert.equal(listedMarks.length, 1);
+    assert.deepEqual(listedMarks[0].overlayRects, [
+      { x: 0.1, y: 0.899, w: 0.65, h: 0.024 },
+    ]);
+
+    // 5. Concurrent installAcademicFont deduplicates in-flight download (fetchImpl invoked strictly once)
+    const tempFontsDir = path.join(root, 'user-fonts');
+    let fetchCount = 0;
+    const fakeOtf = Buffer.alloc(24_000, 0x41);
+    fakeOtf.write('OTTO', 0, 'ascii');
+    const mockFetch: typeof fetch = async () => {
+      fetchCount++;
+      await new Promise((r) => setTimeout(r, 25));
+      return new Response(fakeOtf, { status: 200 });
+    };
+    const [res1, res2] = await Promise.all([
+      installAcademicFont({
+        fontId: 'lxgw',
+        userFontDir: tempFontsDir,
+        fetchImpl: mockFetch,
+      }),
+      installAcademicFont({
+        fontId: 'lxgw',
+        userFontDir: tempFontsDir,
+        fetchImpl: mockFetch,
+      }),
+    ]);
+    assert.equal(fetchCount, 1);
+    assert.equal(res1.installedPath, res2.installedPath);
+    assert.equal(res1.font.installed, true);
+    assert.equal(fs.existsSync(res1.installedPath), true);
+
+    engine.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Batch 7 P2 hygiene: version SSOT sync, dead APP_ONLY tools removed, SKILL.md public tools & app_clear_paper_overlay verified', async () => {
+  // 1. Verify PAPERREAD_VERSION matches package.json & plugin/plugin.json
+  const pkgJson = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+  ) as { version: string };
+  const pluginJson = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'plugin', 'plugin.json'), 'utf8')
+  ) as { version: string };
+  assert.equal(PAPERREAD_VERSION, pkgJson.version);
+  assert.equal(PAPERREAD_VERSION, pluginJson.version);
+
+  // 2. Verify SKILL.md documents add_mark, open_paper_library, and resolve_wikilink
+  const skillMd = fs.readFileSync(
+    path.resolve(process.cwd(), 'plugin', 'skills', 'paper-read', 'SKILL.md'),
+    'utf8'
+  );
+  assert.ok(skillMd.includes('add_mark'));
+  assert.ok(skillMd.includes('open_paper_library'));
+  assert.ok(skillMd.includes('resolve_wikilink'));
+
+  // 3. Verify live MCP server via bin/paper-read-server.mjs launcher (exact mcp_config.json entrypoint!)
+  const { root, vaultPath, dataDir } = makeTempWorkspace();
+  const launcherEntry = path.resolve(
+    process.cwd(),
+    'plugin',
+    'bin',
+    'paper-read-server.mjs'
+  );
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [launcherEntry, `--data-dir=${dataDir}`, `--vault=${vaultPath}`],
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'batch7-hygiene-test', version: PAPERREAD_VERSION });
+  try {
+    await client.connect(transport);
+    const listed = await client.listTools();
+    const names = new Set(listed.tools.map((t) => t.name));
+
+    for (const deadTool of [
+      'app_upload_pdf',
+      'app_get_translation_cache_stats',
+      'app_clear_translation_cache',
+      'app_get_settings',
+      'app_poll_skill_job',
+    ]) {
+      assert.equal(
+        names.has(deadTool),
+        false,
+        `Expected deprecated APP_ONLY tool "${deadTool}" to be removed`
+      );
+    }
+
+    assert.equal(names.has('app_clear_paper_overlay'), true);
+    assert.equal(names.has('add_mark'), true);
+    assert.equal(names.has('open_paper_library'), true);
+    assert.equal(names.has('resolve_wikilink'), true);
+  } finally {
+    await client.close().catch(() => {});
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

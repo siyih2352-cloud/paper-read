@@ -1,4 +1,9 @@
-import { execFileSync, spawn } from 'node:child_process';
+import {
+  execFileSync,
+  spawn,
+  type ChildProcess,
+  type SpawnOptions,
+} from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,6 +18,7 @@ import type {
   PluginSettings,
 } from '../shared/types.js';
 import { expandHome } from './config.js';
+import { normalizeOpenAiChatEndpoint } from './translator.js';
 
 export interface CliDescriptor {
   kind: CliEngineKind;
@@ -338,6 +344,85 @@ function buildEnhancedEnv(): NodeJS.ProcessEnv {
   };
 }
 
+function quoteWindowsCmdArg(arg: string): string {
+  if (!arg) return '""';
+  if (!/[\s"&|<>^()%!]/.test(arg)) return arg;
+  const escaped = arg
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, '$1$1');
+  return `"${escaped}"`;
+}
+
+/**
+ * Cross-platform safe subprocess spawner:
+ * - On Windows, wraps `.cmd`/`.bat` npm shims (`claude.cmd`, `codex.cmd`, `gemini.cmd`, `agy.cmd`)
+ *   via `cmd.exe /d /s /c` so Node 22 never throws `EINVAL` (CVE-2024-27980).
+ * - On macOS/Linux, spawns with `detached: true` so the child forms its own process group
+ *   and `killProcessTree` can cleanly reap all nested `curl`/`npm`/CLI descendants.
+ */
+function spawnCrossPlatform(
+  binPath: string,
+  args: string[],
+  options: SpawnOptions
+): ChildProcess {
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)) {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    const cmdLine = `"${quoteWindowsCmdArg(binPath)} ${args.map(quoteWindowsCmdArg).join(' ')}"`;
+    return spawn(comspec, ['/d', '/s', '/c', cmdLine], {
+      ...options,
+      windowsVerbatimArguments: true,
+      windowsHide: true,
+    });
+  }
+  return spawn(binPath, args, {
+    ...options,
+    ...(process.platform !== 'win32' ? { detached: true } : { windowsHide: true }),
+  });
+}
+
+function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (!pid) return;
+
+  if (process.platform === 'win32') {
+    try {
+      spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      }).unref();
+    } catch {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+
+  // Unix: signal negative PID to terminate the entire process group (-pgid)
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+  setTimeout(() => {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      try {
+        if (!child.killed) child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }, 1500).unref();
+}
+
 function runSubprocessWithStdin(params: {
   binPath: string;
   args: string[];
@@ -352,7 +437,7 @@ function runSubprocessWithStdin(params: {
       return;
     }
 
-    const child = spawn(params.binPath, params.args, {
+    const child = spawnCrossPlatform(params.binPath, params.args, {
       cwd: params.cwd || os.tmpdir(),
       env: buildEnhancedEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -368,18 +453,7 @@ function runSubprocessWithStdin(params: {
     };
 
     const killChild = () => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      setTimeout(() => {
-        try {
-          if (!child.killed) child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }, 1500).unref();
+      killProcessTree(child);
     };
 
     const onAbort = () => {
@@ -404,8 +478,8 @@ function runSubprocessWithStdin(params: {
       );
     }, params.timeoutMs);
 
-    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
 
     child.on('error', (err) => {
       if (settled) return;
@@ -426,8 +500,8 @@ function runSubprocessWithStdin(params: {
     });
 
     try {
-      child.stdin.write(params.stdinText, 'utf8');
-      child.stdin.end();
+      child.stdin?.write(params.stdinText, 'utf8');
+      child.stdin?.end();
     } catch {
       // Ignore EPIPE if process exited immediately
     }
@@ -557,7 +631,7 @@ async function runOpenAiProvider(params: {
   timeoutMs: number;
   signal?: AbortSignal;
 }): Promise<string> {
-  const endpoint = `${params.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  const endpoint = normalizeOpenAiChatEndpoint(params.baseUrl);
   const controller = new AbortController();
   const onOuterAbort = () => controller.abort();
   params.signal?.addEventListener('abort', onOuterAbort, { once: true });
@@ -825,7 +899,7 @@ export class CliInstallManager {
       }
     }
 
-    const child = spawn(cmd, args, {
+    const child = spawnCrossPlatform(cmd, args, {
       cwd: os.homedir(),
       env: buildEnhancedEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -880,11 +954,7 @@ export class CliInstallManager {
 
     const kill = () => {
       clearInterval(pulseTimer);
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      killProcessTree(child);
     };
 
     const timeoutTimer = setTimeout(() => {
@@ -898,8 +968,8 @@ export class CliInstallManager {
     }, 300_000);
     timeoutTimer.unref();
 
-    child.stdout.on('data', appendOutput);
-    child.stderr.on('data', appendOutput);
+    child.stdout?.on('data', appendOutput);
+    child.stderr?.on('data', appendOutput);
 
     child.on('error', (err) => {
       if (settled) return;

@@ -13,6 +13,7 @@ function copyRecursive(src, dst) {
   if (st.isDirectory()) {
     fs.mkdirSync(dst, { recursive: true });
     for (const entry of fs.readdirSync(src)) {
+      if (entry === '.DS_Store') continue;
       copyRecursive(path.join(src, entry), path.join(dst, entry));
     }
   } else {
@@ -48,9 +49,25 @@ try {
 }
 fs.symlinkSync(nmSrc, nmDst, 'dir');
 
-// 5. Make launcher executable
-const launcher = path.join(targetDir, 'bin', 'paper-read-server');
-fs.chmodSync(launcher, 0o755);
+// 5. Make launchers executable & mark as local developer installation so auto-updater never overwrites it
+for (const binName of ['paper-read-server', 'paper-read-server.mjs']) {
+  const launcher = path.join(targetDir, 'bin', binName);
+  if (fs.existsSync(launcher)) {
+    fs.chmodSync(launcher, 0o755);
+  }
+}
+fs.writeFileSync(
+  path.join(targetDir, '.dev-install'),
+  JSON.stringify(
+    {
+      installedFrom: projectRoot,
+      installedAt: new Date().toISOString(),
+    },
+    null,
+    2
+  ) + '\n',
+  'utf8'
+);
 
 // 6. Initialize default ~/PaperRead vault skeleton if not present
 const defaultVault = path.join(os.homedir(), 'PaperRead');

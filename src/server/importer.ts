@@ -6,6 +6,7 @@ import {
 } from './pdf-extract.js';
 import type { JournalMetrics, NoteKind, ReadingState } from '../shared/types.js';
 import { normalizeNoteKind } from '../shared/skills.js';
+import { writeFileAtomicSync } from './fs-atomic.js';
 
 export interface ImportedPaperMeta {
   slug: string;
@@ -386,8 +387,7 @@ export async function downloadPdfToFile(url: string, targetPath: string): Promis
   if (buf.length < 100 || !buf.subarray(0, 1024).toString('latin1').includes('%PDF-')) {
     return false;
   }
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  fs.writeFileSync(targetPath, buf);
+  writeFileAtomicSync(targetPath, buf);
   return true;
 }
 

@@ -5,6 +5,28 @@ All notable changes to **PaperRead** are documented in this file.
 
 ---
 
+## [1.22.1] - 2027-01-02
+
+### 优化 / Changed
+- **全文译排版忠实度增强（`OVERLAY_EXTRACTOR_VERSION = 6`） / Enhanced Full-Text Overlay Layout & Typesetting Fidelity**：
+  - 在 `overlay-layout.ts` 新增 `splitRegionLinesIntoSubBlocks`，当 PaddleOCR 将多条项目符号/编号列表、`BACKGROUND / METHODS / RESULTS / CONCLUSIONS` 结构化摘要或紧排缩进段落合并成单一大框时，基于 PDF.js 精确行几何自动拆回独立子块，并支持同栏孤立尾行吸收归位；
+  - 提取并透传原文基线行距（`sourceLineHeight`），在 `overlayDomFit.ts` 中按原文行距自适应构建行高阶梯，使宽行距单栏预印本与紧凑双栏期刊都保持自然垂直节奏；
+  - 自动识别多行两端对齐正文（`textAlign: 'justify'` + `text-justify: inter-ideograph`），将译文块与 DOM 测高探针统一改为 `word-break: normal; overflow-wrap: break-word; line-break: strict` 严格中文断行规则，并按阅读顺序追踪已占用 `renderBox` 避免相邻扩展块碰撞。
+- **提取图片去题注与子图编号标签升级 / Clean Figure Labels (`Figure 1`, `Figure 2`, `Figure 1B`, `Figure 2B`) Without Cluttered Captions**：
+  - 新增 `src/shared/figure-label.ts` 并接入 `paddle-parser.ts` 与前端表图/阅读器视图：`parseCanonicalRefLabel` 完整保留子图后缀（如 `Figure 1B`、`Fig. 2 (B)`、`Figure 2B–D`、`Extended Data Fig. 3C`、`Supplementary Fig. S2B`）并防止将 `Figure 1 A schematic...` 中的冠词 `A` 误判为子图；`normalizePaperLayout` 增强图片附近独立子图标记与跨页续图（`Figure 2A` → `Figure 2B`）归属；`formatFigureDisplayLabel` 对已缓存的旧 `layout.json` 亦可直接升级显示；
+  - 在「表图」卡片、高清 Lightbox、双语视图卡片与图片插入笔记中移除图片题注展示与 `题注 p.X` 徽标，仅保留单个清晰图号标签（底层仍保留 `caption` 供「问 AI」与科研技能理解上下文）。
+
+### 修复 / Fixed
+- **彻底消除点选单句/单段翻译时的页面弹跳与整篇重渲染 / Eliminate Page Bounce & Full-Document Re-Renders on Sentence/Paragraph Click**：
+  - 修复 `PdfReader.tsx` 自适应宽度 `ResizeObserver` 读取不含 padding 的 `contentRect.width`（与 `clientWidth` 相差 24px）且响应纯高度变化的缺陷，杜绝每次底部翻译栏显隐或译文返回时整页先缩约 4% 再 120ms 后弹回；
+  - 将 `.sentence-dock` 改为覆盖于阅读区底部的 `position: absolute` 抽屉（搭配 `min-height: 124px`、滚动容器 `overflow-anchor: none` 与底部留白 `220px`），彻底消除滚动容器与目录栏挤压跳动；
+  - 通过 `dockStateRef` 与稳定化的空数组/页级高亮/回调引用修复 `PdfPageCard` 的 `React.memo` 失效，使点选单句或单段仅更新当前命中的单页。
+- **修复深色模式下全文译底色与原页不一致的问题 / Fix Dark-Mode Overlay Backing Color Mismatch**：
+  - 新增 `src/shared/paper-theme-color.ts` 精确复现 `filter: invert(0.89) hue-rotate(180deg) contrast(1.06) brightness(0.95)` 的 W3C sRGB 管线并升级为 20 点主色聚类背景采样；
+  - 将深色页底色校准为 `#151515`，并令 `.pdf-page-wrapper.paper-theme-dark > .overlay-paper-layer` 直接使用原始采样 RGB 走与 PDF `<canvas>` 完全一致的 CSS `filter`，在包括 macOS Display P3 在内的各类屏幕上实现白页、灰底框与彩色提示框的零色差无缝覆盖。
+
+---
+
 ## [1.22.0] - 2026-12-31
 
 ### 新增 / Added

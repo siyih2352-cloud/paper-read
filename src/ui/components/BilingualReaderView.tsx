@@ -18,6 +18,7 @@ import type {
   PaperRegion,
 } from '../../shared/types';
 import { resolveOverlayFontStack } from '../../shared/overlay-layout';
+import { formatFigureDisplayLabel } from '../../shared/figure-label';
 import { renderPdfRegionCrop } from '../lib/pdfCrop';
 import type { ResolvedPaperTheme } from './PdfTranslationOverlay';
 
@@ -91,13 +92,15 @@ const BilingualVisualCard: React.FC<BilingualVisualCardProps> = React.memo(
 
     const kindLabel =
       region.kind === 'table' ? '表' : region.kind === 'formula' ? '公式' : '图';
+    const isFigure = region.kind === 'figure';
+    const displayLabel = isFigure
+      ? formatFigureDisplayLabel(region)
+      : region.label || `${kindLabel} · p.${region.page}`;
 
     return (
       <figure ref={holderRef} className="bilingual-visual-card">
         <div className="bilingual-visual-head">
-          <span className="bilingual-visual-label">
-            {region.label || `${kindLabel} · p.${region.page}`}
-          </span>
+          <span className="bilingual-visual-label">{displayLabel}</span>
           <button
             type="button"
             className="bilingual-mini-btn"
@@ -112,7 +115,7 @@ const BilingualVisualCard: React.FC<BilingualVisualCardProps> = React.memo(
           {imgUrl ? (
             <img
               src={imgUrl}
-              alt={region.label || kindLabel}
+              alt={displayLabel}
               className="bilingual-visual-img"
             />
           ) : failed ? (
@@ -124,7 +127,7 @@ const BilingualVisualCard: React.FC<BilingualVisualCardProps> = React.memo(
           )}
         </div>
 
-        {(region.caption || captionTranslation) && (
+        {!isFigure && (region.caption || captionTranslation) && (
           <figcaption className="bilingual-visual-caption">
             {region.caption && (
               <div className="bilingual-caption-en">{region.caption}</div>

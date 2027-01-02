@@ -21,6 +21,34 @@ const FIT_SAFETY = 0.97;
 const BINARY_SEARCH_ITERS = 10;
 const FIT_CACHE_LIMIT = 2048;
 
+function buildLineHeightSteps(block: PaperOverlayBlock): number[] {
+  if (block.kind === 'heading') {
+    return [...LINE_HEIGHT_STEPS_HEADING];
+  }
+  const srcLh =
+    typeof block.sourceLineHeight === 'number' &&
+    Number.isFinite(block.sourceLineHeight) &&
+    block.sourceLineHeight >= 1.12 &&
+    block.sourceLineHeight <= 1.62
+      ? block.sourceLineHeight
+      : undefined;
+
+  if (block.kind === 'caption') {
+    if (srcLh && srcLh > 1.24) {
+      const top = Number(Math.min(1.36, srcLh).toFixed(2));
+      return Array.from(new Set([top, 1.22, 1.17, 1.12, 1.08])).sort((a, b) => b - a);
+    }
+    return [...LINE_HEIGHT_STEPS_CAPTION];
+  }
+
+  if (srcLh && srcLh > 1.27) {
+    const top = Number(Math.min(1.52, srcLh).toFixed(2));
+    const mid = Number(Math.max(1.26, (top + 1.24) / 2).toFixed(2));
+    return Array.from(new Set([top, mid, 1.25, 1.2, 1.15, 1.1])).sort((a, b) => b - a);
+  }
+  return [...LINE_HEIGHT_STEPS_BODY];
+}
+
 export interface FittedOverlayLayout {
   /** Exact normalized render box (equals block.bbox unless obstacle-free expansion was needed) */
   renderBox: MarkRect;
@@ -79,8 +107,9 @@ function getMeasurementProbe(): HTMLDivElement | null {
   el.style.boxSizing = 'border-box';
   el.style.margin = '0';
   el.style.padding = '0.5px 1.5px';
-  el.style.wordBreak = 'break-word';
-  el.style.overflowWrap = 'anywhere';
+  el.style.wordBreak = 'normal';
+  el.style.overflowWrap = 'break-word';
+  el.style.lineBreak = 'strict';
   el.style.whiteSpace = 'normal';
   el.style.textAlign = 'start';
   document.body.appendChild(el);
@@ -100,6 +129,7 @@ function measureTextHeight(
     fontStyle: 'normal' | 'italic';
     textIndentPx: number;
     letterSpacing: string;
+    textAlign: 'start' | 'center' | 'end' | 'justify';
   }
 ): number {
   probe.style.width = `${Math.max(12, params.widthPx)}px`;
@@ -110,6 +140,7 @@ function measureTextHeight(
   probe.style.fontStyle = params.fontStyle;
   probe.style.textIndent = params.textIndentPx > 0 ? `${params.textIndentPx}px` : '0';
   probe.style.letterSpacing = params.letterSpacing;
+  probe.style.textAlign = params.textAlign;
   probe.textContent = params.text;
   return probe.scrollHeight;
 }
@@ -219,12 +250,8 @@ function fitSingleBlock(params: {
       ? Math.min(targetFontPx * 2.2, Number((block.firstLineIndent * pageDims.w).toFixed(1)))
       : 0;
 
-  const steps =
-    block.kind === 'heading'
-      ? LINE_HEIGHT_STEPS_HEADING
-      : block.kind === 'caption'
-        ? LINE_HEIGHT_STEPS_CAPTION
-        : LINE_HEIGHT_STEPS_BODY;
+  const steps = buildLineHeightSteps(block);
+  const textAlign = block.textAlign || 'start';
 
   if (!probe || !block.translation) {
     return {
@@ -246,7 +273,7 @@ function fitSingleBlock(params: {
     srcW
   )}x${Math.round(srcH)}|${Math.round(expW)}x${Math.round(expH)}|${targetFontPx.toFixed(
     2
-  )}|${fontWeight}|${fontStyle}|${firstLineIndentPx}|${fontFamily}`;
+  )}|${steps[0]}|${fontWeight}|${fontStyle}|${textAlign}|${firstLineIndentPx}|${fontFamily}`;
 
   const cached = getCachedFit(cacheKey);
   if (cached) {
@@ -273,6 +300,7 @@ function fitSingleBlock(params: {
       fontStyle,
       textIndentPx: firstLineIndentPx,
       letterSpacing,
+      textAlign,
     });
     return measured <= hPx + 1.5;
   };
@@ -431,15 +459,24 @@ export function computePageOverlayFits(params: {
   const probe = getMeasurementProbe();
   const visualBoxes = visualRegions.map((r) => r.bbox);
 
-  // Pass A: fit every block independently
+  // Pass A: fit every block in reading order while tracking claimed renderBoxes
+  // so two neighboring expanded blocks can never collide in shared gutter/vertical whitespace.
+  const orderedBlocks = [...blocks].sort(
+    (a, b) => (a.order ?? 0) - (b.order ?? 0) || a.bbox.y - b.bbox.y || a.bbox.x - b.bbox.x
+  );
   const initialTargets = new Map<string, { targetFontPx: number; minFontPx: number }>();
   const expandedBoxes = new Map<string, MarkRect>();
+  const claimedBoxes = new Map<string, MarkRect>();
+  for (const b of orderedBlocks) {
+    claimedBoxes.set(b.id, b.bbox);
+  }
 
-  for (const block of blocks) {
+  for (const block of orderedBlocks) {
     const init = estimateInitialOverlayTypography({
       bbox: block.bbox,
       avgLineHeight: block.avgLineHeight,
       sourceFontSize: block.sourceFontSize,
+      sourceLineHeight: block.sourceLineHeight,
       unifiedBodyLineHeight,
       fontScale,
       kind: block.kind,
@@ -454,8 +491,8 @@ export function computePageOverlayFits(params: {
     });
 
     const obstacles: MarkRect[] = [...visualBoxes];
-    for (const other of blocks) {
-      if (other.id !== block.id) obstacles.push(other.bbox);
+    for (const [otherId, otherBox] of claimedBoxes.entries()) {
+      if (otherId !== block.id) obstacles.push(otherBox);
     }
     const expBox = computeSafeExpandedBox(block, obstacles);
     expandedBoxes.set(block.id, expBox);
@@ -470,6 +507,7 @@ export function computePageOverlayFits(params: {
       pageDims,
     });
     result.set(block.id, fit);
+    claimedBoxes.set(block.id, fit.renderBox);
   }
 
   // Pass B: Agentero `commonScale` harmonization across body paragraphs on the page.

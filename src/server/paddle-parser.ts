@@ -8,6 +8,15 @@ import type {
   RegionKind,
 } from '../shared/types.js';
 import { writeFileAtomicSync } from './fs-atomic.js';
+import {
+  appendPanelSuffixToLabel,
+  extractStandalonePanelLetter,
+  formatPanelLetters,
+  hasExplicitPanelSuffix,
+  parseCanonicalRefLabel,
+} from '../shared/figure-label.js';
+
+export { parseCanonicalRefLabel };
 
 export const BAIDU_PADDLE_JOBS_URL = 'https://paddleocr.aistudio-app.com/api/v2/ocr/jobs';
 
@@ -245,80 +254,6 @@ export function classifyBlockLabel(rawLabel: string): RegionKind {
     return 'paragraph';
   }
   return 'other';
-}
-
-/**
- * Extract canonical ref key & display label from a caption or title string.
- * Examples:
- *  - "Figure 2. Overview of ..." -> { refKey: "fig:2", label: "Figure 2" }
- *  - "Extended Data Fig. 3 | ..." -> { refKey: "ext-fig:3", label: "Extended Data Fig. 3" }
- *  - "Supplementary Table S1 ..." -> { refKey: "supp-table:s1", label: "Supplementary Table S1" }
- *  - "Table 1: Comparison" -> { refKey: "table:1", label: "Table 1" }
- *  - "图 3 系统架构" -> { refKey: "fig:3", label: "图 3" }
- */
-export function parseCanonicalRefLabel(
-  text: string
-): { refKey: string; label: string } | null {
-  const clean = text.replace(/[*_`#]+/g, '').trim();
-  if (!clean) return null;
-
-  const patterns: Array<{
-    re: RegExp;
-    prefix: string;
-    fmt: (m: RegExpMatchArray) => string;
-  }> = [
-    {
-      re: /^(Extended\s+Data\s+(?:Figure|Fig\.?))\s*([S]?\d+)/i,
-      prefix: 'ext-fig',
-      fmt: (m) => `Extended Data Fig. ${m[2]}`,
-    },
-    {
-      re: /^(Extended\s+Data\s+Table)\s*([S]?\d+)/i,
-      prefix: 'ext-table',
-      fmt: (m) => `Extended Data Table ${m[2]}`,
-    },
-    {
-      re: /^(Supplementary\s+(?:Figure|Fig\.?))\s*([S]?\d+)/i,
-      prefix: 'supp-fig',
-      fmt: (m) => `Supplementary Fig. ${m[2]}`,
-    },
-    {
-      re: /^(Supplementary\s+Table)\s*([S]?\d+)/i,
-      prefix: 'supp-table',
-      fmt: (m) => `Supplementary Table ${m[2]}`,
-    },
-    {
-      re: /^(?:Figure|Fig\.?)\s*([S]?\d+)/i,
-      prefix: 'fig',
-      fmt: (m) => `Figure ${m[1]}`,
-    },
-    {
-      re: /^(?:Table|Tab\.?)\s*([S]?\d+)/i,
-      prefix: 'table',
-      fmt: (m) => `Table ${m[1]}`,
-    },
-    {
-      re: /^图\s*(\d+)/,
-      prefix: 'fig',
-      fmt: (m) => `图 ${m[1]}`,
-    },
-    {
-      re: /^表\s*(\d+)/,
-      prefix: 'table',
-      fmt: (m) => `表 ${m[1]}`,
-    },
-  ];
-
-  for (const p of patterns) {
-    const m = clean.match(p.re);
-    if (m) {
-      return {
-        refKey: `${p.prefix}:${m[2] ? m[2].toLowerCase() : m[1].toLowerCase()}`,
-        label: p.fmt(m),
-      };
-    }
-  }
-  return null;
 }
 
 /**
@@ -567,10 +502,14 @@ export function normalizePaperLayout(input: PaperLayout): PaperLayout {
     const parsed = parseCanonicalRefLabel(text);
     if (!parsed) continue;
     // Skip regular body prose that merely starts with "Figure 2 shows..." unless it's a real caption
-    // (real captions have "Figure 2." or "Figure 2:" or "Figure 2 |" or are labeled figure_title/table_title)
+    // (real captions have "Figure 2." / "Figure 2B." / "Figure 2 (B):" / "Figure 2 (continued)" or are labeled figure_title/table_title)
+    const cleanCaptionStart = text.replace(/[*_`#]+/g, '').trim();
     const isCaptionPunct =
-      /^(?:Extended\s+Data\s+|Supplementary\s+)?(?:Figure|Fig\.?|Table|Tab\.?|图|表)\s*[S]?\d+\s*[.:|—–-]/i.test(
-        text.replace(/[*_`#]+/g, '').trim()
+      /^(?:Extended\s+Data\s+|Supplement(?:ary|al)\s+)?(?:Figure|Fig\.?|Table|Tab\.?|图|表)\s*[S]?\d+(?:[A-La-l](?![A-Za-z])(?:\s*(?:[-–—]|,|&)\s*[A-La-l](?![A-Za-z]))*|\s*\(\s*(?:[A-La-l](?:\s*(?:[-–—]|,|&)\s*[A-La-l])*|cont(?:inued|\.?))\s*\))?\s*[.:|—–-]/i.test(
+        cleanCaptionStart
+      ) ||
+      /^(?:Extended\s+Data\s+|Supplement(?:ary|al)\s+)?(?:Figure|Fig\.?|图)\s*[S]?\d+\s*\(\s*cont(?:inued|\.?)\s*\)/i.test(
+        cleanCaptionStart
       );
     if (!isCaptionPunct && r.kind !== 'caption') continue;
 
@@ -604,7 +543,14 @@ export function normalizePaperLayout(input: PaperLayout): PaperLayout {
       const list = tableFragmentsByPage.get(r.page) || [];
       list.push(r);
       tableFragmentsByPage.set(r.page, list);
-    } else if (r.kind === 'caption' && !captionRegionIds.has(r.id) && isShortPanelLetter(r.content)) {
+    } else if (
+      !captionRegionIds.has(r.id) &&
+      ((r.kind === 'caption' && isShortPanelLetter(r.content)) ||
+        ((r.kind === 'paragraph' || r.kind === 'heading') &&
+          extractStandalonePanelLetter(r.content) !== null &&
+          r.bbox.w < 0.065 &&
+          r.bbox.h < 0.055))
+    ) {
       // Single-letter sub-panel markers like "A", "B", "C" belong to the figure plate, not standalone captions
       const list = subPanelLabelsByPage.get(r.page) || [];
       list.push(r);
@@ -617,6 +563,39 @@ export function normalizePaperLayout(input: PaperLayout): PaperLayout {
   const mergedVisuals: PaperRegion[] = [];
   const usedCaptions = new Set<string>();
   const claimedFigurePages = new Set<number>();
+  const usedFigureFallbackNums = new Set<number>();
+  for (const c of captions) {
+    if (c.kind === 'figure') {
+      const m = /:(\d+)$/.exec(c.refKey);
+      if (m) usedFigureFallbackNums.add(Number(m[1]));
+    }
+  }
+  const nextFallbackFigureNum = (): number => {
+    let n = 1;
+    while (usedFigureFallbackNums.has(n)) n++;
+    usedFigureFallbackNums.add(n);
+    return n;
+  };
+
+  // Helper to collect nearby uppercase sub-panel letters (A..L) positioned around a figure's fragments
+  const collectNearbyPanelLetters = (
+    page: number,
+    fragments: PaperRegion[]
+  ): { boxes: MarkRect[]; letters: string[] } => {
+    const prelim = unionBboxes(fragments.map((f) => f.bbox));
+    const panelBlocks = subPanelLabelsByPage.get(page) || [];
+    const boxes: MarkRect[] = [];
+    const letters: string[] = [];
+    for (const pl of panelBlocks) {
+      const nearX = pl.bbox.x >= prelim.x - 0.06 && pl.bbox.x <= prelim.x + prelim.w + 0.06;
+      const nearY = pl.bbox.y >= prelim.y - 0.05 && pl.bbox.y <= prelim.y + prelim.h + 0.04;
+      if (!nearX || !nearY) continue;
+      boxes.push(pl.bbox);
+      const letter = extractStandalonePanelLetter(pl.content);
+      if (letter) letters.push(letter);
+    }
+    return { boxes, letters };
+  };
 
   // Helper to build one unified Figure region from fragments + optional caption
   const buildUnifiedVisual = (
@@ -624,40 +603,55 @@ export function normalizePaperLayout(input: PaperLayout): PaperLayout {
     page: number,
     fragments: PaperRegion[],
     cap: CaptionCandidate | null,
-    fallbackIndex: number
+    fallbackIndex: number,
+    inheritedParent?: { label: string; refKey: string } | null
   ): PaperRegion => {
     const boxes = fragments.map((f) => f.bbox);
+    let detectedPanelSuffix = '';
+
     // Include sub-panel letter labels (A, B, C...) on this page that sit near the visual cluster
     if (kind === 'figure') {
-      const prelim = unionBboxes(boxes);
-      const panelLetters = subPanelLabelsByPage.get(page) || [];
-      for (const pl of panelLetters) {
-        const nearX = pl.bbox.x >= prelim.x - 0.06 && pl.bbox.x <= prelim.x + prelim.w + 0.06;
-        const nearY = pl.bbox.y >= prelim.y - 0.05 && pl.bbox.y <= prelim.y + prelim.h + 0.04;
-        if (nearX && nearY) boxes.push(pl.bbox);
+      const nearby = collectNearbyPanelLetters(page, fragments);
+      for (const b of nearby.boxes) boxes.push(b);
+      if (nearby.letters.length > 0) {
+        detectedPanelSuffix = formatPanelLetters(nearby.letters);
       }
     }
+
     const unionBox = unionBboxes(boxes);
-    const label =
-      cap?.label || (kind === 'figure' ? `Figure ${fallbackIndex}` : `Table ${fallbackIndex}`);
+    let baseLabel =
+      cap?.label ||
+      inheritedParent?.label ||
+      (kind === 'figure' ? `Figure ${fallbackIndex}` : `Table ${fallbackIndex}`);
+    if (kind === 'figure' && detectedPanelSuffix && !hasExplicitPanelSuffix(baseLabel)) {
+      baseLabel = appendPanelSuffixToLabel(baseLabel, detectedPanelSuffix);
+    }
+
     const refKey =
-      cap?.refKey || (kind === 'figure' ? `fig:${fallbackIndex}` : `table:${fallbackIndex}`);
+      cap?.refKey ||
+      inheritedParent?.refKey ||
+      (kind === 'figure' ? `fig:${fallbackIndex}` : `table:${fallbackIndex}`);
     const combinedContent = fragments
       .map((f) => f.content)
       .filter(Boolean)
       .join('\n\n')
       .trim();
     const firstImg = fragments.find((f) => f.imageRelPath)?.imageRelPath;
+    const panelSlug = detectedPanelSuffix
+      ? `-${detectedPanelSuffix.toLowerCase().replace(/[^a-z0-9]+/g, '')}`
+      : hasExplicitPanelSuffix(baseLabel)
+        ? `-${baseLabel.slice(-2).toLowerCase().replace(/[^a-z0-9]+/g, '')}`
+        : '';
 
     return {
-      id: `p${page}-${kind === 'figure' ? 'fig' : 'tbl'}-${refKey.replace(/[^a-z0-9]/gi, '-')}`,
+      id: `p${page}-${kind === 'figure' ? 'fig' : 'tbl'}-${refKey.replace(/[^a-z0-9]/gi, '-')}${panelSlug}`,
       page,
       order: Math.min(...fragments.map((f) => f.order)),
       kind,
       rawLabel: kind === 'figure' ? 'figure_group' : 'table',
       bbox: unionBox,
       content: combinedContent,
-      label,
+      label: baseLabel,
       refKey,
       caption: cap?.region.content || undefined,
       captionPage: cap?.region.page,
@@ -680,7 +674,9 @@ export function normalizePaperLayout(input: PaperLayout): PaperLayout {
     if (samePageCaps.length === 1) {
       usedCaptions.add(samePageCaps[0].region.id);
       claimedFigurePages.add(page);
-      mergedVisuals.push(buildUnifiedVisual('figure', page, frags, samePageCaps[0], mergedVisuals.length + 1));
+      mergedVisuals.push(
+        buildUnifiedVisual('figure', page, frags, samePageCaps[0], nextFallbackFigureNum())
+      );
     } else if (samePageCaps.length > 1) {
       // Assign each fragment on this page to its spatially nearest caption on the same page
       const buckets = new Map<string, PaperRegion[]>();
@@ -702,13 +698,16 @@ export function normalizePaperLayout(input: PaperLayout): PaperLayout {
         const group = buckets.get(c.region.id)!;
         if (group.length > 0) {
           usedCaptions.add(c.region.id);
-          mergedVisuals.push(buildUnifiedVisual('figure', page, group, c, mergedVisuals.length + 1));
+          mergedVisuals.push(
+            buildUnifiedVisual('figure', page, group, c, nextFallbackFigureNum())
+          );
         }
       }
     }
   }
 
-  // Second pass: full-page figure plates whose caption sits at the top of page + 1 (or page - 1)
+  // Second pass: full-page figure plates whose caption sits at the top of page + 1 (or page - 1),
+  // or continuation panels on page + 1 following a figure on the previous page (e.g. Figure 1B).
   for (const page of sortedFigPages) {
     if (claimedFigurePages.has(page)) continue;
     const frags = figureFragmentsByPage.get(page)!;
@@ -727,9 +726,37 @@ export function normalizePaperLayout(input: PaperLayout): PaperLayout {
     const matchedCap = nextPageCap || prevPageCap || null;
     if (matchedCap) usedCaptions.add(matchedCap.region.id);
 
+    // If no unused caption matched, check if this page is a continuation panel (e.g. B, C–D)
+    // of a figure on the immediately preceding page.
+    let inheritedParent: { label: string; refKey: string } | null = null;
+    if (!matchedCap) {
+      const nearby = collectNearbyPanelLetters(page, frags);
+      const hasContinuationPanel =
+        nearby.letters.length > 0 && !nearby.letters.includes('A');
+      if (hasContinuationPanel) {
+        const prevFig = [...mergedVisuals]
+          .reverse()
+          .find((v) => v.kind === 'figure' && v.page === page - 1 && v.refKey);
+        if (prevFig && prevFig.refKey) {
+          const baseOnly = (prevFig.label || '').replace(/[A-L](?:(?:[-–—]|,)[A-L])*$/, '').trim();
+          inheritedParent = {
+            label: baseOnly || prevFig.label || 'Figure',
+            refKey: prevFig.refKey,
+          };
+        }
+      }
+    }
+
     claimedFigurePages.add(page);
     mergedVisuals.push(
-      buildUnifiedVisual('figure', page, frags, matchedCap, mergedVisuals.length + 1)
+      buildUnifiedVisual(
+        'figure',
+        page,
+        frags,
+        matchedCap,
+        inheritedParent ? 0 : nextFallbackFigureNum(),
+        inheritedParent
+      )
     );
   }
 

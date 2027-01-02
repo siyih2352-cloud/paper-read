@@ -11,26 +11,21 @@ import {
   resolveOverlayFontStack,
 } from '../../shared/overlay-layout';
 import {
+  adaptRgbForPaperTheme,
+  DEFAULT_PALETTE_BY_THEME,
+  pickDominantPaperSample,
+  type ResolvedPaperTheme,
+  type RgbSample,
+  type SampledBoxPalette,
+} from '../../shared/paper-theme-color';
+import {
   computePageOverlayFits,
   type FittedOverlayLayout,
 } from '../lib/overlayDomFit';
 import { findWordSpanAtOffset, normalizeLineRects } from '../lib/sentence';
 
-export type ResolvedPaperTheme = 'white' | 'beige' | 'green' | 'dark';
+export type { ResolvedPaperTheme };
 export type OverlayClickMode = 'word' | 'sentence' | 'paragraph' | 'off';
-
-interface SampledBoxPalette {
-  bg: string;
-  fg: string;
-  isDarkBg: boolean;
-}
-
-const DEFAULT_PALETTE_BY_THEME: Record<ResolvedPaperTheme, SampledBoxPalette> = {
-  white: { bg: '#ffffff', fg: '#1a1a1a', isDarkBg: false },
-  beige: { bg: '#f5efe0', fg: '#2b251c', isDarkBg: false },
-  green: { bg: '#e6f2e8', fg: '#1d2d22', isDarkBg: false },
-  dark: { bg: '#1c1f26', fg: '#e5e7eb', isDarkBg: true },
-};
 
 const CAPTION_PREFIX_RE =
   /^((?:扩展数据|补充|附)?[图表]\s*[S]?\d+[A-Za-z]?(?:\s*[-–—]\s*\d+)?\s*[.:：|—–-]?|(?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Fig(?:ure)?\.?|Table|Tab\.?|Scheme|Box)\s*[S]?\d+[A-Za-z]?(?:\s*[-–—]\s*\d+)?\s*[.:：|—–-]?)\s*/i;
@@ -84,76 +79,11 @@ function resolveBlockInkColor(
   return palette.fg || '#1a1a1a';
 }
 
-function adaptRgbForPaperTheme(
-  r: number,
-  g: number,
-  b: number,
-  lum: number,
-  paperTheme: ResolvedPaperTheme
-): SampledBoxPalette {
-  if (paperTheme === 'beige') {
-    const nr = Math.round((r * 245) / 255);
-    const ng = Math.round((g * 239) / 255);
-    const nb = Math.round((b * 224) / 255);
-    const isDarkBg = lum < 128;
-    return {
-      bg: `rgb(${nr}, ${ng}, ${nb})`,
-      fg: isDarkBg ? '#f8fafc' : '#2b251c',
-      isDarkBg,
-    };
-  }
-  if (paperTheme === 'green') {
-    const nr = Math.round((r * 230) / 255);
-    const ng = Math.round((g * 242) / 255);
-    const nb = Math.round((b * 232) / 255);
-    const isDarkBg = lum < 128;
-    return {
-      bg: `rgb(${nr}, ${ng}, ${nb})`,
-      fg: isDarkBg ? '#f8fafc' : '#1d2d22',
-      isDarkBg,
-    };
-  }
-  if (paperTheme === 'dark') {
-    if (lum >= 232) {
-      return DEFAULT_PALETTE_BY_THEME.dark;
-    }
-    if (lum >= 128) {
-      const dr = Math.max(
-        22,
-        Math.min(58, Math.round(28 + (r - lum) * 0.25 + (255 - lum) * 0.14))
-      );
-      const dg = Math.max(
-        25,
-        Math.min(62, Math.round(31 + (g - lum) * 0.25 + (255 - lum) * 0.14))
-      );
-      const db = Math.max(
-        30,
-        Math.min(72, Math.round(38 + (b - lum) * 0.28 + (255 - lum) * 0.16))
-      );
-      return {
-        bg: `rgb(${dr}, ${dg}, ${db})`,
-        fg: '#e5e7eb',
-        isDarkBg: true,
-      };
-    }
-    return {
-      bg: '#1e2430',
-      fg: '#f8fafc',
-      isDarkBg: true,
-    };
-  }
-  const isDarkBg = lum < 128;
-  return {
-    bg: `rgb(${r}, ${g}, ${b})`,
-    fg: isDarkBg ? '#f8fafc' : '#1a1a1a',
-    isDarkBg,
-  };
-}
-
 /**
  * Sample perimeter pixels around `bbox` on the rendered PDF `<canvas>` so
- * shaded medical journal callout boxes receive their exact background tint
- * and harmonize with the active PDF paper reading background theme.
+ * pure white pages, gray abstract blocks, and colored journal callout boxes
+ * receive their exact pixel-matched background color across all paper themes
+ * (including exact CSS-filter-matched dark mode).
  */
 function sampleCanvasPaperPalette(
   canvas: HTMLCanvasElement | null,
@@ -170,29 +100,43 @@ function sampleCanvasPaperPalette(
 
   const cw = canvas.width;
   const ch = canvas.height;
-  const x0 = Math.max(0, Math.min(cw - 1, Math.round(bbox.x * cw) - 2));
-  const y0 = Math.max(0, Math.min(ch - 1, Math.round(bbox.y * ch) - 2));
-  const x1 = Math.max(0, Math.min(cw - 1, Math.round((bbox.x + bbox.w) * cw) + 2));
-  const y1 = Math.max(0, Math.min(ch - 1, Math.round((bbox.y + bbox.h) * ch) + 2));
+  const clampX = (v: number) => Math.max(0, Math.min(cw - 1, Math.round(v)));
+  const clampY = (v: number) => Math.max(0, Math.min(ch - 1, Math.round(v)));
+
+  const x0 = clampX(bbox.x * cw - 2);
+  const y0 = clampY(bbox.y * ch - 2);
+  const x1 = clampX((bbox.x + bbox.w) * cw + 2);
+  const y1 = clampY((bbox.y + bbox.h) * ch + 2);
+  const x0Out = clampX(bbox.x * cw - 5);
+  const x1Out = clampX((bbox.x + bbox.w) * cw + 5);
+  const y0Out = clampY(bbox.y * ch - 4);
+  const y1Out = clampY((bbox.y + bbox.h) * ch + 4);
 
   const coords: Array<[number, number]> = [
     [x0, y0],
-    [Math.round((x0 + x1) * 0.25), y0],
-    [Math.round((x0 + x1) * 0.5), y0],
-    [Math.round((x0 + x1) * 0.75), y0],
+    [clampX((x0 + x1) * 0.25), y0],
+    [clampX((x0 + x1) * 0.5), y0],
+    [clampX((x0 + x1) * 0.75), y0],
     [x1, y0],
     [x0, y1],
-    [Math.round((x0 + x1) * 0.25), y1],
-    [Math.round((x0 + x1) * 0.5), y1],
-    [Math.round((x0 + x1) * 0.75), y1],
+    [clampX((x0 + x1) * 0.25), y1],
+    [clampX((x0 + x1) * 0.5), y1],
+    [clampX((x0 + x1) * 0.75), y1],
     [x1, y1],
-    [x0, Math.round((y0 + y1) * 0.33)],
-    [x0, Math.round((y0 + y1) * 0.67)],
-    [x1, Math.round((y0 + y1) * 0.33)],
-    [x1, Math.round((y0 + y1) * 0.67)],
+    [x0, clampY((y0 + y1) * 0.33)],
+    [x0, clampY((y0 + y1) * 0.67)],
+    [x1, clampY((y0 + y1) * 0.33)],
+    [x1, clampY((y0 + y1) * 0.67)],
+    // Slightly wider outer probes prevent thin borders or tight descenders from dominating
+    [x0Out, y0Out],
+    [x1Out, y0Out],
+    [x0Out, y1Out],
+    [x1Out, y1Out],
+    [x0Out, clampY((y0 + y1) * 0.5)],
+    [x1Out, clampY((y0 + y1) * 0.5)],
   ];
 
-  const samples: Array<{ r: number; g: number; b: number; lum: number }> = [];
+  const samples: RgbSample[] = [];
 
   try {
     for (const [sx, sy] of coords) {
@@ -208,11 +152,9 @@ function sampleCanvasPaperPalette(
     return fallback;
   }
 
-  if (samples.length === 0) return fallback;
-
-  samples.sort((a, b) => a.lum - b.lum);
-  const pick = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.75))];
-  return adaptRgbForPaperTheme(pick.r, pick.g, pick.b, pick.lum, paperTheme);
+  const pick = pickDominantPaperSample(samples);
+  if (!pick) return fallback;
+  return adaptRgbForPaperTheme(pick.r, pick.g, pick.b, paperTheme);
 }
 
 export interface OverflowHoverPayload {
@@ -700,11 +642,13 @@ const OverlayTextBlockItem: React.FC<OverlayTextBlockItemProps> = React.memo(
     const italicBlockClass = block.isItalic ? ' is-italic-block' : '';
     const resolvedFg = resolveBlockInkColor(palette, block);
 
+    const alignClass = block.textAlign === 'justify' ? ' align-justify' : '';
+
     return (
       <div
         ref={boxRef}
         data-overlay-block-id={block.id}
-        className={`overlay-block kind-${block.kind}${headingLevelClass}${boldBlockClass}${italicBlockClass} mode-${clickMode}${
+        className={`overlay-block kind-${block.kind}${headingLevelClass}${boldBlockClass}${italicBlockClass}${alignClass} mode-${clickMode}${
           isActive && clickMode === 'paragraph' ? ' active' : ''
         }${isPairedHover ? ' paired-hover' : ''}${
           fit.isOverflowing ? ' has-overflow' : ''
@@ -876,10 +820,10 @@ export const PdfTranslationOverlay: React.FC<PdfTranslationOverlayProps> = React
                 className="overlay-paper-patch"
                 style={{
                   left: `calc(${x1 * 100}% - 2px)`,
-                  top: `calc(${y1 * 100}% - 1.5px)`,
+                  top: `calc(${y1 * 100}% - 2px)`,
                   width: `calc(${(x2 - x1) * 100}% + 4px)`,
-                  height: `calc(${(y2 - y1) * 100}% + 3px)`,
-                  backgroundColor: palette.bg,
+                  height: `calc(${(y2 - y1) * 100}% + 4.5px)`,
+                  backgroundColor: paperTheme === 'dark' ? palette.rawBg : palette.bg,
                 }}
               />
             );

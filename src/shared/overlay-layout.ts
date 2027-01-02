@@ -60,10 +60,12 @@ export interface ExtractedOverlaySlice {
   avgLineHeight: number;
   /** True PDF glyph font size normalized to page height */
   sourceFontSize: number;
+  /** True source baseline-to-baseline line-height ratio (pitch / sourceFontSize) */
+  sourceLineHeight?: number;
   /** True first-line indent normalized to page width */
   firstLineIndent?: number;
-  /** Original horizontal alignment (centered headings stay centered) */
-  textAlign?: 'start' | 'center' | 'end';
+  /** Original horizontal alignment (centered headings, justified paragraphs) */
+  textAlign?: 'start' | 'center' | 'end' | 'justify';
   /** Column horizontal bounds [0..1] */
   columnX1?: number;
   columnX2?: number;
@@ -990,6 +992,158 @@ function cleanPaddleRegionMarkdown(raw: string): string {
   );
 }
 
+const LIST_ITEM_START_RE =
+  /^(?:[•▪■●◦‣⁃*]\s+|[-–—]\s+(?=[A-Z0-9\u4e00-\u9fff])|(?:\(\d{1,2}\)|\d{1,2}[.)]|[a-zA-Z]\))\s+(?=[A-Z0-9\u4e00-\u9fff]))/;
+
+const STRUCTURED_ABSTRACT_LEAD_RE =
+  /^(?:BACKGROUND|OBJECTIVES?|PURPOSE|AIMS?|IMPORTANCE|DESIGN|SETTING|PARTICIPANTS?|PATIENTS?|METHODS?|EXPOSURES?|INTERVENTIONS?|MAIN\s+OUTCOMES?(?:\s+AND\s+MEASURES?)?|RESULTS?|FINDINGS?|CONCLUSIONS?(?:\s+AND\s+RELEVANCE)?|INTERPRETATION|FUNDING|TRIAL\s+REGISTRATION|LIMITATIONS?|MEANING|KEY\s+POINTS|SIGNIFICANCE|CONTEXT|EVIDENCE\s+BEFORE\s+THIS\s+STUDY|ADDED\s+VALUE\s+OF\s+THIS\s+STUDY|IMPLICATIONS\s+OF\s+ALL\s+THE\s+AVAILABLE\s+EVIDENCE)\s*[:.]/i;
+
+/**
+ * Compute median vertical center-to-center line pitch for a sequence of visual lines.
+ */
+function computeMedianLinePitch(lines: OverlayVisualLine[]): number | undefined {
+  if (lines.length < 2) return undefined;
+  const pitches: number[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const dy = lines[i].centerY - lines[i - 1].centerY;
+    if (dy > 0.004 && dy < 0.08) {
+      pitches.push(dy);
+    }
+  }
+  if (pitches.length === 0) return undefined;
+  pitches.sort((a, b) => a - b);
+  return pitches[Math.floor(pitches.length / 2)];
+}
+
+/**
+ * Split an over-merged PaddleOCR text/list region back into its true visual sub-blocks
+ * (bullet/numbered list items, structured abstract sections, or tightly-spaced indented paragraphs)
+ * using exact PDF.js line geometry so layout structure is preserved verbatim.
+ */
+function splitRegionLinesIntoSubBlocks(
+  region: PaperRegion,
+  lines: OverlayVisualLine[],
+  medH: number
+): OverlayVisualLine[][] {
+  if (lines.length < 2) return [lines];
+  if (region.kind === 'heading') return [lines];
+
+  // 1. Bullet / numbered list item splitting when 2+ lines clearly begin list items
+  const listStartIndices: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (LIST_ITEM_START_RE.test(lines[i].text.trim())) {
+      listStartIndices.push(i);
+    }
+  }
+  const isListRegion = (region.rawLabel || '').toLowerCase().trim() === 'list';
+  if (listStartIndices.length >= 2 || (isListRegion && listStartIndices.length >= 1)) {
+    const groups: OverlayVisualLine[][] = [];
+    let cur: OverlayVisualLine[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const startsItem = LIST_ITEM_START_RE.test(lines[i].text.trim());
+      if (startsItem && cur.length > 0) {
+        groups.push(cur);
+        cur = [lines[i]];
+      } else {
+        cur.push(lines[i]);
+      }
+    }
+    if (cur.length > 0) groups.push(cur);
+    if (groups.length >= 2) return groups;
+  }
+
+  // 2. Merged paragraph / structured abstract splitting inside a single paragraph OCR region
+  if (region.kind !== 'paragraph' || lines.length < 3) {
+    return [lines];
+  }
+
+  const medPitch = computeMedianLinePitch(lines);
+  if (!medPitch || medPitch <= 0) return [lines];
+
+  const lefts = lines.map((l) => l.x1).sort((a, b) => a - b);
+  const rights = lines.map((l) => l.x2).sort((a, b) => a - b);
+  const bodyLeft = lefts[Math.floor(lefts.length * 0.25)];
+  const bodyRight = rights[Math.floor(rights.length * 0.85)];
+  const blockW = Math.max(0.05, bodyRight - bodyLeft);
+
+  const groups: OverlayVisualLine[][] = [];
+  let cur: OverlayVisualLine[] = [lines[0]];
+
+  for (let i = 1; i < lines.length; i++) {
+    const prev = lines[i - 1];
+    const line = lines[i];
+    const dy = line.centerY - prev.centerY;
+    const prevClean = stripTrailingCitations(prev.text);
+    const prevEndsSentence = /[.!?。！？:]$/.test(prevClean);
+    const prevShortRight = bodyRight - prev.x2 > Math.max(0.028, blockW * 0.12);
+    const nextIndented = line.x1 - bodyLeft >= Math.max(0.008, medH * 0.65);
+    const nextStructuredLead = STRUCTURED_ABSTRACT_LEAD_RE.test(line.text.trim());
+    const clearVerticalGap = dy > medPitch * 1.48 && dy > medH * 1.75;
+
+    const shouldSplit =
+      (clearVerticalGap && (prevEndsSentence || nextStructuredLead || prevShortRight)) ||
+      (prevEndsSentence && nextStructuredLead) ||
+      (prevEndsSentence && prevShortRight && nextIndented);
+
+    if (shouldSplit && cur.length > 0) {
+      groups.push(cur);
+      cur = [line];
+    } else {
+      cur.push(line);
+    }
+  }
+  if (cur.length > 0) groups.push(cur);
+  return groups;
+}
+
+function estimateSourceLineHeightRatio(
+  lines: OverlayVisualLine[],
+  sourceFontSize: number
+): number | undefined {
+  if (lines.length < 2 || sourceFontSize <= 0.003) return undefined;
+  const pitch = computeMedianLinePitch(lines);
+  if (!pitch) return undefined;
+  const ratio = pitch / sourceFontSize;
+  if (!Number.isFinite(ratio) || ratio < 1.02 || ratio > 2.4) return undefined;
+  return Number(Math.max(1.12, Math.min(1.62, ratio)).toFixed(3));
+}
+
+function detectHorizontalAlignment(params: {
+  kind: OverlayBlockKind;
+  lines: OverlayVisualLine[];
+  bbox: MarkRect;
+  colBounds: OverlayColumnInterval;
+}): 'start' | 'center' | 'end' | 'justify' {
+  const { kind, lines, bbox, colBounds } = params;
+  if (lines.length === 0) return 'start';
+
+  const colW = Math.max(0.1, colBounds.x2 - colBounds.x1);
+  const colMid = (colBounds.x1 + colBounds.x2) / 2;
+  const boxMid = bbox.x + bbox.w / 2;
+
+  // Preserve centered headings (and short centered captions)
+  if (kind === 'heading' && lines.length <= 2) {
+    if (bbox.w < colW * 0.72 && Math.abs(boxMid - colMid) <= 0.025) {
+      return 'center';
+    }
+    return 'start';
+  }
+
+  // Detect full-justified multi-line academic paragraphs/captions:
+  // If >= 65% of non-final lines align flush to the block's right edge, use justify!
+  if ((kind === 'paragraph' || kind === 'caption') && lines.length >= 3 && bbox.w >= 0.2) {
+    const nonFinal = lines.slice(0, -1);
+    const maxRight = Math.max(...nonFinal.map((l) => l.x2));
+    const flushTol = Math.max(0.012, bbox.w * 0.045);
+    const flushCount = nonFinal.filter((l) => maxRight - l.x2 <= flushTol).length;
+    if (flushCount / nonFinal.length >= 0.65) {
+      return 'justify';
+    }
+  }
+
+  return 'start';
+}
+
 function clampBboxToRegion(inner: MarkRect, regionBox: MarkRect): MarkRect {
   const padX = 0.004;
   const padY = 0.004;
@@ -1213,162 +1367,168 @@ export function extractPageOverlaySlices(params: {
             .sort((a, b) => a.centerY - b.centerY)
         : [];
 
-    let sourceText = '';
-    let bbox: MarkRect = { ...r.bbox };
-    let avgLineHeight = medH;
-    let sourceFontSize = medH / 1.06;
-    let isBold = r.kind === 'heading';
-    let isItalic = false;
-    let firstLineIndent: number | undefined;
-    let textAlign: 'start' | 'center' | 'end' = 'start';
+    const lineGroups =
+      rLines.length > 0 ? splitRegionLinesIntoSubBlocks(r, rLines, medH) : [[]];
 
-    if (rLines.length > 0) {
-      sourceText = joinBlockLinesText(rLines);
-      // Clamp line-union bbox tightly to PaddleOCR's region bbox so boxes NEVER bleed across gutters
-      bbox = clampBboxToRegion(unionLinesBbox(rLines), r.bbox);
-      avgLineHeight = rLines.reduce((acc, l) => acc + l.avgH, 0) / rLines.length;
-      // Character-weighted mean of true PDF glyph font size (Agentero sourceStyle)
-      let fsW = 0;
-      let fsAcc = 0;
-      for (const l of rLines) {
-        const w = Math.max(1, l.text.length);
-        fsAcc += l.sourceFontSize * w;
-        fsW += w;
-      }
-      sourceFontSize = fsW > 0 ? fsAcc / fsW : avgLineHeight / 1.06;
+    for (let gIdx = 0; gIdx < lineGroups.length; gIdx++) {
+      const subLines = lineGroups[gIdx];
+      let sourceText = '';
+      let bbox: MarkRect = { ...r.bbox };
+      let avgLineHeight = medH;
+      let sourceFontSize = medH / 1.06;
+      let sourceLineHeight: number | undefined;
+      let isBold = r.kind === 'heading';
+      let isItalic = false;
+      let firstLineIndent: number | undefined;
+      let textAlign: 'start' | 'center' | 'end' | 'justify' = 'start';
 
-      const boldCount = rLines.filter((l) => l.isBold).length;
-      const italicCount = rLines.filter((l) => l.isItalic).length;
-      isBold = r.kind === 'heading' || boldCount / rLines.length >= 0.7;
-      isItalic = r.kind !== 'heading' && italicCount / rLines.length >= 0.75;
+      const colBounds = spansCols
+        ? { x1: 0.03, x2: 0.97 }
+        : columns[rCol] || { x1: 0.03, x2: 0.97 };
 
-      // Agentero faithful first-line indent detection: compare line 1 x1 against body lines 2+
-      if (r.kind === 'paragraph' && rLines.length >= 2) {
-        const restLefts = rLines
-          .slice(1)
-          .map((l) => l.x1)
-          .sort((a, b) => a - b);
-        const bodyLeft = restLefts[Math.floor(restLefts.length * 0.25)];
-        const indentDiff = rLines[0].x1 - bodyLeft;
-        // Genuine academic paragraph first-line indent (approx 0.5em - 3.8em)
-        if (
-          indentDiff >= sourceFontSize * 0.5 &&
-          indentDiff <= Math.min(0.06, sourceFontSize * 3.8)
-        ) {
-          firstLineIndent = Number(indentDiff.toFixed(4));
+      if (subLines.length > 0) {
+        sourceText = joinBlockLinesText(subLines);
+        // Clamp line-union bbox tightly to PaddleOCR's region bbox so boxes NEVER bleed across gutters
+        bbox = clampBboxToRegion(unionLinesBbox(subLines), r.bbox);
+        avgLineHeight =
+          subLines.reduce((acc, l) => acc + l.avgH, 0) / subLines.length;
+        // Character-weighted mean of true PDF glyph font size (Agentero sourceStyle)
+        let fsW = 0;
+        let fsAcc = 0;
+        for (const l of subLines) {
+          const w = Math.max(1, l.text.length);
+          fsAcc += l.sourceFontSize * w;
+          fsW += w;
+        }
+        sourceFontSize = fsW > 0 ? fsAcc / fsW : avgLineHeight / 1.06;
+        sourceLineHeight = estimateSourceLineHeightRatio(subLines, sourceFontSize);
+
+        const boldCount = subLines.filter((l) => l.isBold).length;
+        const italicCount = subLines.filter((l) => l.isItalic).length;
+        isBold = r.kind === 'heading' || boldCount / subLines.length >= 0.7;
+        isItalic = r.kind !== 'heading' && italicCount / subLines.length >= 0.75;
+
+        // Agentero faithful first-line indent detection: compare line 1 x1 against body lines 2+
+        if (r.kind === 'paragraph' && subLines.length >= 2) {
+          const restLefts = subLines
+            .slice(1)
+            .map((l) => l.x1)
+            .sort((a, b) => a - b);
+          const bodyLeft = restLefts[Math.floor(restLefts.length * 0.25)];
+          const indentDiff = subLines[0].x1 - bodyLeft;
+          // Genuine academic paragraph first-line indent (approx 0.5em - 3.8em)
+          if (
+            indentDiff >= sourceFontSize * 0.5 &&
+            indentDiff <= Math.min(0.06, sourceFontSize * 3.8)
+          ) {
+            firstLineIndent = Number(indentDiff.toFixed(4));
+          }
         }
       }
-
-      // Preserve centered headings (e.g. centered "ABSTRACT", "INTRODUCTION", "DISCUSSION")
-      if (r.kind === 'heading' && rLines.length <= 2) {
-        const colBounds = spansCols
-          ? { x1: 0.05, x2: 0.95 }
-          : columns[rCol] || { x1: 0, x2: 1 };
-        const colMid = (colBounds.x1 + colBounds.x2) / 2;
-        const boxMid = bbox.x + bbox.w / 2;
-        const colW = colBounds.x2 - colBounds.x1;
-        if (bbox.w < colW * 0.72 && Math.abs(boxMid - colMid) <= 0.025) {
-          textAlign = 'center';
-        }
+      if (!sourceText && gIdx === 0) {
+        sourceText = cleanPaddleRegionMarkdown(r.content);
       }
-    }
-    if (!sourceText) {
-      sourceText = cleanPaddleRegionMarkdown(r.content);
-    }
-    if (!sourceText || sourceText.length < 2) continue;
+      if (!sourceText || sourceText.length < 2) continue;
 
-    if (isBackmatterSectionHeading(sourceText)) {
-      inRefs = true;
-      continue;
-    }
-
-    if (inRefs) {
-      if (isPostReferencesHeading(sourceText) || isMajorBodySectionHeading(sourceText)) {
-        inRefs = false;
-      } else {
+      if (isBackmatterSectionHeading(sourceText)) {
+        inRefs = true;
         continue;
       }
-    }
 
-    if (hasBibliographySignature(sourceText)) continue;
+      if (inRefs) {
+        if (isPostReferencesHeading(sourceText) || isMajorBodySectionHeading(sourceText)) {
+          inRefs = false;
+        } else {
+          continue;
+        }
+      }
 
-    if (
-      isPage1FrontmatterBlock({
+      if (hasBibliographySignature(sourceText)) continue;
+
+      if (
+        isPage1FrontmatterBlock({
+          text: sourceText,
+          bbox,
+          avgH: avgLineHeight,
+          medH,
+          pageNum,
+          passedFrontmatter,
+          rawLabel: r.rawLabel,
+        })
+      ) {
+        continue;
+      }
+
+      if (
+        !passedFrontmatter &&
+        shouldMarkBodyStarted({ text: sourceText, avgH: avgLineHeight, medH })
+      ) {
+        passedFrontmatter = true;
+      }
+
+      const normRawLabel = (r.rawLabel || '').toLowerCase().trim();
+      const kind: OverlayBlockKind =
+        r.kind === 'heading'
+          ? 'heading'
+          : r.kind === 'caption' || normRawLabel === 'vision_footnote'
+            ? 'caption'
+            : 'paragraph';
+
+      if (subLines.length > 0) {
+        textAlign = detectHorizontalAlignment({
+          kind,
+          lines: subLines,
+          bbox,
+          colBounds,
+        });
+      }
+
+      if (!preserveCitations && (kind === 'paragraph' || kind === 'caption')) {
+        sourceText = stripInlineNumericCitations(sourceText);
+      }
+      if (!sourceText || sourceText.length < 2) continue;
+
+      const headingLevel = classifyHeadingLevel({
         text: sourceText,
-        bbox,
         avgH: avgLineHeight,
         medH,
-        pageNum,
-        passedFrontmatter,
-        rawLabel: r.rawLabel,
-      })
-    ) {
-      continue;
+        isBold,
+        kind,
+      });
+
+      const slice: ExtractedOverlaySlice = {
+        id: `p${pageNum}-ov-${draftEntries.length + 1}`,
+        page: pageNum,
+        order: draftEntries.length,
+        kind,
+        headingLevel,
+        isBold: isBold || undefined,
+        isItalic: isItalic || undefined,
+        bbox,
+        avgLineHeight,
+        sourceFontSize,
+        sourceLineHeight,
+        firstLineIndent,
+        textAlign: textAlign !== 'start' ? textAlign : undefined,
+        columnX1: Number(colBounds.x1.toFixed(4)),
+        columnX2: Number(colBounds.x2.toFixed(4)),
+        sourceText,
+        sourceHash: hashOverlaySourceText(sourceText),
+        regionId: r.id,
+      };
+      draftEntries.push({
+        region: r,
+        slice,
+        lines: subLines,
+        colIdx: rCol,
+        spansCols,
+      });
     }
-
-    if (
-      !passedFrontmatter &&
-      shouldMarkBodyStarted({ text: sourceText, avgH: avgLineHeight, medH })
-    ) {
-      passedFrontmatter = true;
-    }
-
-    const normRawLabel = (r.rawLabel || '').toLowerCase().trim();
-    const kind: OverlayBlockKind =
-      r.kind === 'heading'
-        ? 'heading'
-        : r.kind === 'caption' || normRawLabel === 'vision_footnote'
-          ? 'caption'
-          : 'paragraph';
-
-    if (!preserveCitations && (kind === 'paragraph' || kind === 'caption')) {
-      sourceText = stripInlineNumericCitations(sourceText);
-    }
-    if (!sourceText || sourceText.length < 2) continue;
-
-    const headingLevel = classifyHeadingLevel({
-      text: sourceText,
-      avgH: avgLineHeight,
-      medH,
-      isBold,
-      kind,
-    });
-
-    const colBounds = spansCols
-      ? { x1: 0.03, x2: 0.97 }
-      : columns[rCol] || { x1: 0.03, x2: 0.97 };
-
-    const slice: ExtractedOverlaySlice = {
-      id: `p${pageNum}-ov-${draftEntries.length + 1}`,
-      page: pageNum,
-      order: draftEntries.length,
-      kind,
-      headingLevel,
-      isBold: isBold || undefined,
-      isItalic: isItalic || undefined,
-      bbox,
-      avgLineHeight,
-      sourceFontSize,
-      firstLineIndent,
-      textAlign: textAlign !== 'start' ? textAlign : undefined,
-      columnX1: Number(colBounds.x1.toFixed(4)),
-      columnX2: Number(colBounds.x2.toFixed(4)),
-      sourceText,
-      sourceHash: hashOverlaySourceText(sourceText),
-      regionId: r.id,
-    };
-    draftEntries.push({
-      region: r,
-      slice,
-      lines: rLines,
-      colIdx: rCol,
-      spansCols,
-    });
   }
 
   // Intra-column paragraph boundary repair:
-  // If PaddleOCR accidentally pushed the trailing continuation line(s) of paragraph N
-  // onto the top of paragraph N+1, move those orphaned lines cleanly back onto paragraph N.
+  // If PaddleOCR (or sub-block splitting) left trailing continuation line(s) of paragraph N
+  // either standalone or at the top of paragraph N+1, move those orphaned lines cleanly back onto paragraph N.
   for (let i = 0; i < draftEntries.length - 1; i++) {
     const prev = draftEntries[i];
     const cur = draftEntries[i + 1];
@@ -1382,7 +1542,7 @@ export function extractPageOverlaySlices(params: {
       continue;
     }
     if (Math.abs(prev.slice.bbox.x - cur.slice.bbox.x) > 0.14) continue;
-    if (prev.lines.length === 0 || cur.lines.length < 2) continue;
+    if (prev.lines.length === 0 || cur.lines.length === 0) continue;
 
     const verticalGap = cur.slice.bbox.y - (prev.slice.bbox.y + prev.slice.bbox.h);
     if (verticalGap < -0.01 || verticalGap > medH * 2.8) continue;
@@ -1391,7 +1551,31 @@ export function extractPageOverlaySlices(params: {
       continue;
     }
 
-    // Find if the orphaned continuation ends within the first 1-3 lines of `cur`
+    // Case 1: `cur` itself is a short (1-2 line) orphaned continuation tail with no indent -> absorb whole slice into `prev`
+    if (
+      cur.lines.length <= 2 &&
+      !cur.slice.firstLineIndent &&
+      /[.!?。！？]["'”’\)\]]*$/.test(stripTrailingCitations(cur.slice.sourceText))
+    ) {
+      prev.lines.push(...cur.lines);
+      const prevJoined = joinBlockLinesText(prev.lines);
+      prev.slice.sourceText = preserveCitations
+        ? prevJoined
+        : stripInlineNumericCitations(prevJoined);
+      prev.slice.bbox = unionLinesBbox(prev.lines);
+      prev.slice.sourceLineHeight = estimateSourceLineHeightRatio(
+        prev.lines,
+        prev.slice.sourceFontSize
+      );
+      prev.slice.sourceHash = hashOverlaySourceText(prev.slice.sourceText);
+      draftEntries.splice(i + 1, 1);
+      i--;
+      continue;
+    }
+
+    if (cur.lines.length < 2) continue;
+
+    // Case 2: Find if the orphaned continuation ends within the first 1-3 lines of `cur`
     let splitLineIdx = -1;
     for (let li = 0; li < Math.min(3, cur.lines.length - 1); li++) {
       const candidateLine = cur.lines[li].text.trim();
@@ -1414,6 +1598,10 @@ export function extractPageOverlaySlices(params: {
         ? prevJoined
         : stripInlineNumericCitations(prevJoined);
       prev.slice.bbox = unionLinesBbox(prev.lines);
+      prev.slice.sourceLineHeight = estimateSourceLineHeightRatio(
+        prev.lines,
+        prev.slice.sourceFontSize
+      );
       prev.slice.sourceHash = hashOverlaySourceText(prev.slice.sourceText);
 
       const curJoined = joinBlockLinesText(cur.lines);
@@ -1421,26 +1609,40 @@ export function extractPageOverlaySlices(params: {
         ? curJoined
         : stripInlineNumericCitations(curJoined);
       cur.slice.bbox = unionLinesBbox(cur.lines);
+      cur.slice.sourceLineHeight = estimateSourceLineHeightRatio(
+        cur.lines,
+        cur.slice.sourceFontSize
+      );
       cur.slice.sourceHash = hashOverlaySourceText(cur.slice.sourceText);
     }
+  }
+
+  // Re-normalize sequential slice IDs and order indices after any merged orphans
+  for (let i = 0; i < draftEntries.length; i++) {
+    draftEntries[i].slice.id = `p${pageNum}-ov-${i + 1}`;
+    draftEntries[i].slice.order = i;
   }
 
   // Agentero Layout Fidelity: NEVER snap or mutate paragraph bboxes onto synthetic column rails!
   // Each block preserves its authentic source PDF bbox, margins, and first-line indent verbatim.
 
   const slices: ExtractedOverlaySlice[] = [];
-  const slicesByRegionId = new Map<string, ExtractedOverlaySlice>();
+  const firstSliceByRegionId = new Map<string, ExtractedOverlaySlice>();
+  const lastSliceByRegionId = new Map<string, ExtractedOverlaySlice>();
   for (const e of draftEntries) {
     slices.push(e.slice);
-    slicesByRegionId.set(e.region.id, e.slice);
+    if (!firstSliceByRegionId.has(e.region.id)) {
+      firstSliceByRegionId.set(e.region.id, e.slice);
+    }
+    lastSliceByRegionId.set(e.region.id, e.slice);
   }
 
   for (const r of paddleTextRegions) {
-    const curSlice = slicesByRegionId.get(r.id);
+    const curSlice = lastSliceByRegionId.get(r.id);
     if (!curSlice) continue;
     if (r.continuedTo) {
-      const nextSlice = slicesByRegionId.get(r.continuedTo);
-      if (nextSlice) {
+      const nextSlice = firstSliceByRegionId.get(r.continuedTo);
+      if (nextSlice && nextSlice.id !== curSlice.id) {
         curSlice.continuedToId = nextSlice.id;
         nextSlice.continuedFromId = curSlice.id;
       }
@@ -1645,6 +1847,7 @@ export function estimateInitialOverlayTypography(params: {
   bbox: MarkRect;
   avgLineHeight?: number;
   sourceFontSize?: number;
+  sourceLineHeight?: number;
   unifiedBodyLineHeight?: number;
   fontScale?: number;
   kind: OverlayBlockKind;
@@ -1656,6 +1859,7 @@ export function estimateInitialOverlayTypography(params: {
   const {
     avgLineHeight,
     sourceFontSize,
+    sourceLineHeight,
     unifiedBodyLineHeight,
     fontScale = 1.0,
     kind,
@@ -1683,7 +1887,13 @@ export function estimateInitialOverlayTypography(params: {
   );
 
   let targetFontPx = bodyFontPx;
-  let initialLineHeight = 1.25;
+  let initialLineHeight =
+    typeof sourceLineHeight === 'number' &&
+    Number.isFinite(sourceLineHeight) &&
+    sourceLineHeight >= 1.12 &&
+    sourceLineHeight <= 1.62
+      ? Number(Math.max(1.2, Math.min(1.52, sourceLineHeight)).toFixed(2))
+      : 1.25;
 
   if (kind === 'heading') {
     const ownHeadingPx = blockOwnFs * pageHeightPx * clampedScale;
@@ -1693,7 +1903,10 @@ export function estimateInitialOverlayTypography(params: {
   } else if (kind === 'caption') {
     const ownCaptionPx = blockOwnFs * pageHeightPx * clampedScale;
     targetFontPx = Math.max(8, Math.min(bodyFontPx * 0.94, ownCaptionPx * 1.02));
-    initialLineHeight = 1.22;
+    initialLineHeight =
+      typeof sourceLineHeight === 'number' && Number.isFinite(sourceLineHeight)
+        ? Number(Math.max(1.16, Math.min(1.36, sourceLineHeight)).toFixed(2))
+        : 1.22;
   }
 
   const fontSizePx = Number(targetFontPx.toFixed(2));

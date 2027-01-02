@@ -91,8 +91,9 @@
   min-width: 0;
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
   background: var(--bg-3);
-  padding: 16px 12px 64px;
+  padding: 16px 12px 220px;
   position: relative;
   overscroll-behavior: contain;
 }
@@ -682,7 +683,7 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 6px;
+  padding: 6px 6px 140px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -756,18 +757,20 @@
   color: var(--accent);
 }
 
-/* Calm fixed bottom sentence-by-sentence reading dock (resizable height) */
+/* Calm fixed bottom sentence-by-sentence reading dock (overlay over reader pane so PDF never reflows) */
 .sentence-dock {
-  flex-shrink: 0;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
   border-top: 1px solid var(--border-1);
   background: var(--bg-1);
-  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.06);
+  box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.08);
   display: flex;
   flex-direction: column;
   min-height: 118px;
   max-height: 68%;
   z-index: 30;
-  position: relative;
   animation: dockSlideUp var(--dur-base) var(--ease-out) both;
 }
 
@@ -2138,13 +2141,19 @@
   );
   text-align: start;
   text-indent: 0;
-  word-break: break-word;
-  overflow-wrap: anywhere;
+  word-break: normal;
+  overflow-wrap: break-word;
+  line-break: strict;
   box-sizing: border-box;
   transition:
     box-shadow 100ms ease,
     outline-color 100ms ease;
   outline: 1px solid transparent;
+}
+
+.overlay-block.align-justify {
+  text-align: justify;
+  text-justify: inter-ideograph;
 }
 
 .overlay-block.kind-heading {
@@ -2842,7 +2851,7 @@
    Streamlined Bottom Translation Dock, Overlay Popover & OCR Guidance Banner
    ========================================================================== */
 .sentence-dock.sentence-dock-minimal {
-  min-height: 84px;
+  min-height: 124px;
   max-height: 44vh;
 }
 
@@ -3346,7 +3355,7 @@
 }
 
 .pdf-page-wrapper.paper-theme-dark {
-  background: #1c1f26;
+  background: #151515;
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.42);
 }
 
@@ -3366,7 +3375,8 @@
   background: #e6f2e8;
 }
 
-.pdf-page-wrapper.paper-theme-dark > .pdf-page-canvas {
+.pdf-page-wrapper.paper-theme-dark > .pdf-page-canvas,
+.pdf-page-wrapper.paper-theme-dark > .overlay-paper-layer {
   filter: invert(0.89) hue-rotate(180deg) contrast(1.06) brightness(0.95);
 }
 

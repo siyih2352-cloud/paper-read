@@ -307,7 +307,7 @@ export const DEFAULT_MEDICAL_TRANSLATION_PROMPT = `你是一位资深临床医�
 2. 保留基因/蛋白符号（如 CMKLR1、IL-6、TNF-α、TP53）、国际通用临床/试验缩写（如 CAA、KD、IVIG、RCT、ROC、AUC、HR、OR）及统计学与数学表达（如 95% CI、IQR、P < 0.001、n = 42）的原始英文/符号形式。
 3. 严禁添加解释、评论或多余的括号英文原文注释，仅输出译文本身。`;
 
-export const OVERLAY_EXTRACTOR_VERSION = 5;
+export const OVERLAY_EXTRACTOR_VERSION = 6;
 
 export interface TranslationConfig {
   provider: 'auto' | 'bilibili' | 'free' | 'openai' | 'ollama';
@@ -617,10 +617,12 @@ export interface PaperOverlayBlock {
   avgLineHeight?: number;
   /** True PDF glyph font size normalized to page height (fontPt / pageHeightPt) */
   sourceFontSize?: number;
+  /** True source baseline-to-baseline line-height ratio (pitch / sourceFontSize) */
+  sourceLineHeight?: number;
   /** Original first-line indent normalized to page width [0..1] */
   firstLineIndent?: number;
-  /** Preserved horizontal alignment from source layout (start/center/end) */
-  textAlign?: 'start' | 'center' | 'end';
+  /** Preserved horizontal alignment from source layout (start/center/end/justify) */
+  textAlign?: 'start' | 'center' | 'end' | 'justify';
   /** Column horizontal bounds [0..1] so obstacle-aware expansion never crosses gutters */
   columnX1?: number;
   columnX2?: number;

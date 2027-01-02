@@ -89,6 +89,7 @@ import {
   type PageOverlayExtractionResult,
 } from '../lib/overlayExtractor';
 import { computeUniformBodyLineHeight } from '../../shared/overlay-layout';
+import { formatFigureDisplayLabel } from '../../shared/figure-label';
 
 type LogicalOverlayUnit = ReturnType<typeof buildLogicalOverlayUnits>[number];
 import {
@@ -119,6 +120,12 @@ import {
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 3.0;
 const L1_CACHE_MAX_ENTRIES = 200;
+
+const EMPTY_MARKS: PaperMark[] = [];
+const EMPTY_REGIONS: PaperRegion[] = [];
+const EMPTY_OVERLAY_BLOCKS: PaperOverlayBlock[] = [];
+const EMPTY_PENDING_MARKERS: OverlayPendingMarker[] = [];
+const EMPTY_FAILED_MARKERS: OverlayFailedMarker[] = [];
 
 class LruCache<K, V> {
   private readonly map = new Map<K, V>();
@@ -446,6 +453,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
   // Calm fixed bottom reading & translation dock (bounded L1 LRU cache + L2 SQLite cache on server)
   const [dockState, setDockState] = useState<DockedReadingState | null>(null);
+  const dockStateRef = useRef<DockedReadingState | null>(dockState);
+  dockStateRef.current = dockState;
   const translateSeqRef = useRef(0);
   const translateCacheRef = useRef(
     new LruCache<string, TranslateResult>(L1_CACHE_MAX_ENTRIES)
@@ -611,7 +620,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect?.width;
-      if (typeof w === 'number' && w > 0) setReaderWidth(w);
+      if (typeof w === 'number' && w > 0) setReaderWidth(Math.round(w));
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -674,18 +683,23 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         }
         if (Math.abs(finalScale - committedScaleRef.current) >= 0.008) {
           setScale(finalScale);
+        } else {
+          setDisplayScalePct(Math.round(committedScaleRef.current * 100));
         }
       }, 120);
     };
 
     // Fit immediately when autoFitWidth is turned on, switching into Compare, or returning from hidden tab
-    syncWidth(container.clientWidth, true);
+    let lastObservedWidth = container.clientWidth;
+    syncWidth(lastObservedWidth, true);
 
-    const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect?.width;
-      if (typeof w === 'number' && w > 60) {
-        syncWidth(w, false);
-      }
+    const ro = new ResizeObserver(() => {
+      // Always measure clientWidth consistently (contentRect.width excludes padding) and
+      // ignore height-only resizes so opening/resizing bottom UI never bounces the PDF stack.
+      const nextW = container.clientWidth;
+      if (nextW <= 60 || Math.abs(nextW - lastObservedWidth) < 1) return;
+      lastObservedWidth = nextW;
+      syncWidth(nextW, false);
     });
     ro.observe(container);
     return () => {
@@ -759,6 +773,33 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const visualRefTargets = useMemo(
     () => buildVisualRefTargetsFromLayout(layout),
     [layout]
+  );
+
+  const activeHighlightsByPage = useMemo(() => {
+    const map = new Map<number, MarkRect[]>();
+    for (const h of activeHighlights) {
+      if (h.rects.length === 0) continue;
+      const list = map.get(h.page);
+      if (list) list.push(...h.rects);
+      else map.set(h.page, [...h.rects]);
+    }
+    return map;
+  }, [activeHighlights]);
+
+  const selectedRegionPage = useMemo(
+    () => (selectedRegionId ? regionsById.get(selectedRegionId)?.page : undefined),
+    [selectedRegionId, regionsById]
+  );
+
+  const jumpBackAnchorObj = useMemo(
+    () =>
+      jumpBackState
+        ? {
+            fromPage: jumpBackState.fromPage,
+            targetBbox: jumpBackState.targetBbox,
+          }
+        : undefined,
+    [jumpBackState]
   );
 
   const overlayPopoverMark = useMemo(() => {
@@ -1573,7 +1614,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   // Append a new fragment to the existing dock segments (heals line-break hyphens & supports cross-column/page stitching)
   const appendSegmentIntoDock = useCallback(
     (incoming: DockSegment) => {
-      if (!dockState) {
+      const currentDock = dockStateRef.current;
+      if (!currentDock) {
         setSelectedRegionId(undefined);
         setActiveHighlights([{ page: incoming.page, rects: incoming.rects }]);
         triggerDockTranslation({
@@ -1587,9 +1629,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       }
 
       const prevSegments: DockSegment[] =
-        dockState.segments && dockState.segments.length > 0
-          ? dockState.segments
-          : [{ text: dockState.text, page: dockState.page, rects: dockState.rects }];
+        currentDock.segments && currentDock.segments.length > 0
+          ? currentDock.segments
+          : [{ text: currentDock.text, page: currentDock.page, rects: currentDock.rects }];
       const nextSegments = [...prevSegments, incoming];
       let combinedText = '';
       for (const seg of nextSegments) {
@@ -1610,7 +1652,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         stitchedLabel: `已拼接 ${nextSegments.length} 段${pageTag}`,
       });
     },
-    [dockState, triggerDockTranslation]
+    [triggerDockTranslation]
   );
 
   const handleUndoAppend = useCallback(() => {
@@ -1709,7 +1751,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         [region.label, region.caption, region.content].filter(Boolean).join('\n').trim() ||
         `${region.label || KIND_LABEL[region.kind]} (p.${region.page})`;
 
-      if (shouldAppend && dockState) {
+      if (shouldAppend && dockStateRef.current) {
         appendSegmentIntoDock({ text: finalText, page: region.page, rects: [region.bbox] });
         return;
       }
@@ -1726,7 +1768,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         stitchedLabel: isStitched ? `已拼接完整段 (${pagesLabel})` : undefined,
       });
     },
-    [regionsById, dockState, appendSegmentIntoDock, triggerDockTranslation]
+    [regionsById, appendSegmentIntoDock, triggerDockTranslation]
   );
 
   // Viewport-first (P0 currentPage -> P1 adjacent -> P2 remaining) full-text overlay scheduler (OCR-only).
@@ -2004,6 +2046,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                       bbox: s.bbox,
                       avg_line_height: s.avgLineHeight,
                       source_font_size: s.sourceFontSize,
+                      source_line_height: s.sourceLineHeight,
                       first_line_indent: s.firstLineIndent,
                       text_align: s.textAlign,
                       column_x1: s.columnX1,
@@ -2171,6 +2214,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 bbox: s.bbox,
                 avg_line_height: s.avgLineHeight,
                 source_font_size: s.sourceFontSize,
+                source_line_height: s.sourceLineHeight,
                 first_line_indent: s.firstLineIndent,
                 text_align: s.textAlign,
                 column_x1: s.columnX1,
@@ -2284,6 +2328,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 bbox: s.bbox,
                 avg_line_height: s.avgLineHeight,
                 source_font_size: s.sourceFontSize,
+                source_line_height: s.sourceLineHeight,
                 first_line_indent: s.firstLineIndent,
                 text_align: s.textAlign,
                 column_x1: s.columnX1,
@@ -2402,6 +2447,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   bbox: s.bbox,
                   avg_line_height: s.avgLineHeight,
                   source_font_size: s.sourceFontSize,
+                  source_line_height: s.sourceLineHeight,
                   first_line_indent: s.firstLineIndent,
                   text_align: s.textAlign,
                   column_x1: s.columnX1,
@@ -2516,6 +2562,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 bbox: s.bbox,
                 avg_line_height: s.avgLineHeight,
                 source_font_size: s.sourceFontSize,
+                source_line_height: s.sourceLineHeight,
                 first_line_indent: s.firstLineIndent,
                 text_align: s.textAlign,
                 column_x1: s.columnX1,
@@ -2753,13 +2800,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     }) => {
       if (overlayEnabled && !peekingOriginal) return;
       const { pageEl, pageNum, clientX, clientY, region, shiftKey } = params;
+      const hasDock = Boolean(dockStateRef.current);
       if (clickMode === 'off' || (isParsed && !region)) {
-        if (dockState && !dockPinned && !appendMode) {
+        if (hasDock && !dockPinned && !appendMode) {
           dismissDock();
         }
         return;
       }
-      const shouldAppend = Boolean((appendMode || shiftKey) && dockState);
+      const shouldAppend = Boolean((appendMode || shiftKey) && hasDock);
 
       // Visual Figure/Table/Formula block -> opens calmly in the bottom dock
       if (
@@ -2795,7 +2843,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           includeContext: !shouldAppend,
         });
         if (!wordRes) {
-          if (dockState && !dockPinned && !appendMode) {
+          if (hasDock && !dockPinned && !appendMode) {
             dismissDock();
           }
           return;
@@ -2869,7 +2917,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         });
       } else if (region) {
         selectParagraphIntoDock(region, shouldAppend);
-      } else if (dockState && !dockPinned && !appendMode) {
+      } else if (hasDock && !dockPinned && !appendMode) {
         dismissDock();
       }
     },
@@ -2880,7 +2928,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       peekingOriginal,
       clickMode,
       appendMode,
-      dockState,
       dockPinned,
       dismissDock,
       regionsById,
@@ -2890,6 +2937,13 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       triggerDockTranslation,
       onToast,
     ]
+  );
+
+  const handleRetryOverlayUnit = useCallback(
+    (lid: string) => {
+      void handleRetrySingleFailedUnit(lid);
+    },
+    [handleRetrySingleFailedUnit]
   );
 
   const triggerTargetPulse = useCallback((page: number, bbox: MarkRect) => {
@@ -3233,7 +3287,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   ) => {
     const lines: string[] = [];
     if (!target.isSentence && target.region && target.region.kind === 'figure') {
-      const label = target.region.label || 'Figure';
+      const label = formatFigureDisplayLabel(target.region);
       lines.push(
         `### ${label} [p.${target.page}](paperread://jump?page=${target.page})`
       );
@@ -3246,7 +3300,6 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           )}&id=${encodeURIComponent(target.region.id)})`
         );
       }
-      if (target.region.caption) lines.push(`> ${target.region.caption}`);
     } else if (!target.isSentence && target.region && target.region.kind === 'table') {
       const label = target.region.label || 'Table';
       lines.push(
@@ -3916,17 +3969,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                           pdfDoc={pdfDoc}
                           pageNum={pageNum}
                           scale={scale}
-                          marks={marksByPage.get(pageNum) || []}
-                          regions={regionsByPage.get(pageNum) || []}
+                          marks={marksByPage.get(pageNum) || EMPTY_MARKS}
+                          regions={regionsByPage.get(pageNum) || EMPTY_REGIONS}
                           regionsById={regionsById}
                           clickMode={clickMode}
-                          selectedRegionId={selectedRegionId}
-                          activeSentenceRects={(() => {
-                            const rects = activeHighlights
-                              .filter((h) => h.page === pageNum)
-                              .flatMap((h) => h.rects);
-                            return rects.length > 0 ? rects : undefined;
-                          })()}
+                          selectedRegionId={
+                            selectedRegionPage === pageNum ? selectedRegionId : undefined
+                          }
+                          activeSentenceRects={activeHighlightsByPage.get(pageNum)}
                           pulsingMarkId={pulsingMarkId}
                           pulsingRegionId={pulsingRegionId}
                           pulsingTargetBbox={
@@ -3936,16 +3986,11 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                             pulsingTarget?.page === pageNum ? pulsingTarget.nonce : undefined
                           }
                           jumpBackAnchor={
-                            jumpBackState && jumpBackState.targetPage === pageNum
-                              ? {
-                                  fromPage: jumpBackState.fromPage,
-                                  targetBbox: jumpBackState.targetBbox,
-                                }
-                              : undefined
+                            jumpBackState?.targetPage === pageNum ? jumpBackAnchorObj : undefined
                           }
                           visualRefTargets={visualRefTargets}
                           overlayEnabled={false}
-                          overlayBlocks={overlayBlocksByPage.get(pageNum) || []}
+                          overlayBlocks={overlayBlocksByPage.get(pageNum) || EMPTY_OVERLAY_BLOCKS}
                           pairedHoverBbox={
                             compareHoveredBlock?.page === pageNum
                               ? compareHoveredBlock.bbox
@@ -3986,17 +4031,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                           pdfDoc={pdfDoc}
                           pageNum={pageNum}
                           scale={scale}
-                          marks={marksByPage.get(pageNum) || []}
-                          regions={regionsByPage.get(pageNum) || []}
+                          marks={marksByPage.get(pageNum) || EMPTY_MARKS}
+                          regions={regionsByPage.get(pageNum) || EMPTY_REGIONS}
                           regionsById={regionsById}
                           clickMode={clickMode}
-                          selectedRegionId={selectedRegionId}
-                          activeSentenceRects={(() => {
-                            const rects = activeHighlights
-                              .filter((h) => h.page === pageNum)
-                              .flatMap((h) => h.rects);
-                            return rects.length > 0 ? rects : undefined;
-                          })()}
+                          selectedRegionId={
+                            selectedRegionPage === pageNum ? selectedRegionId : undefined
+                          }
+                          activeSentenceRects={activeHighlightsByPage.get(pageNum)}
                           pulsingMarkId={pulsingMarkId}
                           pulsingRegionId={pulsingRegionId}
                           pulsingTargetBbox={
@@ -4006,18 +4048,17 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                             pulsingTarget?.page === pageNum ? pulsingTarget.nonce : undefined
                           }
                           jumpBackAnchor={
-                            jumpBackState && jumpBackState.targetPage === pageNum
-                              ? {
-                                  fromPage: jumpBackState.fromPage,
-                                  targetBbox: jumpBackState.targetBbox,
-                                }
-                              : undefined
+                            jumpBackState?.targetPage === pageNum ? jumpBackAnchorObj : undefined
                           }
                           visualRefTargets={visualRefTargets}
                           overlayEnabled={true}
-                          overlayBlocks={overlayBlocksByPage.get(pageNum) || []}
-                          overlayPendingMarkers={overlayPendingByPage.get(pageNum) || []}
-                          overlayFailedMarkers={failedMarkersByPage.get(pageNum) || []}
+                          overlayBlocks={overlayBlocksByPage.get(pageNum) || EMPTY_OVERLAY_BLOCKS}
+                          overlayPendingMarkers={
+                            overlayPendingByPage.get(pageNum) || EMPTY_PENDING_MARKERS
+                          }
+                          overlayFailedMarkers={
+                            failedMarkersByPage.get(pageNum) || EMPTY_FAILED_MARKERS
+                          }
                           isTranslatingOverlayPage={overlayActivePages.has(pageNum)}
                           peekingOriginal={peekingOriginal}
                           activeOverlayBlockId={activeOverlayBlockId}
@@ -4031,7 +4072,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                           onHoverOverlayOverflow={setOverflowHover}
                           onHoverOverlayBlockId={setCompareHoveredBlockId}
                           onPeekOverlaySource={setSourcePeek}
-                          onRetryOverlayUnit={(lid) => void handleRetrySingleFailedUnit(lid)}
+                          onRetryOverlayUnit={handleRetryOverlayUnit}
                           onJumpToVisualRef={handleJumpToVisualRef}
                           onJumpBackFromTarget={handleJumpBack}
                           onClickPagePoint={handleClickPagePoint}
@@ -4186,17 +4227,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   pdfDoc={pdfDoc}
                   pageNum={pageNum}
                   scale={scale}
-                  marks={marksByPage.get(pageNum) || []}
-                  regions={regionsByPage.get(pageNum) || []}
+                  marks={marksByPage.get(pageNum) || EMPTY_MARKS}
+                  regions={regionsByPage.get(pageNum) || EMPTY_REGIONS}
                   regionsById={regionsById}
                   clickMode={clickMode}
-                  selectedRegionId={selectedRegionId}
-                  activeSentenceRects={(() => {
-                    const rects = activeHighlights
-                      .filter((h) => h.page === pageNum)
-                      .flatMap((h) => h.rects);
-                    return rects.length > 0 ? rects : undefined;
-                  })()}
+                  selectedRegionId={
+                    selectedRegionPage === pageNum ? selectedRegionId : undefined
+                  }
+                  activeSentenceRects={activeHighlightsByPage.get(pageNum)}
                   pulsingMarkId={pulsingMarkId}
                   pulsingRegionId={pulsingRegionId}
                   pulsingTargetBbox={
@@ -4206,18 +4244,17 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                     pulsingTarget?.page === pageNum ? pulsingTarget.nonce : undefined
                   }
                   jumpBackAnchor={
-                    jumpBackState && jumpBackState.targetPage === pageNum
-                      ? {
-                          fromPage: jumpBackState.fromPage,
-                          targetBbox: jumpBackState.targetBbox,
-                        }
-                      : undefined
+                    jumpBackState?.targetPage === pageNum ? jumpBackAnchorObj : undefined
                   }
                   visualRefTargets={visualRefTargets}
                   overlayEnabled={viewMode === 'translated'}
-                  overlayBlocks={overlayBlocksByPage.get(pageNum) || []}
-                  overlayPendingMarkers={overlayPendingByPage.get(pageNum) || []}
-                  overlayFailedMarkers={failedMarkersByPage.get(pageNum) || []}
+                  overlayBlocks={overlayBlocksByPage.get(pageNum) || EMPTY_OVERLAY_BLOCKS}
+                  overlayPendingMarkers={
+                    overlayPendingByPage.get(pageNum) || EMPTY_PENDING_MARKERS
+                  }
+                  overlayFailedMarkers={
+                    failedMarkersByPage.get(pageNum) || EMPTY_FAILED_MARKERS
+                  }
                   isTranslatingOverlayPage={overlayActivePages.has(pageNum)}
                   peekingOriginal={peekingOriginal}
                   activeOverlayBlockId={activeOverlayBlockId}
@@ -4229,7 +4266,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                   onSelectOverlaySentence={handleSelectOverlaySentence}
                   onHoverOverlayOverflow={setOverflowHover}
                   onPeekOverlaySource={setSourcePeek}
-                  onRetryOverlayUnit={(lid) => void handleRetrySingleFailedUnit(lid)}
+                  onRetryOverlayUnit={handleRetryOverlayUnit}
                   onJumpToVisualRef={handleJumpToVisualRef}
                   onJumpBackFromTarget={handleJumpBack}
                   onClickPagePoint={handleClickPagePoint}
@@ -4489,7 +4526,11 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       {jumpBackState !== null && (
         <button
           className="jump-back-pill"
-          style={dockState ? { bottom: (dockHeight ?? 200) + 14 } : undefined}
+          style={
+            dockState && !overlayEnabled
+              ? { bottom: (dockHeight ?? 148) + 14 }
+              : undefined
+          }
           onClick={handleJumpBack}
           title={`返回原阅读位置（p.${jumpBackState.fromPage}）`}
         >

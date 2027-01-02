@@ -22,6 +22,7 @@ import type {
 } from '../../shared/types';
 import type { HostCapabilitiesSummary, PaperReadHostBridge } from '../lib/mcp';
 import { renderPdfRegionCrop } from '../lib/pdfCrop';
+import { formatFigureDisplayLabel } from '../../shared/figure-label';
 
 interface RegionsPanelProps {
   paper: PaperRecord;
@@ -140,7 +141,11 @@ const RegionPreviewThumb: React.FC<{
         {src ? (
           <img
             src={src}
-            alt={region.label || region.id}
+            alt={
+              region.kind === 'figure'
+                ? formatFigureDisplayLabel(region)
+                : region.label || region.id
+            }
             className="region-card-thumb"
           />
         ) : loading ? (
@@ -262,7 +267,10 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
 
   const handleInsertRegion = async (r: PaperRegion) => {
     const lines: string[] = [];
-    const title = r.label || `${r.kind} (p.${r.page})`;
+    const title =
+      r.kind === 'figure'
+        ? formatFigureDisplayLabel(r)
+        : r.label || `${r.kind} (p.${r.page})`;
     lines.push(`### ${title} [p.${r.page}](paperread://jump?page=${r.page})`);
     if (r.imageRelPath) {
       lines.push(`![${title}](./${r.imageRelPath})`);
@@ -273,7 +281,7 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
         )}&id=${encodeURIComponent(r.id)})`
       );
     }
-    if (r.caption) {
+    if (r.kind !== 'figure' && r.caption) {
       lines.push(`> ${r.caption}`);
     }
     if (r.kind === 'table' || r.kind === 'formula') {
@@ -284,7 +292,10 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
   };
 
   const handleAskRegion = async (r: PaperRegion) => {
-    const title = r.label || `${r.kind} (p.${r.page})`;
+    const title =
+      r.kind === 'figure'
+        ? formatFigureDisplayLabel(r)
+        : r.label || `${r.kind} (p.${r.page})`;
     const body = [r.caption, r.content].filter(Boolean).join('\n\n').slice(0, 1800);
     if (onAskPaperChat) {
       onAskPaperChat(
@@ -406,7 +417,12 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
       ) : (
         <div ref={galleryRef} className="gallery-scroll">
           <div className="gallery-masonry" style={{ columnCount }}>
-            {filteredRegions.map((r) => (
+            {filteredRegions.map((r) => {
+              const isFigure = r.kind === 'figure';
+              const displayLabel = isFigure
+                ? formatFigureDisplayLabel(r)
+                : r.label || `${r.kind}`;
+              return (
               <div key={r.id} className="region-card">
                 <RegionPreviewThumb
                   paperId={paper.paperId}
@@ -437,12 +453,12 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
                       <button
                         className="page-cite-chip"
                         onClick={() => onJumpToRegion(r.page, r.id)}
-                        title="跳转到原页并高亮该区域"
+                        title={`跳转到第 ${r.page} 页并高亮 ${displayLabel}`}
                       >
                         <MapPin size={11} />
-                        {r.label || `${r.kind}`} · p.{r.page}
+                        {isFigure ? displayLabel : `${displayLabel} · p.${r.page}`}
                       </button>
-                      {r.captionPage && r.captionPage !== r.page && (
+                      {!isFigure && r.captionPage && r.captionPage !== r.page && (
                         <span className="badge" style={{ fontSize: 10 }}>
                           题注 p.{r.captionPage}
                         </span>
@@ -478,7 +494,7 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
                     </div>
                   </div>
 
-                  {r.caption && (
+                  {!isFigure && r.caption && (
                     <div
                       className="region-card-caption"
                       style={{ cursor: 'pointer' }}
@@ -489,7 +505,7 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
                     </div>
                   )}
 
-                  {!r.caption && r.content && r.kind !== 'heading' && (
+                  {!isFigure && !r.caption && r.content && r.kind !== 'heading' && (
                     <div
                       className="region-card-caption"
                       style={{
@@ -506,7 +522,8 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -520,8 +537,11 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
           <div className="lightbox-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                {lightboxRegion.label || lightboxRegion.id} · p.{lightboxRegion.page}
-                {lightboxRegion.captionPage &&
+                {lightboxRegion.kind === 'figure'
+                  ? formatFigureDisplayLabel(lightboxRegion)
+                  : `${lightboxRegion.label || lightboxRegion.id} · p.${lightboxRegion.page}`}
+                {lightboxRegion.kind !== 'figure' &&
+                  lightboxRegion.captionPage &&
                   lightboxRegion.captionPage !== lightboxRegion.page && (
                     <span className="badge">题注在 p.{lightboxRegion.captionPage}</span>
                   )}
@@ -571,13 +591,20 @@ export const RegionsPanel: React.FC<RegionsPanelProps> = ({
                   <div>正在渲染高清视图...</div>
                 </div>
               ) : lightboxSrc ? (
-                <img src={lightboxSrc} alt={lightboxRegion.label || lightboxRegion.id} />
+                <img
+                  src={lightboxSrc}
+                  alt={
+                    lightboxRegion.kind === 'figure'
+                      ? formatFigureDisplayLabel(lightboxRegion)
+                      : lightboxRegion.label || lightboxRegion.id
+                  }
+                />
               ) : (
                 <div className="empty-state">无法渲染预览图，可点击右上角「跳至原页」查看</div>
               )}
             </div>
 
-            {lightboxRegion.caption && (
+            {lightboxRegion.kind !== 'figure' && lightboxRegion.caption && (
               <div className="lightbox-caption">{lightboxRegion.caption}</div>
             )}
           </div>

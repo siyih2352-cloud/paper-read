@@ -104,6 +104,13 @@ import {
   isValidFontBinary,
   listInstallableFonts,
 } from '../server/font-manager.js';
+import {
+  adaptRgbForPaperTheme,
+  applyDarkPaperFilterRgb,
+  DARK_PAPER_DEFAULT_BG,
+  pickDominantPaperSample,
+} from '../shared/paper-theme-color.js';
+import { formatFigureDisplayLabel } from '../shared/figure-label.js';
 import { PAPERREAD_VERSION } from '../shared/version.js';
 
 async function uploadPdfChunkedInTest(
@@ -4141,4 +4148,262 @@ test('Batch 7 P2 hygiene: version SSOT sync, dead APP_ONLY tools removed, SKILL.
     await client.close().catch(() => {});
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Dark-mode overlay backing color exact CSS-filter match & dominant paper sampling', () => {
+  // Pure white canvas through filter: invert(0.89) hue-rotate(180deg) contrast(1.06) brightness(0.95) -> rgb(21, 21, 21)
+  const whiteDark = applyDarkPaperFilterRgb(255, 255, 255);
+  assert.deepEqual(whiteDark, { r: 21, g: 21, b: 21 });
+  assert.equal(DARK_PAPER_DEFAULT_BG, 'rgb(21, 21, 21)');
+
+  const darkPaletteWhite = adaptRgbForPaperTheme(255, 255, 255, 'dark');
+  assert.equal(darkPaletteWhite.bg, 'rgb(21, 21, 21)');
+  assert.equal(darkPaletteWhite.isDarkBg, true);
+
+  // Pale blue medical callout box preserves hue & dark luminance seamlessly
+  const calloutDark = adaptRgbForPaperTheme(230, 240, 250, 'dark');
+  assert.equal(calloutDark.bg, 'rgb(27, 35, 43)');
+  assert.equal(calloutDark.isDarkBg, true);
+
+  // Dark navy journal banner inverts to light blue with dark readable ink
+  const bannerDark = adaptRgbForPaperTheme(20, 40, 80, 'dark');
+  assert.equal(bannerDark.isDarkBg, false);
+  assert.equal(bannerDark.fg, '#111827');
+
+  // Dominant cluster sampler snaps to pure white even when 50% of perimeter hits dark glyph anti-aliasing
+  const mixedSamples = [
+    ...Array.from({ length: 8 }, () => ({ r: 255, g: 255, b: 255, lum: 255 })),
+    ...Array.from({ length: 8 }, () => ({ r: 90, g: 90, b: 90, lum: 90 })),
+  ];
+  assert.deepEqual(pickDominantPaperSample(mixedSamples), { r: 255, g: 255, b: 255 });
+});
+
+test('Overlay layout fidelity: sub-paragraph & list splitting, true sourceLineHeight, and justified alignment', () => {
+  // 1. Over-merged PaddleOCR region containing 3 bullet list items splits cleanly into 3 slices
+  const listSpans: RawPageTextSpan[] = [
+    { id: 1, text: '• First experimental finding with detailed metrics.', x: 0.08, y: 0.12, w: 0.38, h: 0.013, fontSize: 0.012 },
+    { id: 2, text: '• Second experimental finding on validation cohort.', x: 0.08, y: 0.142, w: 0.38, h: 0.013, fontSize: 0.012 },
+    { id: 3, text: '• Third experimental finding for clinical transfer.', x: 0.08, y: 0.164, w: 0.38, h: 0.013, fontSize: 0.012 },
+  ];
+  const listRes = extractPageOverlaySlices({
+    pageNum: 2,
+    spans: listSpans,
+    paddleRegions: [
+      {
+        id: 'list-1',
+        page: 2,
+        order: 0,
+        kind: 'paragraph',
+        rawLabel: 'list',
+        bbox: { x: 0.075, y: 0.115, w: 0.4, h: 0.068 },
+        content: '• First... • Second... • Third...',
+      },
+    ],
+  });
+  assert.equal(listRes.slices.length, 3);
+  assert.ok(listRes.slices[0].sourceText.startsWith('• First'));
+  assert.ok(listRes.slices[1].sourceText.startsWith('• Second'));
+  assert.ok(listRes.slices[2].sourceText.startsWith('• Third'));
+
+  // 2. Over-merged structured abstract splits cleanly & preserves justified alignment + airy sourceLineHeight
+  const mergedParaSpans: RawPageTextSpan[] = [
+    { id: 10, text: 'BACKGROUND: Acute airway obstruction drives severe', x: 0.08, y: 0.24, w: 0.40, h: 0.013, fontSize: 0.012 },
+    { id: 11, text: 'respiratory decline across pediatric asthma cohorts', x: 0.08, y: 0.2575, w: 0.40, h: 0.013, fontSize: 0.012 },
+    { id: 12, text: 'requiring rapid biomarker stratification in practice.', x: 0.08, y: 0.275, w: 0.398, h: 0.013, fontSize: 0.012 },
+    { id: 13, text: 'in clinical care.', x: 0.08, y: 0.2925, w: 0.14, h: 0.013, fontSize: 0.012 },
+    { id: 14, text: 'METHODS: We enrolled 420 patients across six centers', x: 0.08, y: 0.312, w: 0.40, h: 0.013, fontSize: 0.012 },
+    { id: 15, text: 'and quantified spatial proteomics over two years.', x: 0.08, y: 0.3295, w: 0.36, h: 0.013, fontSize: 0.012 },
+  ];
+  const mergedRes = extractPageOverlaySlices({
+    pageNum: 2,
+    spans: mergedParaSpans,
+    paddleRegions: [
+      {
+        id: 'abs-1',
+        page: 2,
+        order: 1,
+        kind: 'paragraph',
+        rawLabel: 'text',
+        bbox: { x: 0.075, y: 0.235, w: 0.41, h: 0.115 },
+        content: 'BACKGROUND: ... METHODS: ...',
+      },
+    ],
+  });
+  assert.equal(mergedRes.slices.length, 2);
+  assert.ok(mergedRes.slices[0].sourceText.startsWith('BACKGROUND:'));
+  assert.ok(mergedRes.slices[1].sourceText.startsWith('METHODS:'));
+  assert.equal(mergedRes.slices[0].textAlign, 'justify');
+  assert.ok(
+    typeof mergedRes.slices[0].sourceLineHeight === 'number' &&
+      mergedRes.slices[0].sourceLineHeight >= 1.4
+  );
+
+  const airyFit = estimateInitialOverlayTypography({
+    bbox: mergedRes.slices[0].bbox,
+    avgLineHeight: mergedRes.slices[0].avgLineHeight,
+    sourceFontSize: mergedRes.slices[0].sourceFontSize,
+    sourceLineHeight: mergedRes.slices[0].sourceLineHeight,
+    kind: 'paragraph',
+    translationLength: 80,
+    pageWidthPx: 800,
+    pageHeightPx: 1100,
+  });
+  assert.ok(airyFit.lineHeight >= 1.4, `Expected airy lineHeight >= 1.4, got ${airyFit.lineHeight}`);
+});
+
+test('Figure sub-panel labels (Figure 1, Figure 2, Figure 1B, Figure 2B) & cross-page continuation', () => {
+  assert.deepEqual(parseCanonicalRefLabel('Figure 1B. Kaplan-Meier survival curve'), {
+    refKey: 'fig:1',
+    label: 'Figure 1B',
+  });
+  assert.deepEqual(parseCanonicalRefLabel('Fig. 2 (B): Sensitivity analysis across subgroups'), {
+    refKey: 'fig:2',
+    label: 'Figure 2B',
+  });
+  assert.deepEqual(parseCanonicalRefLabel('Extended Data Fig. 3C | Spatial proteomic map'), {
+    refKey: 'ext-fig:3',
+    label: 'Extended Data Fig. 3C',
+  });
+  assert.deepEqual(parseCanonicalRefLabel('Supplementary Fig. S2B. ROC curve comparison'), {
+    refKey: 'supp-fig:s2',
+    label: 'Supplementary Fig. S2B',
+  });
+  assert.deepEqual(parseCanonicalRefLabel('Figure 2B–D. Longitudinal cytokine trajectories'), {
+    refKey: 'fig:2',
+    label: 'Figure 2B–D',
+  });
+  // Must NOT misparse English article "A" after space as sub-panel A
+  assert.deepEqual(parseCanonicalRefLabel('Figure 1 A schematic overview of the pipeline'), {
+    refKey: 'fig:1',
+    label: 'Figure 1',
+  });
+
+  // Retroactive display label upgrade for already-persisted layout.json v2 regions
+  assert.equal(
+    formatFigureDisplayLabel({
+      kind: 'figure',
+      label: 'Figure 2',
+      caption: 'Figure 2B. Heatmap of differential gene expression.',
+    }),
+    'Figure 2B'
+  );
+  assert.equal(
+    formatFigureDisplayLabel({
+      kind: 'figure',
+      label: 'Figure 1',
+      caption: 'Figure 1 (continued). (B) Subgroup survival curve.',
+    }),
+    'Figure 1B'
+  );
+  assert.equal(
+    formatFigureDisplayLabel({
+      kind: 'figure',
+      label: 'Figure 1',
+      caption: 'Figure 1. (A) Architecture overview. (B) Ablation results.',
+    }),
+    'Figure 1'
+  );
+
+  // normalizePaperLayout: same-page Figure 1A & Figure 1B + cross-page Figure 2B continuation
+  const subPanelLayout = normalizePaperLayout({
+    version: 1,
+    paperId: 'papers/mock-panels',
+    provider: 'baidu-aistudio-paddleocr',
+    model: 'PaddleOCR-VL-1.5',
+    parsedAt: new Date().toISOString(),
+    pageCount: 3,
+    summary: { figures: 4, tables: 0, formulas: 0, headings: 0, paragraphs: 4 },
+    regions: [
+      {
+        id: 'p1-img-1',
+        page: 1,
+        order: 1,
+        kind: 'figure',
+        rawLabel: 'image',
+        bbox: { x: 0.08, y: 0.08, w: 0.38, h: 0.3 },
+        content: '',
+      },
+      {
+        id: 'p1-cap-1a',
+        page: 1,
+        order: 2,
+        kind: 'caption',
+        rawLabel: 'figure_title',
+        bbox: { x: 0.08, y: 0.39, w: 0.38, h: 0.04 },
+        content: 'Figure 1A. Baseline cohort distribution.',
+      },
+      {
+        id: 'p1-img-2',
+        page: 1,
+        order: 3,
+        kind: 'figure',
+        rawLabel: 'image',
+        bbox: { x: 0.52, y: 0.08, w: 0.38, h: 0.3 },
+        content: '',
+      },
+      {
+        id: 'p1-cap-1b',
+        page: 1,
+        order: 4,
+        kind: 'caption',
+        rawLabel: 'figure_title',
+        bbox: { x: 0.52, y: 0.39, w: 0.38, h: 0.04 },
+        content: 'Figure 1B. Post-treatment response curve.',
+      },
+      // Page 2: Figure 2 with panel A marker
+      {
+        id: 'p2-panel-a',
+        page: 2,
+        order: 1,
+        kind: 'paragraph',
+        rawLabel: 'text',
+        bbox: { x: 0.08, y: 0.08, w: 0.025, h: 0.022 },
+        content: 'A',
+      },
+      {
+        id: 'p2-img-1',
+        page: 2,
+        order: 2,
+        kind: 'figure',
+        rawLabel: 'image',
+        bbox: { x: 0.1, y: 0.09, w: 0.78, h: 0.42 },
+        content: '',
+      },
+      {
+        id: 'p2-cap-2',
+        page: 2,
+        order: 3,
+        kind: 'caption',
+        rawLabel: 'figure_title',
+        bbox: { x: 0.1, y: 0.53, w: 0.78, h: 0.05 },
+        content: 'Figure 2. Multi-page clinical outcomes plate.',
+      },
+      // Page 3: continuation panel B (no caption on page 3, marker B labeled as text)
+      {
+        id: 'p3-panel-b',
+        page: 3,
+        order: 1,
+        kind: 'paragraph',
+        rawLabel: 'text',
+        bbox: { x: 0.08, y: 0.08, w: 0.025, h: 0.022 },
+        content: 'B',
+      },
+      {
+        id: 'p3-img-1',
+        page: 3,
+        order: 2,
+        kind: 'figure',
+        rawLabel: 'image',
+        bbox: { x: 0.1, y: 0.09, w: 0.78, h: 0.42 },
+        content: '',
+      },
+    ],
+  });
+
+  const figs = subPanelLayout.regions.filter((r) => r.kind === 'figure');
+  assert.equal(figs.length, 4);
+  assert.deepEqual(
+    figs.map((f) => f.label),
+    ['Figure 1A', 'Figure 1B', 'Figure 2A', 'Figure 2B']
+  );
 });

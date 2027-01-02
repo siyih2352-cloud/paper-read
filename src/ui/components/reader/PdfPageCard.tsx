@@ -8,6 +8,7 @@ import type {
   PaperOverlayBlock,
   PaperRegion,
 } from '../../../shared/types';
+import { formatFigureDisplayLabel } from '../../../shared/figure-label';
 import {
   extractClickedSentenceGroup,
   extractClickedWord,
@@ -855,7 +856,9 @@ export const PdfPageCard: React.FC<PdfPageCardProps> = React.memo(
                 >
                   {(isPulsing || (isVisual && (isHovered || isSelected))) && (
                     <span className="region-badge">
-                      {rg.label || KIND_LABEL[rg.kind]}
+                      {rg.kind === 'figure'
+                        ? formatFigureDisplayLabel(rg)
+                        : rg.label || KIND_LABEL[rg.kind]}
                     </span>
                   )}
                 </div>
